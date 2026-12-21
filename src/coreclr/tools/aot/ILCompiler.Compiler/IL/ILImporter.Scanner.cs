@@ -1462,6 +1462,21 @@ namespace Internal.IL
 
             _compilation.NodeFactory.MetadataManager.GetDependenciesDueToAccess(_dependencies, _compilation.NodeFactory, _canonMethodIL, canonField);
 
+            if (_factory.Target.IsLlvmCodegen && field.IsStatic && field.IsInitOnly &&
+                !field.OwningType.HasInstantiation && (field.FieldType.IsGCPointer || !write.HasValue))
+            {
+                // A reference immediately consumed by ldfld never leaves this instruction pair.
+                // Strings need only a stable slot. Their contents are immutable by contract.
+                bool exposed = !write.HasValue;
+                if (write == false && !field.FieldType.IsString)
+                {
+                    ILReader next = new ILReader(_ilBytes, _currentOffset);
+                    exposed = !next.HasNext || next.ReadILOpcode() != ILOpcode.ldfld;
+                }
+                if (exposed)
+                    _factory.ExposedStatics.TryAdd(field, 0);
+            }
+
             // `write` will be null for ld(s)flda. Consider address loads write unless they were
             // for initonly static fields. We'll trust the initonly that this is not a write.
             write ??= !field.IsInitOnly || !field.IsStatic;

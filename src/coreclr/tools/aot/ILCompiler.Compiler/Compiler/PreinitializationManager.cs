@@ -136,10 +136,113 @@ namespace ILCompiler
             return _preinitHashTable.GetOrCreateValue(type);
         }
 
+        // Resolve only strings assigned once in the straight-line literal prefix.
+        // No call, other type initialization or observation of the slot may precede the store.
+        // The importer must still run the normal class initialization check.
+        public bool TryGetLazyString(FieldDesc field, out string value)
+        {
+            value = null;
+            if (!field.FieldType.IsString || !ReadOnlyFieldPolicy.CanUseFrozenStatic(field) ||
+                !HasLazyStaticConstructor(field.OwningType))
+                return false;
+
+            MethodIL il = _preinitHashTable._ilProvider.GetMethodIL(field.OwningType.GetStaticConstructor());
+            if (il == null || il.GetExceptionRegions() is { Length: > 0 })
+                return false;
+
+            var reader = new ILReader(il.GetILBytes());
+            bool found = false;
+            while (reader.HasNext)
+            {
+                ILOpcode op = reader.ReadILOpcode();
+                if (op == ILOpcode.nop)
+                    continue;
+                if (found)
+                {
+                    // In particular, do not allow a back edge to the original stsfld.
+                    if (op.IsBranch() || op == ILOpcode.switch_ || op == ILOpcode.jmp)
+                        return false;
+                    if (op == ILOpcode.stsfld || op == ILOpcode.ldsflda)
+                    {
+                        if (il.GetObject(reader.ReadILToken()) == field)
+                            return false;
+                    }
+                    else
+                        reader.Skip(op);
+                    continue;
+                }
+
+                string literal = null;
+                if (op == ILOpcode.ldstr)
+                    literal = (string)il.GetObject(reader.ReadILToken());
+                else if (op is >= ILOpcode.ldc_i4_m1 and <= ILOpcode.ldc_i4)
+                    reader.Skip(op);
+                else if (op != ILOpcode.ldnull)
+                    return false;
+
+                if (!reader.HasNext || reader.ReadILOpcode() != ILOpcode.stsfld ||
+                    il.GetObject(reader.ReadILToken()) is not FieldDesc slot ||
+                    slot.OwningType != field.OwningType || !slot.IsStatic || !slot.IsInitOnly ||
+                    slot.HasRva || slot.StaticBase.IsThreadLocal())
+                    return false;
+                if (slot == field)
+                {
+                    if (op != ILOpcode.ldstr && op != ILOpcode.ldnull)
+                        return false;
+                    value = literal;
+                    found = true;
+                }
+            }
+            return found;
+        }
+
+        // Accept only a single allocation supplied with scalar constants and
+        // published to a single non-escaping readonly slot. No calls, aliases,
+        // other fields, control flow, static constructors on generic types or EH.
+        internal bool IsPrivateAllocation(MetadataType owner, TypePreinit.ISerializableReference value)
+        {
+            if (owner.HasInstantiation || !IsPreinitialized(owner))
+                return false;
+            MethodIL il = _preinitHashTable._ilProvider.GetMethodIL(owner.GetStaticConstructor());
+            if (il == null || il.GetExceptionRegions() is { Length: > 0 })
+                return false;
+
+            var reader = new ILReader(il.GetILBytes());
+            while (reader.HasNext)
+            {
+                ILOpcode op = reader.ReadILOpcode();
+                if (op is >= ILOpcode.ldc_i4_m1 and <= ILOpcode.ldc_r8)
+                {
+                    reader.Skip(op);
+                    continue;
+                }
+
+                if (op != ILOpcode.newobj || il.GetObject(reader.ReadILToken()) is not MethodDesc ctor ||
+                    ctor.OwningType != value.Type || ctor.OwningType == owner ||
+                    !reader.HasNext || reader.ReadILOpcode() != ILOpcode.stsfld ||
+                    il.GetObject(reader.ReadILToken()) is not FieldDesc slot ||
+                    slot.OwningType != owner || slot.FieldType != value.Type || !ReadOnlyFieldPolicy.CanUseFrozenStatic(slot) ||
+                    !reader.HasNext || reader.ReadILOpcode() != ILOpcode.ret || reader.HasNext)
+                    return false;
+
+                // TypePreinit rejects stores into unrelated types. A helper called by
+                // the instance constructor could still publish this via a second slot
+                // (including a struct containing references) on the initializer's owner.
+                foreach (FieldDesc other in owner.GetFields())
+                {
+                    if (other != slot && other.IsStatic && !other.IsLiteral)
+                        return false;
+                }
+
+                return ReferenceEquals(GetPreinitializationInfo(owner).GetFieldValue(slot), value);
+            }
+            return false;
+        }
+
         private sealed class PreinitializationInfoHashtable : LockFreeReaderHashtable<MetadataType, TypePreinit.PreinitializationInfo>
         {
             private readonly CompilationModuleGroup _compilationGroup;
-            private readonly ILProvider _ilProvider;
+            internal readonly ILProvider _ilProvider;
             internal readonly TypePreinit.TypePreinitializationPolicy _policy;
             internal readonly ReadOnlyFieldPolicy _readOnlyPolicy;
             private readonly FlowAnnotations _flowAnnotations;

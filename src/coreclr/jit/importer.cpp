@@ -4055,7 +4055,7 @@ GenTree* Compiler::impImportStaticReadOnlyField(CORINFO_FIELD_HANDLE field, CORI
         unsigned totalSize = info.compCompHnd->getClassSize(fieldClsHnd);
         unsigned fieldsCnt = info.compCompHnd->getClassNumInstanceFields(fieldClsHnd);
 
-        // For large structs we only want to handle "initialized with zero" case
+        // For large structs, first try SIMD and LLVM float aggregates, then the all-zero case
         // e.g. Guid.Empty and decimal.Zero static readonly fields.
         if ((totalSize > TARGET_POINTER_SIZE) || (fieldsCnt != 1))
         {
@@ -4120,8 +4120,38 @@ GenTree* Compiler::impImportStaticReadOnlyField(CORINFO_FIELD_HANDLE field, CORI
                 {
                     if (buffer[i] != 0)
                     {
-                        // Value is not all zeroes - bail out.
-                        // Although, We might eventually support that too.
+#ifdef TARGET_LLVM
+                        // A dense float triple or quadruple can be assembled without a load
+                        // from the static base. Validate every component before emitting IR.
+                        // Keep the all-zero case below on its existing single-store path.
+                        if ((JitConfig.JitBigEndian() == 0) && ((fieldsCnt == 3) || (fieldsCnt == 4)) &&
+                            (totalSize == fieldsCnt * sizeof(float)))
+                        {
+                            for (unsigned j = 0; j < fieldsCnt; j++)
+                            {
+                                CORINFO_FIELD_HANDLE component = info.compCompHnd->getFieldInClass(fieldClsHnd, j);
+                                CORINFO_CLASS_HANDLE componentCls;
+                                if ((info.compCompHnd->getFieldType(component, &componentCls, fieldClsHnd) !=
+                                     CORINFO_TYPE_FLOAT) ||
+                                    (info.compCompHnd->getFieldOffset(component) != j * sizeof(float)))
+                                {
+                                    return nullptr;
+                                }
+                            }
+
+                            unsigned tmp = lvaGrabTemp(true DEBUGARG("folding readonly float aggregate"));
+                            lvaSetStruct(tmp, fieldClsHnd, false);
+                            for (unsigned j = 0; j < totalSize; j += sizeof(float))
+                            {
+                                // A bitwise copy preserves signed zero and NaN payloads.
+                                int32_t bits;
+                                memcpy(&bits, buffer + j, sizeof(bits));
+                                GenTree* store = gtNewStoreLclFldNode(tmp, TYP_INT, j, gtNewIconNode(bits));
+                                impAppendTree(store, CHECK_SPILL_NONE, impCurStmtDI);
+                            }
+                            return impCreateLocalNode(tmp DEBUGARG(0));
+                        }
+#endif // TARGET_LLVM
                         JITDUMP("value is not all zeros - bail out.");
                         return nullptr;
                     }

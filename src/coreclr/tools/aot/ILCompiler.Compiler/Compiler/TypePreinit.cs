@@ -3625,9 +3625,42 @@ namespace ILCompiler
             ByRefValueBase IHasInstanceFields.GetFieldAddress(FieldDesc field) => new FieldAccessor(_value).GetFieldAddress(field);
         }
 
+        // A non-escaping allocation made by a completely evaluated initializer. Never
+        // expose the MethodTable, padding, reference slots or bytes spanning multiple fields.
+        internal static bool TryReadScalar(ISerializableReference data, ReadOnlyFieldPolicy policy,
+                                           int offset, Span<byte> destination)
+        {
+            if (data is not ObjectInstance instance || instance.Type is not MetadataType type ||
+                !type.IsSealed || type.HasInstantiation || type.IsExplicitLayout || type.IsValueType ||
+                type.BaseType?.IsObject != true || type.ContainsGCPointers || destination.IsEmpty)
+                return false;
+
+            bool matched = false;
+            foreach (FieldDesc field in type.GetFields())
+            {
+                if (field.IsStatic)
+                    continue;
+
+                TypeDesc scalar = field.FieldType;
+                if (!field.IsInitOnly || !policy.IsReadOnly(field) ||
+                    !scalar.IsPrimitive || scalar.Category is TypeFlags.IntPtr or TypeFlags.UIntPtr)
+                    return false;
+                if (field.Offset.AsInt == offset && scalar.GetElementSize().AsInt == destination.Length)
+                    matched = true;
+            }
+
+            if (!matched)
+                return false;
+
+            instance.Bytes.Slice(offset, destination.Length).CopyTo(destination);
+            return true;
+        }
+
         private sealed class ObjectInstance : AllocatedReferenceTypeValue, IHasInstanceFields, ISerializableReference
         {
             private readonly byte[] _data;
+
+            public ReadOnlySpan<byte> Bytes => _data;
 
             public ObjectInstance(DefType type, AllocationSite allocationSite)
                 : base(type, allocationSite)

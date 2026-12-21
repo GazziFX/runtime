@@ -7,6 +7,9 @@ namespace ILCompiler
 {
     public class ReadOnlyFieldPolicy
     {
+        // Require an actual whole-program scan. The default policies have no escape information.
+        public virtual bool CanUseFrozenStatic(FieldDesc field) => false;
+
         public virtual bool IsReadOnly(FieldDesc field) => field.IsInitOnly;
     }
 

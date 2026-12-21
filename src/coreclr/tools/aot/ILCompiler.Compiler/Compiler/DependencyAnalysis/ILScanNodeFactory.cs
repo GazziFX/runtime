@@ -13,6 +13,10 @@ namespace ILCompiler.DependencyAnalysis
     /// </summary>
     public sealed class ILScanNodeFactory : NodeFactory
     {
+        // A taken slot address or a non-local use is separate from the normal
+        // read-only policy: an escaping reference can still have a constant address.
+        internal readonly System.Collections.Concurrent.ConcurrentDictionary<FieldDesc, byte> ExposedStatics = new();
+
         public ILScanNodeFactory(CompilerTypeSystemContext context, CompilationModuleGroup compilationModuleGroup, MetadataManager metadataManager, InteropStubManager interopStubManager, NameMangler nameMangler, PreinitializationManager preinitManager, TypeMapManager typeMapManager)
             : base(context, compilationModuleGroup, metadataManager, interopStubManager, nameMangler, new LazyGenericsDisabledPolicy(), new LazyVTableSliceProvider(), new LazyDictionaryLayoutProvider(), new InlinedThreadStatics(), new ExternSymbolsImportedNodeProvider(), preinitManager, new DevirtualizationManager(), ObjectDataInterner.Null, typeMapManager)
         {

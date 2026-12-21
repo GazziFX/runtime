@@ -43,6 +43,16 @@ namespace ILCompiler.DependencyAnalysis
 
         public override bool IsKnownImmutable => _data.IsKnownImmutable;
 
+        // Prove ownership separately from the contents. A readonly reference by
+        // itself is not a guarantee about the bytes at the end of the pointer.
+        public bool TryReadScalar(PreinitializationManager manager, int offset, Span<byte> destination)
+        {
+            if (_data.Type.IsArray || !_owningType.Context.Target.IsLlvmCodegen ||
+                !manager.IsPrivateAllocation(_owningType, _data))
+                return false;
+            return TypePreinit.TryReadScalar(_data, manager.ReadOnlyFieldPolicy, offset, destination);
+        }
+
         protected override int ContentSize
             => _data.Type.IsArray
             ? _data.Type.Context.Target.PointerSize * 2 + ((ArrayType)_data.Type).ElementType.GetElementSize().AsInt * _data.ArrayLength

@@ -2346,6 +2346,20 @@ namespace Internal.JitInterface
             return index;
         }
 
+        private static bool IsFloatAggregate(MetadataType type, int size)
+        {
+            int offset = 0;
+            foreach (FieldDesc component in type.GetFields())
+            {
+                if (component.IsStatic)
+                    continue;
+                if (component.FieldType.Category != TypeFlags.Single || component.Offset.AsInt != offset)
+                    return false;
+                offset += sizeof(float);
+            }
+            return offset == size;
+        }
+
         private bool getStaticFieldContent(CORINFO_FIELD_STRUCT_* fieldHandle, byte* buffer, int bufferSize, int valueOffset, bool ignoreMovableObjects)
         {
             Debug.Assert(fieldHandle != null);
@@ -2359,6 +2373,15 @@ namespace Internal.JitInterface
 
             if (!field.StaticBase.IsThreadLocal() && _compilation.IsInitOnly(field) && field.OwningType is MetadataType owningType)
             {
+                // For whole 3/4-float aggregates require a scanned, stable slot. Reflection
+                // can read a copy of the value. A managed pointer to the slot is different.
+                if (field.Context.Target.IsLlvmCodegen && valueOffset == 0 && bufferSize is 12 or 16 &&
+                    field.FieldType is MetadataType aggregate && aggregate.IsValueType &&
+                    IsFloatAggregate(aggregate, bufferSize) &&
+                    (!aggregate.IsSequentialLayout || aggregate.HasInstantiation ||
+                     !_compilation.NodeFactory.PreinitializationManager.ReadOnlyFieldPolicy.CanUseFrozenStatic(field)))
+                    return false;
+
                 if (field.HasRva)
                 {
                     return TryReadRvaFieldData(field, buffer, bufferSize, valueOffset);
@@ -2410,6 +2433,15 @@ namespace Internal.JitInterface
                         }
                     }
                 }
+                else if (field.Context.Target.IsLlvmCodegen && valueOffset == 0 &&
+                         bufferSize == field.Context.Target.PointerSize && bufferSize == sizeof(nint) &&
+                         field.Context.Target.IsLittleEndian && preinitManager.TryGetLazyString(field, out string literal))
+                {
+                    // Exactly the same node that ldstr uses, never a pointer into the compiler heap.
+                    nint handle = literal == null ? 0 : (nint)ObjectToHandle(_compilation.NodeFactory.SerializedStringObject(literal));
+                    new Span<byte>(&handle, bufferSize).CopyTo(new Span<byte>(buffer, bufferSize));
+                    return true;
+                }
                 else if (!owningType.HasStaticConstructor)
                 {
                     // (Effectively) read only field but no static constructor to set it: the value is default-initialized.
@@ -2459,7 +2491,11 @@ namespace Internal.JitInterface
                     return true;
                 }
             }
-            // TODO: handle FrozenObjectNode
+            else if (obj is SerializedFrozenObjectNode instance)
+            {
+                return instance.TryReadScalar(_compilation.NodeFactory.PreinitializationManager,
+                                               valueOffset, new Span<byte>(buffer, bufferSize));
+            }
             return false;
         }
 

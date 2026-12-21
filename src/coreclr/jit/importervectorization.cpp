@@ -367,6 +367,46 @@ GenTreeStrCon* Compiler::impGetStrConFromSpan(GenTree* span)
     return nullptr;
 }
 
+// A static readonly string imported by NativeAOT is a relocatable object handle,
+// not an ldstr token. Only accept a bare constant: stripping a COMMA could lose
+// a class initialization check or change argument evaluation order.
+static bool isUtf16Constant(GenTree* tree)
+{
+#ifdef TARGET_LLVM
+    if (tree->TypeIs(TYP_REF) && tree->IsIconHandle(GTF_ICON_OBJ_HDL))
+    {
+        return true;
+    }
+#endif
+    return tree->OperIs(GT_CNS_STR);
+}
+
+static int readUtf16Constant(ICorJitInfo* ee, GenTree* tree, char16_t* chars, int capacity)
+{
+    if (tree->OperIs(GT_CNS_STR))
+    {
+        GenTreeStrCon* literal = tree->AsStrCon();
+        return literal->IsStringEmptyField()
+                   ? 0
+                   : ee->getStringLiteral(literal->gtScpHnd, literal->gtSconCPX, chars, capacity);
+    }
+#ifdef TARGET_LLVM
+    assert(isUtf16Constant(tree));
+    CORINFO_OBJECT_HANDLE obj = (CORINFO_OBJECT_HANDLE)tree->AsIntCon()->IconValue();
+    if ((ee->getObjectType(obj) == ee->getBuiltinClass(CLASSID_STRING)) && ee->isObjectImmutable(obj))
+    {
+        int length = ee->getArrayOrStringLength(obj);
+        if ((length >= 0) && (length <= capacity) &&
+            ((length == 0) || ee->getObjectContent(obj, reinterpret_cast<uint8_t*>(chars), length * sizeof(char16_t),
+                                                    OFFSETOF__CORINFO_String__stringLen + sizeof(int))))
+        {
+            return length;
+        }
+    }
+#endif
+    return -1;
+}
+
 //------------------------------------------------------------------------
 // impUtf16StringComparison: The main entry-point for String methods
 //   We're going to unroll & vectorize the following cases:
@@ -442,16 +482,16 @@ GenTree* Compiler::impUtf16StringComparison(StringComparisonKind kind, CORINFO_S
         op2 = impStackTop(0).val;
     }
 
-    if (!op1->OperIs(GT_CNS_STR) && !op2->OperIs(GT_CNS_STR))
+    if (!isUtf16Constant(op1) && !isUtf16Constant(op2))
     {
         return nullptr;
     }
 
-    GenTree*       varStr;
-    GenTreeStrCon* cnsStr;
-    if (op2->OperIs(GT_CNS_STR))
+    GenTree* varStr;
+    GenTree* cnsStr;
+    if (isUtf16Constant(op2))
     {
-        cnsStr = op2->AsStrCon();
+        cnsStr = op2;
         varStr = op1;
     }
     else
@@ -461,7 +501,7 @@ GenTree* Compiler::impUtf16StringComparison(StringComparisonKind kind, CORINFO_S
             // StartsWith and EndsWith are not commutative
             return nullptr;
         }
-        cnsStr = op1->AsStrCon();
+        cnsStr = op1;
         varStr = op2;
     }
 
@@ -479,28 +519,11 @@ GenTree* Compiler::impUtf16StringComparison(StringComparisonKind kind, CORINFO_S
         needsNullcheck = false;
     }
 
-    int      cnsLength;
     char16_t str[MaxPossibleUnrollSize];
-    if (cnsStr->IsStringEmptyField())
+    int      cnsLength = readUtf16Constant(info.compCompHnd, cnsStr, str, MaxPossibleUnrollSize);
+    if ((cnsLength < 0) || (cnsLength > (int)getUnrollThreshold(MemcmpU16) / 2))
     {
-        // check for fake "" first
-        cnsLength = 0;
-        JITDUMP("Trying to unroll String.Equals|StartsWith|EndsWith(op1, \"\")...\n")
-    }
-    else
-    {
-        cnsLength = info.compCompHnd->getStringLiteral(cnsStr->gtScpHnd, cnsStr->gtSconCPX, str, MaxPossibleUnrollSize);
-        if (cnsLength < 0)
-        {
-            // We were unable to get the literal (e.g. dynamic context)
-            return nullptr;
-        }
-        if (cnsLength > ((int)getUnrollThreshold(MemcmpU16) / 2))
-        {
-            JITDUMP("UTF16 data is too long to unroll - bail out.\n");
-            return nullptr;
-        }
-        JITDUMP("Trying to unroll String.Equals|StartsWith|EndsWith(op1, \"cns\")...\n")
+        return nullptr;
     }
 
     // Create a temp which is safe to gtClone for varStr

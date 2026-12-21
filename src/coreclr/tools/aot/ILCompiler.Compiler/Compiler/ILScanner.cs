@@ -267,7 +267,7 @@ namespace ILCompiler
 
         public ReadOnlyFieldPolicy GetReadOnlyFieldPolicy()
         {
-            return new ScannedReadOnlyPolicy(MarkedNodes);
+            return new ScannedReadOnlyPolicy((ILScanNodeFactory)_factory, MarkedNodes);
         }
 
         public TypeMapManager GetTypeMapManager()
@@ -988,13 +988,25 @@ namespace ILCompiler
         {
             private HashSet<FieldDesc> _writtenFields = new();
 
-            public ScannedReadOnlyPolicy(ImmutableArray<DependencyNodeCore<NodeFactory>> markedNodes)
+            private readonly HashSet<FieldDesc> _exposedStatics;
+
+            public override bool CanUseFrozenStatic(FieldDesc field) =>
+                field.IsStatic && field.IsInitOnly && !field.OwningType.HasInstantiation &&
+                !field.StaticBase.IsThreadLocal() && !field.HasRva && !_exposedStatics.Contains(field) && IsReadOnly(field);
+
+            public ScannedReadOnlyPolicy(ILScanNodeFactory factory, ImmutableArray<DependencyNodeCore<NodeFactory>> markedNodes)
             {
+                _exposedStatics = new HashSet<FieldDesc>(factory.ExposedStatics.Keys);
                 foreach (var node in markedNodes)
                 {
                     if (node is NotReadOnlyFieldNode writtenField)
                     {
                         _writtenFields.Add(writtenField.Field);
+                    }
+                    else if (factory.Target.IsLlvmCodegen && node is ReflectedFieldNode reflected && reflected.Field.IsStatic &&
+                             reflected.Field.FieldType.IsGCPointer && !reflected.Field.FieldType.IsString)
+                    {
+                        _exposedStatics.Add(reflected.Field);
                     }
                 }
             }
