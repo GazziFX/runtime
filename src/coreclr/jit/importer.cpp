@@ -9866,7 +9866,9 @@ void Compiler::impImportBlockCode(BasicBlock* block)
                             if (newTree != nullptr)
                             {
                                 op1 = newTree;
-                                goto FIELD_DONE;
+                                // A known value can still belong to a lazily initialized class.
+                                // Preserve the same initialization path as a normal static load.
+                                goto FIELD_INIT;
                             }
                         }
                         FALLTHROUGH;
@@ -9930,6 +9932,7 @@ void Compiler::impImportBlockCode(BasicBlock* block)
                     impAnnotateFieldIndir(op1->AsIndir());
                 }
 
+            FIELD_INIT:
                 // Check if the class needs explicit initialization.
                 if (fieldInfo.fieldFlags & CORINFO_FLG_FIELD_INITCLASS)
                 {

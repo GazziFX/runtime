@@ -1459,6 +1459,29 @@ namespace ILCompiler
                     }
                     break;
 
+                    case ILOpcode.shr_un:
+                    {
+                        StackEntry count = stack.Pop();
+                        StackEntry value = stack.Pop();
+
+                        // The count is int32 or native int. The result retains the left operand's
+                        // stack kind. C# >>> masks the count according to the target operand width.
+                        if (count.ValueKind is not (StackValueKind.Int32 or StackValueKind.NativeInt))
+                            return Status.Fail(methodIL.OwningMethod, opcode);
+
+                        int shift = count.ValueKind.WithNormalizedNativeInt(context) == StackValueKind.Int64
+                            ? unchecked((int)count.Value.AsInt64())
+                            : count.Value.AsInt32();
+
+                        if (value.ValueKind.WithNormalizedNativeInt(context) == StackValueKind.Int32)
+                            stack.Push(value.ValueKind, ValueTypeValue.FromInt32(value.Value.AsInt32() >>> shift));
+                        else if (value.ValueKind.WithNormalizedNativeInt(context) == StackValueKind.Int64)
+                            stack.Push(value.ValueKind, ValueTypeValue.FromInt64(value.Value.AsInt64() >>> shift));
+                        else
+                            return Status.Fail(methodIL.OwningMethod, opcode);
+                    }
+                    break;
+
                     case ILOpcode.or:
                     case ILOpcode.shl:
                     case ILOpcode.add:

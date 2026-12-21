@@ -22,6 +22,7 @@ internal class Program
         TestUntouchedThreadStaticInitialized.Run();
         TestPointers.Run();
         TestConstants.Run();
+        TestUnsignedShift.Run();
         TestArray.Run();
         TestArrayOutOfRange.Run();
         TestMdArray.Run();
@@ -254,6 +255,29 @@ class TestConstants
         Assert.AreEqual(20000000000, s_hugeInt);
         Assert.AreEqual(3.14f, s_float);
         Assert.AreEqual(3.14, s_double);
+    }
+}
+
+class TestUnsignedShift
+{
+    static uint s_word = 0x80000001u;
+    static ulong s_long = 0x8000000000000001ul;
+    static nuint s_native = 0x80000001u;
+    static int s_count = 1;
+    static uint s_half = s_word >> s_count;
+    static ulong s_halfLong = s_long >> s_count;
+    static nuint s_halfNative = s_native >> s_count;
+    static uint s_lastBit = s_word >> -s_count;
+    static ulong s_lastBitLong = s_long >> -s_count;
+
+    public static void Run()
+    {
+        Assert.IsPreinitialized(typeof(TestUnsignedShift));
+        Assert.AreEqual(true, s_half == 0x40000000u);
+        Assert.AreEqual(true, s_halfLong == 0x4000000000000000ul);
+        Assert.AreEqual(true, s_halfNative == 0x40000000u);
+        Assert.AreEqual(true, s_lastBit == 1u);
+        Assert.AreEqual(true, s_lastBitLong == 1ul);
     }
 }
 
