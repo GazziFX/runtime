@@ -4,6 +4,10 @@
 #include "jitpch.h"
 #include "hwintrinsic.h"
 
+#ifdef TARGET_LLVM
+#include "llvm.h"
+#endif // TARGET_LLVM
+
 #ifdef FEATURE_HW_INTRINSICS
 
 static const HWIntrinsicInfo hwIntrinsicInfoArray[] = {
@@ -1264,6 +1268,12 @@ NamedIntrinsic HWIntrinsicInfo::resolveId(Compiler*              comp,
     }
 #endif
 
+#ifdef TARGET_LLVM
+    // NAOT-LLVM: Only advertise general vector acceleration on full-width SIMD hardware.
+    if (isHardwareAcceleratedProp && isa == InstructionSet_Vector128 && comp->m_llvm->SupportsNativeVector128() &&
+        comp->m_llvm->PrefersScalarVectorFallback())
+        return NI_IsSupported_False;
+#endif
     if (isSupportedProp || isHardwareAcceleratedProp)
     {
         // The `compSupportsHWIntrinsic` above validates `compSupportsIsa` indicating
@@ -1616,7 +1626,7 @@ GenTree* Compiler::impSimdCreate(
     {
         GenTree* op1 = impStackTop().val;
 
-#ifdef TARGET_WASMARCH
+#if defined(TARGET_WASMARCH) && !defined(TARGET_LLVM) // NAOT-LLVM: the LLVM backend supports non-constant broadcasts.
         if (!(op1->IsIntegralConst() || op1->IsCnsFltOrDbl()))
         {
             // Vector*.Create(T) with a non-constant operand is not yet supported on Wasm.
@@ -2262,6 +2272,15 @@ GenTree* Compiler::impHWIntrinsic(NamedIntrinsic        intrinsic,
     {
         return nullptr;
     }
+
+#ifdef TARGET_LLVM
+    // NAOT-LLVM: only expand the intrinsics the LLVM backend can generate code for. The others are
+    // left as calls to their managed (software) implementations.
+    if (!mustExpand && !m_llvm->IsHWIntrinsicSupported(intrinsic, simdBaseType))
+    {
+        return nullptr;
+    }
+#endif // TARGET_LLVM
 
     if (simdBaseType != TYP_UNDEF)
     {
@@ -4619,10 +4638,32 @@ GenTree* Compiler::impXplatIntrinsic(NamedIntrinsic        intrinsic,
             }
 #endif
 
+#ifdef TARGET_LLVM
+            // NAOT-LLVM: A sign change is exact. Let the managed expression fold
+            // into adds and subtracts without extending the live ranges of the products.
+            if (simdBaseType == TYP_FLOAT && m_llvm->SupportsVectorFmaEstimate() &&
+                impStackTop(1).val->IsCnsVec())
+            {
+                const auto& lanes = impStackTop(1).val->AsVecCon()->gtSimdVal;
+                bool signs = true;
+                for (unsigned i = 0; i < simdSize / sizeof(float); i++)
+                    signs &= (lanes.u32[i] & 0x7FFFFFFF) == 0x3F800000;
+                if (signs)
+                    return nullptr;
+            }
+#endif
             op3 = impSIMDPopStack();
             op2 = impSIMDPopStack();
             op1 = impSIMDPopStack();
 
+#ifdef TARGET_LLVM
+            // NAOT-LLVM: Preserve the permission to fuse this operation on PowerPC.
+            if (simdBaseType == TYP_FLOAT && m_llvm->SupportsVectorFmaEstimate())
+            {
+                retNode = gtNewSimdHWIntrinsicNode(retType, op1, op2, op3, intrinsic, simdBaseType, simdSize);
+                break;
+            }
+#endif
             bool isFmaSupported = varTypeIsFloating(simdBaseType);
 
 #if defined(TARGET_XARCH)
@@ -4965,7 +5006,18 @@ GenTree* Compiler::impXplatIntrinsic(NamedIntrinsic        intrinsic,
         {
             assert((sig->numArgs == 2) || (sig->numArgs == 3));
 
-            bool isShuffleNative = (intrinsic != NI_Vector_Shuffle);
+#ifdef TARGET_LLVM
+            // NAOT-LLVM: Keep word indices intact instead of expanding them to little-endian byte masks.
+            if (intrinsic == NI_Vector_Shuffle && sig->numArgs == 2 && genTypeSize(simdBaseType) == 4 &&
+                m_llvm->UsesConsoleWordShuffle())
+            {
+                op2 = impSIMDPopStack();
+                op1 = impSIMDPopStack();
+                retNode = gtNewSimdHWIntrinsicNode(retType, op1, op2, NI_PackedSimd_Swizzle, TYP_INT, simdSize);
+                break;
+            }
+#endif
+            bool isShuffleNative    = (intrinsic != NI_Vector_Shuffle);
 
             GenTree* indices = impStackTop(0).val;
 

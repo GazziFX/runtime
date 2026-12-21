@@ -13086,7 +13086,7 @@ static bool IsByrefStoreForwardingType(var_types type)
         case TYP_DOUBLE:
             return true;
         case TYP_LONG:
-            return LOWER_DECOMPOSE_LONGS == 0;
+            return TARGET_POINTER_SIZE == 8; // NAOT-LLVM: 64-bit targets operate on a full long.
         case TYP_REF:
         case TYP_BYREF:
             return true;
@@ -13498,6 +13498,9 @@ bool Compiler::fgValueNumberConstLoad(GenTreeIndir* tree)
             uint8_t buffer[maxElementSize] = {0};
             if (info.compCompHnd->getStaticFieldContent(fieldHandle, buffer, size, (int)byteOffset))
             {
+                // TODO-LLVM: swaps the constant into host order; remove once the JIT supports a target byte order that
+                // differs from the host. See issue #394.
+                gtTargetToHostOrder(tree->TypeGet(), buffer); // NAOT-LLVM: the buffer holds target memory.
                 ValueNum vn = vnStore->VNForGenericCon(tree->TypeGet(), buffer);
                 tree->gtVNPair.SetBoth(vn);
                 return true;
@@ -13535,6 +13538,9 @@ bool Compiler::fgValueNumberConstLoad(GenTreeIndir* tree)
                 }
                 else
                 {
+                    // TODO-LLVM: swaps the constant into host order; remove once the JIT supports a target byte order
+                    // that differs from the host. See issue #394.
+                    gtTargetToHostOrder(tree->TypeGet(), buffer); // NAOT-LLVM: the buffer holds target memory.
                     ValueNum vn = vnStore->VNForGenericCon(tree->TypeGet(), buffer);
                     assert(!vnStore->IsVNObjHandle(vn));
                     tree->gtVNPair.SetBoth(vn);
@@ -15101,14 +15107,14 @@ void Compiler::fgValueNumberHelperCallFunc(GenTreeCall* call, VNFunc vnf, ValueN
 
     CallArg* curArg = args->Args().begin().GetArg();
 
-#if defined(TARGET_WASMARCH)
+#if defined(TARGET_WASMARCH) && !defined(TARGET_LLVM) // NAOT-LLVM: the shadow stack argument is added in lowering.
     if (curArg->GetWellKnownArg() == WellKnownArg::WasmShadowStackPointer)
     {
         // Ignore the Wasm shadow stack pointer argument.
         //
         curArg = curArg->GetNext();
     }
-#endif // defined(TARGET_WASMARCH)
+#endif // defined(TARGET_WASMARCH) && !defined(TARGET_LLVM)
 
     if (nArgs == 0)
     {

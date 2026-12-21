@@ -35,7 +35,7 @@ using ReflectionPointer = System.Reflection.Pointer;
 
 namespace Internal.Runtime.Augments
 {
-    public static unsafe class RuntimeAugments
+    public static unsafe partial class RuntimeAugments
     {
         /// <summary>
         /// Callbacks used for metadata-based stack trace resolution.
@@ -633,25 +633,40 @@ namespace Internal.Runtime.Augments
             return modulePath;
         }
 
-        // Resolve wrapper stubs, optionally including unboxing stubs that supply an instantiation argument.
-        // Return the original pointer if no matching wrapper is found.
+        // if functionPointer points at an import or unboxing stub, find the target of the stub
+        public static IntPtr GetCodeTarget(IntPtr functionPointer)
+        {
+// TODO-LLVM: portable lookup of unboxing stub targets through a side table; remove once the runtime can resolve stub targets without decoding code. See issue #418.
+#if FEATURE_PORTABLE_GET_UNBOXING_STUB_TARGET
+            IntPtr targetFunctionPointer = UnboxingStubTargetsMap.GetTargetOfUnboxingStub(functionPointer);
+            return targetFunctionPointer != 0 ? targetFunctionPointer : functionPointer;
+#else
+            return RuntimeImports.RhGetCodeTarget(functionPointer);
+#endif
+        }
+
         public static IntPtr GetTargetOfWrapperStub(IntPtr functionPointer, bool includeInstantiatingStubs)
             => GetTargetOfWrapperStub(functionPointer, includeInstantiatingStubs, out _);
 
+        public static IntPtr GetTargetOfUnboxingAndInstantiatingStub(IntPtr functionPointer)
+        {
+#if FEATURE_PORTABLE_GET_UNBOXING_STUB_TARGET
+            return UnboxingStubTargetsMap.GetTargetOfUnboxingAndInstantiatingStub(functionPointer);
+#else
+            return RuntimeImports.RhGetTargetOfUnboxingAndInstantiatingStub(functionPointer);
+#endif
+        }
+
         public static IntPtr GetTargetOfWrapperStub(IntPtr functionPointer, bool includeInstantiatingStubs, out bool isInstantiatingStub)
         {
-#if TARGET_WASMARCH
-            return UnboxingStubMap.GetTarget(functionPointer, includeInstantiatingStubs, out isInstantiatingStub);
-#else
             isInstantiatingStub = false;
-            IntPtr target = RuntimeImports.RhGetCodeTarget(functionPointer);
+            IntPtr target = GetCodeTarget(functionPointer);
             if (target != functionPointer || !includeInstantiatingStubs)
                 return target;
 
-            target = RuntimeImports.RhGetTargetOfUnboxingAndInstantiatingStub(functionPointer);
+            target = GetTargetOfUnboxingAndInstantiatingStub(functionPointer);
             isInstantiatingStub = target != IntPtr.Zero;
             return isInstantiatingStub ? target : functionPointer;
-#endif
         }
 
         //==============================================================================================

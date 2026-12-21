@@ -147,7 +147,7 @@ void ThreadStore::AttachCurrentThread(bool fAcquireThreadStoreLock)
 
     pTS->m_ThreadList.InsertHead(pAttachingThread);
 
-#if defined(TARGET_UNIX) && !defined(TARGET_WASMARCH)
+#if defined(TARGET_UNIX) && !defined(TARGET_WASM) // NAOT-LLVM: WASM has no signals. Native LLVM targets need the map for faults.
     if (!InsertThreadIntoSignalSafeMap(pAttachingThread->m_threadId, pAttachingThread))
     {
         PalPrintFatalError("\nFailed to insert thread into signal-safe map due to out of memory.\n");
@@ -318,7 +318,7 @@ void ThreadStore::SuspendAllThreads(bool waitForGCEvent)
         }
     }
 
-#if defined(TARGET_ARM) || defined(TARGET_ARM64) || defined(TARGET_LOONGARCH64)
+#if defined(TARGET_ARM) || defined(TARGET_ARM64) || defined(TARGET_LOONGARCH64) || defined(FEATURE_LLVM_WEAK_ORDERING) // NAOT-LLVM
     // Flush the store buffers on all CPUs, to ensure that all changes made so far are seen
     // by the GC threads. This only matters on weak memory ordered processors as
     // the strong memory ordered processors wouldn't have reordered the relevant writes.
@@ -337,7 +337,7 @@ void ThreadStore::ResumeAllThreads(bool waitForGCEvent)
     }
     END_FOREACH_THREAD
 
-#if defined(TARGET_ARM) || defined(TARGET_ARM64) || defined(TARGET_LOONGARCH64)
+#if defined(TARGET_ARM) || defined(TARGET_ARM64) || defined(TARGET_LOONGARCH64) || defined(FEATURE_LLVM_WEAK_ORDERING) // NAOT-LLVM
         // Flush the store buffers on all CPUs, to ensure that they all see changes made
         // by the GC threads. This only matters on weak memory ordered processors as
         // the strong memory ordered processors wouldn't have reordered the relevant reads.

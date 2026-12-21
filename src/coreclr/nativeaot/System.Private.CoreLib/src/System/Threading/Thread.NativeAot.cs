@@ -88,6 +88,9 @@ namespace System.Threading
             currentThread._threadState = (int)(state | ThreadState.Running);
             currentThread.PlatformSpecificInitializeExistingThread();
             currentThread._priority = currentThread.GetPriorityLive();
+#if TARGET_BROWSER && FEATURE_WASM_MANAGED_THREADS
+            currentThread.InitializeBrowserThread();
+#endif
             t_currentThread = currentThread;
 
             return currentThread;

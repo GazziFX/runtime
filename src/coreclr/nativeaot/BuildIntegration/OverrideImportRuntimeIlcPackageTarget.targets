@@ -1,0 +1,24 @@
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <!-- TODO-LLVM: re-implements the SDK's ImportRuntimeIlcPackageTarget; remove once the SDK selects the LLVM compiler pack. See issue #409. -->
+  <!-- NAOT-LLVM: Resolve the LLVM host and runtime packages because the SDK's ResolvedILCompilerPack selects the default compiler. -->
+  <Target Name="ImportRuntimeIlcPackageTarget" Condition="'$(BuildingFrameworkLibrary)' != 'true' and '$(_IlcReferencedAsPackage)' != 'false' and '$(_llvmPackageLayout)' == 'true'" DependsOnTargets="$(ImportRuntimeIlcPackageTargetDependsOn)" BeforeTargets="Publish">
+    <Error Condition="'@(PackageDefinitions)' == ''"
+           Text="The PackageDefinitions ItemGroup is required for target ImportRuntimeIlcPackageTarget" />
+
+    <PropertyGroup>
+      <_IlcHostPackageVersion Condition="'%(PackageDefinitions.Name)' == '$(_hostPackageName)'">%(PackageDefinitions.Version)</_IlcHostPackageVersion>
+      <_IlcRuntimePackageVersion Condition="'%(PackageDefinitions.Name)' == '$(_targetPackageName)'">%(PackageDefinitions.Version)</_IlcRuntimePackageVersion>
+    </PropertyGroup>
+
+    <Warning Condition="'$(_IlcHostPackageVersion)' != '$(_IlcRuntimePackageVersion)'"
+             Text="$(_hostPackageName) version ($(_IlcHostPackageVersion)) differs from the Microsoft.DotNet.ILCompiler.LLVM version ($(_IlcRuntimePackageVersion)). This will likely result in build or runtime failures." />
+
+    <PropertyGroup>
+      <IlcHostPackagePath Condition="'%(PackageDefinitions.Name)' == '$(_hostPackageName)'">%(PackageDefinitions.ResolvedPath)</IlcHostPackagePath>
+      <RuntimePackagePath Condition="'%(PackageDefinitions.Name)' == '$(_targetPackageName)'">%(PackageDefinitions.ResolvedPath)</RuntimePackagePath>
+    </PropertyGroup>
+    <Error Condition="'$(IlcHostPackagePath)' == ''" Text="Missing LLVM compiler package '$(_hostPackageName)'." />
+    <Error Condition="'$(RuntimePackagePath)' == ''" Text="Missing LLVM runtime package '$(_targetPackageName)'." />
+
+  </Target>
+</Project>

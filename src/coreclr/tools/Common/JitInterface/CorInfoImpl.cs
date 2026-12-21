@@ -143,7 +143,7 @@ namespace Internal.JitInterface
         }
 
         [DllImport(JitSupportLibrary)]
-        private static extern CorJitResult JitCompileMethod(out IntPtr exception,
+        internal static extern CorJitResult JitCompileMethod(out IntPtr exception,
             IntPtr jit, IntPtr thisHandle, IntPtr callbacks,
             ref CORINFO_METHOD_INFO info, uint flags, out IntPtr nativeEntry, out uint codeSize);
 
@@ -174,6 +174,9 @@ namespace Internal.JitInterface
         {
             jitStartup(GetJitHost(JitConfigProvider.UnmanagedInstance));
             JitSetOs(JitPointerAccessor.Get(), os);
+#if !READYTORUN
+            JitInitializeLlvm();
+#endif
         }
 
         public CorInfoImpl()
@@ -430,7 +433,8 @@ namespace Internal.JitInterface
 #endif
             }
 
-            if (codeSize < _code.Length)
+            // Llvm never allocMems, so _code is always null
+            if (_code != null && codeSize < _code.Length)
             {
                 if (_compilation.TypeSystemContext.Target.Architecture != TargetArchitecture.ARM64
                     && _compilation.TypeSystemContext.Target.Architecture != TargetArchitecture.LoongArch64
@@ -1164,7 +1168,29 @@ namespace Internal.JitInterface
         private bool isIntrinsic(CORINFO_METHOD_STRUCT_* ftn)
         {
             MethodDesc method = HandleToObject(ftn);
-            return method.IsIntrinsic || HardwareIntrinsicHelpers.IsHardwareIntrinsic(method);
+            // NAOT-LLVM: Native vector widths use the target CPU checks emitted by ILC.
+            return IsJitIntrinsic(method) || HardwareIntrinsicHelpers.IsHardwareIntrinsic(method);
+        }
+
+        private static bool IsJitIntrinsic(MethodDesc method)
+        {
+            if (!method.IsIntrinsic)
+                return false;
+
+            // NAOT-LLVM: Explicit [Intrinsic] annotations on ISA members must not bypass the ILC body.
+            if (method.Context.Target.IsLlvmCodegen && !method.Context.Target.IsWasm &&
+                HardwareIntrinsicHelpers.IsHardwareIntrinsic(method, includeLlvm: true))
+                return false;
+
+            // NAOT-LLVM: The universal JIT can only expand 128-bit numerics intrinsics.
+            if (method.Context.Target.IsLlvmCodegen && method.Context.Target.MaximumSimdVectorLength > SimdVectorLength.Vector128Bit &&
+                method.OwningType is MetadataType owner && owner.Namespace == "System.Numerics"u8 &&
+                (owner.Name == "Vector"u8 || owner.Name == "Vector`1"u8))
+                return false;
+
+            return !(method.Context.Target.IsLlvmCodegen && !method.Context.Target.IsWasm &&
+                method.Name == "get_IsHardwareAccelerated"u8 && method.OwningType is MetadataType type &&
+                type.Namespace == "System.Runtime.Intrinsics"u8 && type.Name != "Vector128"u8);
         }
 
         private bool canValueClassInstancePointerEscape(CORINFO_METHOD_STRUCT_* ftn)
@@ -1217,7 +1243,8 @@ namespace Internal.JitInterface
 
             if (method.IsSynchronized)
                 result |= CorInfoFlag.CORINFO_FLG_SYNCH;
-            if (method.IsIntrinsic)
+            // NAOT-LLVM: Match isIntrinsic for the vector width checks.
+            if (IsJitIntrinsic(method))
                 result |= CorInfoFlag.CORINFO_FLG_INTRINSIC;
             if (method.IsVirtual)
             {
@@ -1272,7 +1299,9 @@ namespace Internal.JitInterface
                 // NoOptimization implies NoInlining.
                 result |= CorInfoFlag.CORINFO_FLG_DONT_INLINE;
             }
-            else if (method.IsAggressiveInlining)
+            // NAOT-LLVM: Inline the IL stubs so LLVM can optimize the operands in the caller.
+            else if (method.IsAggressiveInlining || (method.Context.Target.IsLlvmCodegen && !method.Context.Target.IsWasm &&
+                HardwareIntrinsicHelpers.IsHardwareIntrinsic(method, includeLlvm: true)))
             {
                 result |= CorInfoFlag.CORINFO_FLG_FORCEINLINE;
             }
@@ -1446,6 +1475,15 @@ namespace Internal.JitInterface
 #if !READYTORUN
             // Inlining an async callee can introduce suspension points in the root method.
             if (calleeMethod.IsAsyncCall() && !MethodBeingCompiled.CanHaveAsyncSuspensionPoints())
+            {
+                return CorInfoInline.INLINE_FAIL;
+            }
+
+            // TODO-LLVM: needed by the unboxing thunk target tables and the method-level stack trace data; remove once the runtime does not
+            // depend on code addresses for these. See issue #399.
+            // NAOT-LLVM: the targets of unboxing thunks must have bodies of their own. Both the portable mapping
+            // from the thunks to their targets and the stack trace metadata (thunks do not have it) rely on this.
+            if (_compilation.TypeSystemContext.Target.IsWasm && _compilation.TypeSystemContext.IsSpecialUnboxingThunk(MethodBeingCompiled))
             {
                 return CorInfoInline.INLINE_FAIL;
             }
@@ -1907,11 +1945,21 @@ namespace Internal.JitInterface
                 callingConventions = methodDesc.Signature.GetStandaloneMethodSignatureCallingConventions();
             }
 
+#if !READYTORUN
+            // NAOT-LLVM: Classify vectorcall aggregates before the importer adds a hidden return buffer.
+            if (methodDesc.Signature.IsLlvmVectorCall(methodDesc))
+                return GetLlvmVectorCallConvention(callingConventions, out suppressGCTransition);
+#endif
             return ToCorInfoCallConvExtension(callingConventions, out suppressGCTransition);
         }
 
         private static CorInfoCallConvExtension GetUnmanagedCallConv(MethodSignature signature, out bool suppressGCTransition)
         {
+#if !READYTORUN
+            // NAOT-LLVM: Indirect calls need the same vectorcall classification as direct calls.
+            if (signature.IsLlvmVectorCall())
+                return GetLlvmVectorCallConvention(signature.GetStandaloneMethodSignatureCallingConventions(), out suppressGCTransition);
+#endif
             return ToCorInfoCallConvExtension(signature.GetStandaloneMethodSignatureCallingConventions(), out suppressGCTransition);
         }
 
@@ -2455,7 +2503,9 @@ namespace Internal.JitInterface
             if (_compilation.IsEffectivelySealed(type))
                 result |= CorInfoFlag.CORINFO_FLG_FINAL;
 
-            if (type.IsIntrinsic)
+            // NAOT-LLVM: Pass wide Vector<T> as a struct just like Vector256<T> and Vector512<T>.
+            if (type.IsIntrinsic && !(type.Context.Target.IsLlvmCodegen && type.Context.Target.MaximumSimdVectorLength > SimdVectorLength.Vector128Bit &&
+                type is MetadataType vector && VectorOfTFieldLayoutAlgorithm.IsVectorOfTType(vector)))
                 result |= CorInfoFlag.CORINFO_FLG_INTRINSIC_TYPE;
 
             if (metadataType != null)
@@ -3728,11 +3778,18 @@ namespace Internal.JitInterface
 
             pEEInfoOut.osPageSize = 0x1000;
 
+#if !READYTORUN
+            if (_compilation.NodeFactory.Target.IsWasm)
+            {
+                pEEInfoOut.maxUncheckedOffsetForNullObject = _compilation.TypeSystemContext.WasmGlobalBase - 1;
+            }
+#else
             if (_compilation.NodeFactory.Target.IsWasm)
             {
                 // TODO: Set this value to 0 for Wasm
                 pEEInfoOut.maxUncheckedOffsetForNullObject = 1024 - 1;
             }
+#endif
             else if (_compilation.NodeFactory.Target.IsWindows)
             {
                 pEEInfoOut.maxUncheckedOffsetForNullObject = 32 * 1024 - 1;
@@ -4932,6 +4989,12 @@ namespace Internal.JitInterface
         {
             TargetArchitecture arch = _compilation.TypeSystemContext.Target.Architecture;
 
+            if (_compilation.TypeSystemContext.Target.IsLlvmCodegen)
+            {
+                // NAOT-LLVM: Match the JIT binary by pointer size. The output architecture stays in TargetDetails.
+                return (uint)(_compilation.TypeSystemContext.Target.PointerSize == 8 ? CorInfoArch.CORINFO_ARCH_LLVM64 : CorInfoArch.CORINFO_ARCH_LLVM32);
+            }
+
             switch (arch)
             {
                 case TargetArchitecture.X86:
@@ -5013,7 +5076,9 @@ namespace Internal.JitInterface
                 flags.Set(CorJitFlag.CORJIT_FLAG_PGO_INSTR);
 #endif
 
-            flags.InstructionSetFlags.Add(_compilation.InstructionSetSupport.OptimisticFlags);
+            // NAOT-LLVM: The universal LLVM JIT interprets ISA bit positions using the WebAssembly table.
+            if (!_compilation.TypeSystemContext.Target.IsLlvmCodegen || _compilation.TypeSystemContext.Target.IsWasm)
+                flags.InstructionSetFlags.Add(_compilation.InstructionSetSupport.OptimisticFlags);
 
             // Set the rest of the flags that don't make sense to expose publicly.
             flags.Set(CorJitFlag.CORJIT_FLAG_AOT);
@@ -5237,7 +5302,6 @@ namespace Internal.JitInterface
             pDynamicPgo = false;
             return pgoResults.hr;
         }
-
 #if READYTORUN
         private InstructionSetFlags _actualInstructionSetSupported;
         private InstructionSetFlags _actualInstructionSetUnsupported;
@@ -5310,7 +5374,8 @@ namespace Internal.JitInterface
 #else
         private bool notifyInstructionSetUsage(InstructionSet instructionSet, bool supportEnabled, bool preserveNegativeDependency)
         {
-            instructionSet = InstructionSetFlags.ConvertToImpliedInstructionSetForVectorInstructionSets(_compilation.TypeSystemContext.Target.Architecture, instructionSet);
+            // NAOT-LLVM: the instruction sets of LLVM codegen are those of the abstract LLVM (WASM) machine, not the target architecture.
+            instructionSet = InstructionSetFlags.ConvertToImpliedInstructionSetForVectorInstructionSets(_compilation.InstructionSetSupport.Architecture, instructionSet);
 
             Debug.Assert(!_compilation.InstructionSetSupport.NonSpecifiableFlags.HasInstructionSet(instructionSet));
 

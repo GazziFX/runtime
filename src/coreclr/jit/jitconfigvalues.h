@@ -920,7 +920,53 @@ CONFIG_INTEGER(JitUseScalableVectorT, "JitUseScalableVectorT", 0)
 CONFIG_INTEGER(JitDispIns, "JitDispIns", 0)
 #endif // defined(TARGET_LOONGARCH64)
 
-#if defined(TARGET_WASMARCH)
+#if defined(TARGET_LLVM)
+// NAOT-LLVM: console code generation knobs, see llvmconsole.cpp.
+RELEASE_CONFIG_INTEGER(LlvmConsoleOz, "LlvmConsoleOz", 0)
+RELEASE_CONFIG_INTEGER(LlvmPpcDisableCrBits, "LlvmPpcDisableCrBits", 0)
+RELEASE_CONFIG_INTEGER(LlvmHorizonThumb, "LlvmHorizonThumb", 0)
+RELEASE_CONFIG_INTEGER(LlvmConsoleMergeFunctions, "LlvmConsoleMergeFunctions", 0)
+RELEASE_CONFIG_INTEGER(LlvmNdsThumb, "LlvmNdsThumb", 0)
+// Emit code that the embedded code overlay packer can move between cache slots (eng/embedded/overlays).
+RELEASE_CONFIG_INTEGER(LlvmMovableCode, "LlvmMovableCode", 0)
+// Resolve frozen string literals through overlay_literal, so they can stay in storage until first use.
+RELEASE_CONFIG_INTEGER(LlvmLazyLiterals, "LlvmLazyLiterals", 0)
+RELEASE_CONFIG_INTEGER(JitVerifyLlvmIR, "JitVerifyLlvmIR", 0)
+RELEASE_CONFIG_INTEGER(JitCheckLlvmIR, "JitCheckLlvmIR", 0)
+RELEASE_CONFIG_INTEGER(JitRunLssaTests, "JitRunLssaTests", 0)
+RELEASE_CONFIG_INTEGER(JitGcStress, "JitGcStress", 0)
+// Store null to shadow stack slots of spilled GC values that are dead at a safe point, so that conservative
+// scanning does not keep them alive. Off by default: it costs ~1.8% code size (Blazor template, brotli).
+RELEASE_CONFIG_INTEGER(JitClearDeadShadowSlots, "JitClearDeadShadowSlots", 0)
+// NAOT-LLVM: ILC selects the tag by target platform, which cannot be inferred from JIT bitness.
+// TODO-LLVM: remove once the EE reports the function pointer tag through the JIT-EE interface. See issue #406.
+RELEASE_CONFIG_INTEGER(JitFatPointerMask, "JitFatPointerMask", 2)
+// NAOT-LLVM: native method alignment requested by ILC, in bytes. Zero keeps the backend default.
+RELEASE_CONFIG_INTEGER(JitLlvmFunctionAlignment, "JitLlvmFunctionAlignment", 0)
+// Give volatile accesses acquire/release ordering and make memory barriers full fences.
+RELEASE_CONFIG_INTEGER(JitOrderedVolatile, "JitOrderedVolatile", 0)
+// The smallest size in bytes of a block copy without GC references that is emitted as llvm.memmove, 0 for never.
+RELEASE_CONFIG_INTEGER(JitMemmoveCopyMinSize, "JitMemmoveCopyMinSize", 0)
+// Poll for a GC suspension on every loop back edge, for threads that cannot be hijacked.
+RELEASE_CONFIG_INTEGER(JitGcPollLoops, "JitGcPollLoops", 0)
+// TODO-LLVM: a run-time switch for the target byte order; remove once the JIT supports a target byte order that differs
+// from the host. See issue #394.
+// NAOT-LLVM: the target is big-endian: the host-built JIT must not assume host byte order for target data.
+RELEASE_CONFIG_INTEGER(JitBigEndian, "JitBigEndian", 0)
+// NAOT-LLVM: The compact embedded allocator omits the sync word.
+RELEASE_CONFIG_INTEGER(JitCompactObjectHeaders, "JitCompactObjectHeaders", 0)
+
+CONFIG_STRING(JitDumpSymbol, "JitDumpSymbol")
+CONFIG_STRING(JitEnableLssaRange, "JitEnableLssaRange")
+// Fail fast when a frame would overflow the shadow stack, or a localloc the native stack. 0 turns the checks off.
+RELEASE_CONFIG_INTEGER(JitStackOverflowChecks, "JitStackOverflowChecks", 1)
+// On WASM, check the native stack in the prolog of methods that make calls and whose native frame is likely to
+// have more than this many bytes (hexadecimal). FFFFFFFF turns the check off.
+RELEASE_CONFIG_INTEGER(JitNativeFrameCheckThreshold, "JitNativeFrameCheckThreshold", 0)
+#elif defined(TARGET_WASMARCH)
+// Set this to 1 to turn NYI_WASM into R2R unsupported failures instead of asserts.
+RELEASE_CONFIG_INTEGER(JitWasmNyiToR2RUnsupported, "JitWasmNyiToR2RUnsupported", 0)
+
 // Specify methods that will fail with R2R unsupported after codegen.
 // Useful for bypassing methods that compile cleanly but have invalid Wasm codegen.
 CONFIG_STRING(JitR2RUnsupportedRange, "JitR2RUnsupportedRange")

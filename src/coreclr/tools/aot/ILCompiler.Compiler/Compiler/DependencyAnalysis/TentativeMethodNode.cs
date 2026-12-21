@@ -29,7 +29,7 @@ namespace ILCompiler.DependencyAnalysis
             _methodNode = methodNode;
         }
 
-        protected virtual ISymbolNode GetTarget(NodeFactory factory)
+        protected virtual IMethodNode GetTarget(NodeFactory factory)
         {
             // If the class library doesn't provide this helper, the optimization is disabled.
             MethodDesc helper = factory.TypeSystemContext.GetOptionalHelperEntryPoint("ThrowHelpers"u8, "ThrowBodyRemoved"u8);

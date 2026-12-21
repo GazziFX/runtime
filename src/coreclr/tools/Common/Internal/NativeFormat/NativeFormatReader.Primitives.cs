@@ -25,6 +25,11 @@ namespace Internal.NativeFormat
         public static ushort ReadUInt16(ref byte* stream)
         {
             ushort result = Unsafe.ReadUnaligned<ushort>(stream); // Assumes little endian and unaligned access
+// TODO-LLVM: swaps NativeFormat reads on big-endian targets; remove once ILC and the type system support big-endian
+// targets. See issue #395.
+#if BIGENDIAN // NAOT-LLVM: the format is little-endian on every target.
+            result = (ushort)((result >> 8) | (result << 8));
+#endif
             stream += 2;
             return result;
         }
@@ -32,6 +37,11 @@ namespace Internal.NativeFormat
         public static uint ReadUInt32(ref byte* stream)
         {
             uint result = Unsafe.ReadUnaligned<uint>(stream); // Assumes little endian and unaligned access
+// TODO-LLVM: swaps NativeFormat reads on big-endian targets; remove once ILC and the type system support big-endian
+// targets. See issue #395.
+#if BIGENDIAN // NAOT-LLVM: the format is little-endian on every target.
+            result = ReverseEndianness(result);
+#endif
             stream += 4;
             return result;
         }
@@ -39,10 +49,22 @@ namespace Internal.NativeFormat
         public static ulong ReadUInt64(ref byte* stream)
         {
             ulong result = Unsafe.ReadUnaligned<ulong>(stream); // Assumes little endian and unaligned access
+// TODO-LLVM: swaps NativeFormat reads on big-endian targets; remove once ILC and the type system support big-endian
+// targets. See issue #395.
+#if BIGENDIAN // NAOT-LLVM: the format is little-endian on every target.
+            result = ((ulong)ReverseEndianness((uint)result) << 32) | ReverseEndianness((uint)(result >> 32));
+#endif
             stream += 8;
             return result;
         }
 
+// TODO-LLVM: the byte swap of NativeFormat reads; remove once ILC and the type system support big-endian targets. See
+// issue #395.
+#if BIGENDIAN // NAOT-LLVM: the byte swap of the readers above.
+        private static uint ReverseEndianness(uint value) =>
+            (value >> 24) | ((value >> 8) & 0xFF00) | ((value << 8) & 0xFF0000) | (value << 24);
+
+#endif
         public static unsafe float ReadFloat(ref byte* stream)
         {
             uint value = ReadUInt32(ref stream);

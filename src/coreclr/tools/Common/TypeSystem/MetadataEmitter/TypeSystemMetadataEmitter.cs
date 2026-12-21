@@ -676,6 +676,9 @@ namespace Internal.TypeSystem
                 case MethodSignatureFlags.UnmanagedCallingConventionThisCall:
                     sigCallingConvention = SignatureCallingConvention.ThisCall;
                     break;
+                case MethodSignatureFlags.UnmanagedCallingConventionFastCall: // NAOT-LLVM
+                    sigCallingConvention = SignatureCallingConvention.FastCall;
+                    break;
                 case MethodSignatureFlags.UnmanagedCallingConvention:
                     // [TODO] sigCallingConvention = SignatureCallingConvention.Unmanaged;
                     sigCallingConvention = (SignatureCallingConvention)9;

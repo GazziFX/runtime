@@ -13,6 +13,12 @@
   <ItemGroup Condition="'$(TargetsUnix)'=='true'">
     <ILLinkSubstitutionsXmls Include="ILLink\ILLink.Substitutions.Unix.xml" />
   </ItemGroup>
+  <ItemGroup Condition="'$(TargetsBrowser)'=='true'">
+    <ILLinkSubstitutionsXmls Include="ILLink\ILLink.Substitutions.Browser.xml" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(TargetsWasm)'=='true'">
+    <ILLinkSubstitutionsXmls Include="ILLink\ILLink.Substitutions.Wasm.xml" />
+  </ItemGroup>
 
   <!-- Note that various places in SPCL depend on this resource name i.e. TplEventSource -->
   <ItemGroup Label="Embedded Resources">
@@ -29,10 +35,9 @@
     <RuntimeBasePath>..\..\Runtime.Base\src\</RuntimeBasePath>
   </PropertyGroup>
 
-  <PropertyGroup>
+  <!-- NAOT-LLVM: Only threaded runtimes use the portable thread pool and timer. -->
+  <PropertyGroup Condition="'$(TargetsSingleThreadedWasm)' != 'true'">
     <FeaturePortableThreadPool>true</FeaturePortableThreadPool>
-  </PropertyGroup>
-  <PropertyGroup>
     <FeaturePortableTimer>true</FeaturePortableTimer>
   </PropertyGroup>
   <PropertyGroup>
@@ -132,6 +137,8 @@
     <Compile Include="Internal\Runtime\ThreadStatics.cs" Condition="'$(FeatureMultithreading)' == 'true'" />
     <Compile Include="Internal\Runtime\CompilerHelpers\StartupCode\StartupCodeHelpers.Extensions.cs" />
     <Compile Include="Internal\Runtime\CompilerHelpers\InteropHelpers.cs" />
+    <!-- NAOT-LLVM: native targets can resolve P/Invokes using the platform loader. -->
+    <Compile Include="Internal\Runtime\CompilerHelpers\InteropHelpers.LazyPInvoke.NotSupported.cs" Condition="'$(TargetsWasm)' == 'true'" />
     <Compile Include="Internal\Runtime\CompilerHelpers\LdTokenHelpers.cs" />
     <Compile Include="Internal\Runtime\CompilerHelpers\RuntimeInteropData.cs" />
   </ItemGroup>
@@ -223,8 +230,10 @@
     <Compile Include="System\Runtime\GCSettings.NativeAot.cs" />
     <Compile Include="System\Runtime\InteropServices\TypeMapLazyDictionary.NativeAot.cs" />
     <Compile Include="System\Runtime\TypeLoaderExports.cs" />
-    <Compile Include="System\Runtime\ThunkPool.cs" Condition="'$(FeatureThunkPool)' == 'true'" />
-    <Compile Include="System\Runtime\ThunkPool.NotSupported.cs" Condition="'$(FeatureThunkPool)' != 'true'" />
+    <!-- NAOT-LLVM: Only WebAssembly needs fixed pools. Native targets can map more thunk blocks on demand. -->
+    <Compile Include="System\Runtime\ThunkPool.cs" Condition="'$(TargetsWasm)' != 'true'" />
+    <Compile Include="System\Runtime\ThunkPool.Llvm.cs" Condition="'$(TargetsWasm)' == 'true'" />
+    <Compile Include="System\Runtime\InteropServices\ComEventsHelper.NativeAot.cs" Condition="'$(FeatureCominterop)' == 'true'" />
     <Compile Include="System\Runtime\InteropServices\ComWrappers.NativeAot.cs" Condition="'$(FeatureComWrappers)' == 'true'" />
     <Compile Include="System\Runtime\InteropServices\GCHandle.NativeAot.cs" />
     <Compile Include="System\Runtime\InteropServices\IDynamicInterfaceCastable.cs" />
@@ -246,14 +255,19 @@
     <Compile Include="System\RuntimeExceptionHelpers.cs" />
     <Compile Include="System\EETypePtr.cs" />
     <Compile Include="System\Runtime\RuntimeImports.cs" />
+    <Compile Include="System\Runtime\RuntimeImports.Llvm.cs" Condition="'$(TargetsLlvm)' == 'true'" />
+    <!-- NAOT-LLVM: Only the browser runtime provides JavaScript stack capture. -->
+    <Compile Include="System\Runtime\RuntimeImports.Browser.cs" Condition="'$(TargetsBrowser)' == 'true'" />
     <Compile Include="System\ModuleHandle.cs" />
     <Compile Include="System\RuntimeFieldHandle.cs" />
     <Compile Include="System\Text\StringBuilder.NativeAot.cs" />
     <Compile Include="System\Threading\ManagedThreadId.Multithreading.cs" Condition="'$(FeatureMultithreading)' == 'true'" />
     <Compile Include="System\Threading\ManagedThreadId.SingleThreading.cs" Condition="'$(FeatureMultithreading)' != 'true'" />
     <Compile Include="System\Threading\Interlocked.cs" />
-    <Compile Include="System\Threading\ObjectHeader.NativeAot.cs" />
-    <Compile Include="System\Threading\SyncTable.cs" />
+    <!-- NAOT-LLVM: Embedded compact heaps have no negative object offsets. -->
+    <Compile Include="System\Threading\ObjectHeader.Compact.Llvm.cs" Condition="'$(NativeAotLlvm)' == 'true' and '$(NativeAotLlvmCompactObjectHeaders)' == 'ON'" />
+    <Compile Include="System\Threading\ObjectHeader.NativeAot.cs" Condition="'$(NativeAotLlvm)' != 'true' or '$(NativeAotLlvmCompactObjectHeaders)' != 'ON'" />
+    <Compile Include="System\Threading\SyncTable.cs" Condition="'$(NativeAotLlvm)' != 'true' or '$(NativeAotLlvmCompactObjectHeaders)' != 'ON'" />
     <Compile Include="System\Threading\Thread.NativeAot.cs" />
     <Compile Include="System\Type.NativeAot.cs" />
     <Compile Include="System\TypedReference.cs" />
@@ -319,6 +333,27 @@
   <ItemGroup Condition="'$(TargetsWasmArch)' == 'true'">
     <Compile Include="Internal\Runtime\UnboxingStubMap.cs" />
   </ItemGroup>
+
+  <!-- NAOT-LLVM: Sources for LLVM code generation and Wasm platforms. -->
+  <ItemGroup Condition="'$(TargetsLlvm)' == 'true'">
+    <Compile Include="Internal\Runtime\Augments\RuntimeAugments.Llvm.cs" />
+    <Compile Include="Internal\Runtime\CompilerServices\UnboxingStubTargetsMap.cs" />
+    <Compile Include="Internal\Runtime\Augments\RuntimeAugments.Browser.cs" Condition="'$(TargetsBrowser)' == 'true'" />
+    <Compile Include="System\Exception.NativeAot.Browser.cs" Condition="'$(TargetsBrowser)' == 'true'" />
+    <Compile Include="System\Diagnostics\StackTrace.NativeAot.Browser.cs" Condition="'$(TargetsBrowser)' == 'true'" />
+    <Compile Include="System\Diagnostics\StackFrame.NativeAot.Llvm.cs" />
+    <Compile Include="System\Diagnostics\StackFrame.NativeAot.Browser.cs" Condition="'$(TargetsBrowser)' == 'true'" />
+    <Compile Include="System\Threading\WasmJspi.Browser.cs" Condition="'$(TargetsBrowser)' == 'true'" />
+    <Compile Include="System\Threading\WasmJspi.Browser.Threads.cs" Condition="'$(TargetsBrowser)' == 'true' and '$(WasmEnableThreads)' == 'true'" />
+    <Compile Include="System\Threading\Thread.NativeAot.Wasm.cs" Condition="'$(TargetsWasm)' == 'true' and '$(WasmEnableThreads)' == 'true'" />
+    <Compile Include="System\Threading\WasiEventLoop.Wasi.Threads.cs" Condition="'$(TargetsWasi)' == 'true' and '$(WasmEnableThreads)' == 'true'" />
+  </ItemGroup>
+
+  <!-- NAOT-LLVM: Single-threaded Wasm has no worker or finalizer threads. -->
+  <PropertyGroup>
+    <DefineConstants Condition="'$(TargetsSingleThreadedWasm)' == 'true'">$(DefineConstants);FEATURE_SINGLE_THREADED</DefineConstants>
+  </PropertyGroup>
+
   <ItemGroup>
     <Compile Include="$(CompilerCommonPath)\System\Collections\Generic\ArrayBuilder.cs">
       <Link>ArrayBuilder.cs</Link>
@@ -453,6 +488,7 @@
     <Compile Include="System\Reflection\Runtime\PropertyInfos\NativeFormat\NativeFormatRuntimePropertyInfo.cs" />
     <Compile Include="System\Reflection\Runtime\PropertyInfos\RuntimePropertyInfo.cs" />
     <Compile Include="System\Reflection\Runtime\TypeInfos\NativeFormat\NativeFormatRuntimeNamedTypeInfo.cs" />
+    <Compile Include="System\Reflection\Runtime\TypeInfos\NativeFormat\NativeFormatRuntimeNamedTypeInfo.DefiningScope.cs" />
     <Compile Include="System\Reflection\Runtime\TypeInfos\NativeFormat\NativeFormatRuntimeGenericParameterTypeInfo.cs" />
     <Compile Include="System\Reflection\Runtime\TypeInfos\NativeFormat\NativeFormatRuntimeNamedTypeInfo.UnificationKey.cs" />
     <Compile Include="System\Reflection\Runtime\TypeInfos\NativeFormat\NativeFormatRuntimeTypeInfo.CoreGetDeclared.cs" />
@@ -495,6 +531,8 @@
     <DefineConstants Condition="'$(Platform)' == 'arm'">FEATURE_64BIT_ALIGNMENT;$(DefineConstants)</DefineConstants>
     <DefineConstants Condition="'$(Platform)' == 'armel'">FEATURE_64BIT_ALIGNMENT;$(DefineConstants)</DefineConstants>
     <DefineConstants Condition="'$(Platform)' == 'wasm'">FEATURE_64BIT_ALIGNMENT;$(DefineConstants)</DefineConstants>
+    <!-- NAOT-LLVM: Resolve unboxing stubs through the portable map. -->
+    <DefineConstants Condition="'$(TargetsLlvm)' == 'true'">FEATURE_PORTABLE_GET_UNBOXING_STUB_TARGET;$(DefineConstants)</DefineConstants>
 
     <IntermediatesDir>$(ArtifactsObjDir)\coreclr\$(TargetOS).$(TargetArchitecture).$(CoreCLRConfiguration)</IntermediatesDir>
     <IntermediatesDir Condition="'$(Ninja)' == 'false' and $([MSBuild]::IsOsPlatform('Windows'))">$(IntermediatesDir)\ide</IntermediatesDir>
@@ -506,17 +544,27 @@
     <Compile Include="$(RuntimeBasePath)System\Runtime\DispatchResolve.cs">
       <Link>Runtime.Base\src\System\Runtime\DispatchResolve.cs</Link>
     </Compile>
-    <Compile Include="$(RuntimeBasePath)System\Runtime\__Finalizer.cs">
+    <!-- NAOT-LLVM: native LLVM uses the regular finalizer thread. -->
+    <Compile Include="$(RuntimeBasePath)System\Runtime\__Finalizer.cs" Condition="'$(TargetsSingleThreadedWasm)' != 'true'">
       <Link>Runtime.Base\src\System\Runtime\__Finalizer.cs</Link>
+    </Compile>
+    <Compile Include="$(RuntimeBasePath)System\Runtime\__Finalizer.SingleThreaded.cs" Condition="'$(TargetsSingleThreadedWasm)' == 'true'">
+      <Link>Runtime.Base\src\System\Runtime\__Finalizer.SingleThreaded.cs</Link>
     </Compile>
     <Compile Include="$(RuntimeBasePath)System\Runtime\MethodTable.Runtime.cs">
       <Link>Runtime.Base\src\System\Runtime\MethodTable.Runtime.cs</Link>
     </Compile>
-    <Compile Include="$(RuntimeBasePath)System\Runtime\ExceptionHandling.cs">
+    <Compile Include="$(RuntimeBasePath)System\Runtime\ExceptionHandling.cs" Condition="'$(TargetsLlvm)' != 'true'">
       <Link>Runtime.Base\src\System\Runtime\ExceptionHandling.cs</Link>
+    </Compile>
+    <Compile Include="$(RuntimeBasePath)System\Runtime\ExceptionHandling.Llvm.cs" Condition="'$(TargetsLlvm)' == 'true'">
+      <Link>Runtime.Base\src\System\Runtime\ExceptionHandling.Llvm.cs</Link>
     </Compile>
     <Compile Include="$(RuntimeBasePath)System\Runtime\InternalCalls.cs">
       <Link>Runtime.Base\src\System\Runtime\InternalCalls.cs</Link>
+    </Compile>
+    <Compile Include="$(RuntimeBasePath)System\Runtime\InternalCalls.Llvm.cs" Condition="'$(TargetsLlvm)' == 'true'">
+      <Link>Runtime.Base\src\System\Runtime\InternalCalls.Llvm.cs</Link>
     </Compile>
     <Compile Include="$(RuntimeBasePath)System\Runtime\RuntimeExports.cs">
       <Link>Runtime.Base\src\System\Runtime\RuntimeExports.cs</Link>
@@ -528,21 +576,13 @@
       <Link>Runtime.Base\src\System\Runtime\TypeCast.cs</Link>
     </Compile>
   </ItemGroup>
-  <ItemGroup Condition="'$(InPlaceRuntime)' == 'true'">
-    <Compile Include="$(IntermediatesDir)\nativeaot\Runtime\AsmOffsets.cs" />
-    <ProjectReference Include="$(CoreClrProjectRoot)runtime.proj"
-                      Condition="'$(ClrRuntimeBuildSubsets)' != ''"
-                      ReferenceOutputAssembly="false"
-                      Private="false"
-                      SkipGetTargetFrameworkProperties="true"
-                      AdditionalProperties="$(ClrRuntimeBuildSubsets);$(TargetCxxLibraryProperties);Configuration=$(CoreCLRConfiguration)" />
-  </ItemGroup>
-
-  <ItemGroup Condition="'$(IsGraphBuild)' == 'true'">
-    <ProjectReferenceTargets Include="GetTargetPath" Targets="Build" />
-  </ItemGroup>
+  <!-- NAOT-LLVM: Use the same runtime layout in both CoreLib projects. -->
+  <Import Project="..\..\NativeAotAsmOffsets.targets" Condition="'$(InPlaceRuntime)' == 'true'" />
 
   <Import Project="$(LibrariesProjectRoot)\System.Private.CoreLib\src\System.Private.CoreLib.Shared.projitems" Label="Shared" />
+
+  <!-- NAOT-LLVM: Record the native LLVM offsets hash for the embedded SDK. -->
+  <Import Project="LlvmFlavor.targets" Condition="'$(InPlaceRuntime)' == 'true' and '$(NativeAotLlvm)' == 'true' and '$(TargetsWasm)' != 'true'" />
 
   <ItemGroup>
     <Compile Include="System\Threading\Thread.NativeAot.Multithreading.cs" Condition="'$(FeatureMultithreading)' == 'true'" />

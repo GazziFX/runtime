@@ -267,6 +267,8 @@
 #error Cannot define both TARGET_WASMARCH and TARGET_RISCV64
 #endif
 
+#elif defined(TARGET_LLVM) // NAOT-LLVM: the abstract machine of the 64-bit LLVM Jit.
+
 #else
 #error Unsupported or unset target architecture
 #endif
@@ -383,6 +385,11 @@ void* __cdecl operator new[](std::size_t size, std::align_val_t alignment, const
 #define UNIX_AMD64_ABI_ONLY(x)
 #endif // defined(UNIX_AMD64_ABI)
 
+// For LLVM targets, the "register" size is not meaningful (e. g. doubles are 8 bytes on 32 bit targets)
+#if defined(DEBUG) && !defined(TARGET_LLVM)
+#define DEBUG_ARG_SLOTS
+#endif
+
 #if defined(TARGET_LOONGARCH64)
 #define UNIX_LOONGARCH64_ONLY_ARG(x) , x
 #define UNIX_LOONGARCH64_ONLY(x)     x
@@ -461,6 +468,10 @@ const IL_OFFSET BAD_IL_OFFSET = 0xffffffff;
 
 const unsigned BAD_VAR_NUM    = UINT_MAX;
 const uint16_t BAD_LCL_OFFSET = UINT16_MAX;
+
+#if defined(TARGET_LLVM)
+const unsigned BAD_LLVM_ARG_NUM = UINT_MAX;
+#endif
 
 // Code can't be more than 2^31 in any direction.  This is signed, so it should be used for anything that is
 // relative to something else.

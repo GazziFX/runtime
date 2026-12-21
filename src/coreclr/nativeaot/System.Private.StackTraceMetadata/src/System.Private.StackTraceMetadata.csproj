@@ -32,4 +32,12 @@
     <Compile Include="..\..\System.Private.CoreLib\src\System\Runtime\CompilerServices\AnalysisCharacteristicAttribute.cs" />
     <Compile Include="..\..\Runtime.Base\src\System\Runtime\CompilerServices\IntrinsicAttribute.cs" />
   </ItemGroup>
+
+  <ItemGroup>
+    <!-- NAOT-LLVM: the LLVM stack walker reads compiler-generated call site tables. -->
+    <Compile Include="Internal\StackTraceMetadata\StackTraceMetadata.NotLlvm.cs" Condition="'$(TargetsLlvm)' != 'true'" />
+    <Compile Include="Internal\StackTraceMetadata\StackTraceMetadata.Llvm.cs" Condition="'$(TargetsLlvm)' == 'true'" />
+    <Compile Include="Internal\StackTraceMetadata\StackTraceMetadata.Llvm.NonBrowser.cs" Condition="'$(TargetsLlvm)' == 'true' and '$(TargetsBrowser)' != 'true'" />
+    <Compile Include="Internal\StackTraceMetadata\StackTraceMetadata.Browser.cs" Condition="'$(TargetsBrowser)' == 'true'" />
+  </ItemGroup>
 </Project>

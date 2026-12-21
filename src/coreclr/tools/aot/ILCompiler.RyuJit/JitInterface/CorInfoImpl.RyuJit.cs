@@ -31,11 +31,11 @@ namespace Internal.JitInterface
     {
         private const CORINFO_RUNTIME_ABI TargetABI = CORINFO_RUNTIME_ABI.CORINFO_NATIVEAOT_ABI;
 
-        private int SizeOfReversePInvokeTransitionFrame => 2 * PointerSize;
+        private int SizeOfReversePInvokeTransitionFrame => (_compilation.TypeSystemContext.Target.IsLlvmCodegen ? 1 : 2) * PointerSize;
 
         private RyuJitCompilation _compilation;
         private MethodDebugInformation _debugInfo;
-        private MethodCodeNode _methodCodeNode;
+        private IMethodCodeNode _methodCodeNode;
         private DebugLocInfo[] _debugLocInfos;
         private DebugVarInfo[] _debugVarInfos;
         private readonly UnboxingMethodDescFactory _unboxingThunkFactory = new UnboxingMethodDescFactory();
@@ -63,7 +63,7 @@ namespace Internal.JitInterface
             return ObjectToHandle(asyncResumptionStub);
         }
 
-        public void CompileMethod(MethodCodeNode methodCodeNodeNeedingCode, MethodIL methodIL = null)
+        public void CompileMethod(IMethodCodeNode methodCodeNodeNeedingCode, MethodIL methodIL = null)
         {
             _methodCodeNode = methodCodeNodeNeedingCode;
             _isFallbackBodyCompilation = methodIL != null;
@@ -471,9 +471,9 @@ namespace Internal.JitInterface
 
         private ISymbolNode GetHelperFtnUncached(CorInfoHelpFunc ftnNum, out MethodDesc helperMethod)
         {
+            ReadyToRunHelper id = ReadyToRunHelper.Invalid;
             helperMethod = null;
-
-            ReadyToRunHelper id;
+            string mangledName = null;
 
             switch (ftnNum)
             {
@@ -501,6 +501,9 @@ namespace Internal.JitInterface
                 case CorInfoHelpFunc.CORINFO_HELP_THROWNULLREF:
                     id = ReadyToRunHelper.ThrowNullRef;
                     break;
+                case CorInfoHelpFunc.CORINFO_HELP_THROWMISALIGN:
+                    id = ReadyToRunHelper.ThrowMisalign;
+                    break;
                 case CorInfoHelpFunc.CORINFO_HELP_THROWDIVZERO:
                     id = ReadyToRunHelper.ThrowDivZero;
                     break;
@@ -512,6 +515,9 @@ namespace Internal.JitInterface
                     break;
                 case CorInfoHelpFunc.CORINFO_HELP_THROW_NOT_IMPLEMENTED:
                     id = ReadyToRunHelper.ThrowNotImplemented;
+                    break;
+                case CorInfoHelpFunc.CORINFO_HELP_THROW_ENTRYPOINT_NOT_FOUND_EXCEPTION: // NAOT-LLVM: unresolved WebAssembly imports.
+                    id = ReadyToRunHelper.ThrowEntryPointNotFound;
                     break;
                 case CorInfoHelpFunc.CORINFO_HELP_THROW_PLATFORM_NOT_SUPPORTED:
                     id = ReadyToRunHelper.ThrowPlatformNotSupported;
@@ -783,6 +789,10 @@ namespace Internal.JitInterface
                 case CorInfoHelpFunc.CORINFO_HELP_GETCLASSFROMMETHODPARAM:
                     return _compilation.NodeFactory.MethodEntrypoint(_compilation.NodeFactory.TypeSystemContext.GetCoreLibEntryPoint("Internal.Runtime.CompilerHelpers"u8, "SharedCodeHelpers"u8, "GetClassHandleFromMethodParam"u8, null));
 
+                case CorInfoHelpFunc.CORINFO_HELP_CHECK_OBJ:
+                    mangledName = "RhpCheckObj";
+                    break;
+
                 case CorInfoHelpFunc.CORINFO_HELP_GVMLOOKUP_FOR_SLOT:
                     id = ReadyToRunHelper.GVMLookupForSlot;
                     break;
@@ -810,12 +820,46 @@ namespace Internal.JitInterface
                 case CorInfoHelpFunc.CORINFO_HELP_DISPATCH_INDIRECT_CALL:
                     return _compilation.NodeFactory.ExternIndirectFunctionSymbol(new Utf8String("__guard_dispatch_icall_fptr"u8));
 
+                case CorInfoHelpFunc.CORINFO_HELP_LLVM_EH_CATCH:
+                    mangledName = "RhpHandleExceptionWasmCatch";
+                    break;
+                case CorInfoHelpFunc.CORINFO_HELP_LLVM_EH_POP_UNWOUND_VIRTUAL_FRAMES:
+                    mangledName = "RhpPopUnwoundSparseVirtualFrames";
+                    break;
+                case CorInfoHelpFunc.CORINFO_HELP_LLVM_RESOLVE_INTERFACE_CALL_TARGET:
+                    mangledName = "RhpResolveInterfaceDispatch";
+                    break;
+                case CorInfoHelpFunc.CORINFO_HELP_LLVM_EH_PUSH_VIRTUAL_UNWIND_FRAME:
+                    mangledName = "RhpPushSparseVirtualUnwindFrame";
+                    break;
+                case CorInfoHelpFunc.CORINFO_HELP_LLVM_EH_REVERSE_PINVOKE_ENTER_AND_PUSH_VIRTUAL_UNWIND_FRAME:
+                    mangledName = "RhpReversePInvokeAndPushSparseVirtualUnwindFrame";
+                    break;
+                case CorInfoHelpFunc.CORINFO_HELP_LLVM_EH_POP_VIRTUAL_UNWIND_FRAME:
+                    mangledName = "RhpPopSparseVirtualUnwindFrame";
+                    break;
+                case CorInfoHelpFunc.CORINFO_HELP_LLVM_EH_REVERSE_PINVOKE_EXIT_AND_POP_VIRTUAL_UNWIND_FRAME:
+                    mangledName = "RhpReversePInvokeReturnAndPopSparseVirtualUnwindFrame";
+                    break;
+                case CorInfoHelpFunc.CORINFO_HELP_LLVM_EH_UNHANDLED_EXCEPTION:
+                    mangledName = "RhpHandleUnhandledException";
+                    break;
+                case CorInfoHelpFunc.CORINFO_HELP_LLVM_STRESS_GC:
+                    mangledName = "RhpGcStressOnce";
+                    break;
+
                 default:
                     throw new NotImplementedException(ftnNum.ToString());
             }
 
-            MethodDesc methodDesc = JitHelper.GetEntryPoint(_compilation.TypeSystemContext, id);
+            if (mangledName != null)
+            {
+                // NAOT-LLVM: these helpers use the managed shadow-stack convention.
+                var name = new Utf8String(mangledName);
+                return new ExternFunctionSymbolNode(name, null, false, false, false, new Internal.IL.LinkageMetadata(name));
+            }
 
+            MethodDesc methodDesc = helperMethod = JitHelper.GetEntryPoint(_compilation.TypeSystemContext, id);
             return methodDesc is null
                 ? _compilation.NodeFactory.ReadyToRunHelper(id)
                 : _compilation.NodeFactory.MethodEntrypoint(methodDesc);
@@ -1797,7 +1841,12 @@ namespace Internal.JitInterface
                         || pResolvedToken.tokenType == CorInfoTokenKind.CORINFO_TOKENKIND_Newarr
                         || pResolvedToken.tokenType == CorInfoTokenKind.CORINFO_TOKENKIND_Box
                         || pResolvedToken.tokenType == CorInfoTokenKind.CORINFO_TOKENKIND_Constrained
-                        || pResolvedToken.tokenType == CorInfoTokenKind.CORINFO_TOKENKIND_Method)
+                        || pResolvedToken.tokenType == CorInfoTokenKind.CORINFO_TOKENKIND_Method
+                        // NAOT-LLVM: an awaited call needs the same instantiating argument as an ordinary one. Without
+                        // this, a static method of a shared generic type that is only ever called by awaiting it gets
+                        // an unconstructed type (no dictionary) as its generic context.
+                        // TODO-LLVM: fix carried locally; remove once upstream passes the instantiating argument for awaited calls. See issue #405.
+                        || pResolvedToken.tokenType == CorInfoTokenKind.CORINFO_TOKENKIND_Await)
                 {
                     helperId = ReadyToRunHelperId.TypeHandle;
                 }
@@ -2014,10 +2063,9 @@ namespace Internal.JitInterface
         {
             get
             {
-                if (_compilation.TypeSystemContext.Target.IsWasm)
+                if (_compilation.TypeSystemContext.Target.IsLlvmCodegen)
                 {
-                    // m_pThread, m_ShadowSP.
-                    return 2 * PointerSize;
+                    return 0; // Shadow stack top pointer used as the transition frame.
                 }
 
                 // struct PInvokeTransitionFrame:
@@ -2391,12 +2439,24 @@ namespace Internal.JitInterface
                 if (valueOffset >= strDataOffset && (long)frozenStr.Data.Length * 2 >= (long)(valueOffset - strDataOffset) + bufferSize)
                 {
                     int offset = valueOffset - strDataOffset;
-                    fixed (char* pStr = frozenStr.Data)
+                    // TODO-LLVM: string content in the target byte order; remove once ILC and the type system support
+                    // big-endian targets. See issue #395.
+                    // NAOT-LLVM: copy the characters in the byte order of the target.
+                    if (_compilation.TypeSystemContext.Target.IsLittleEndian)
                     {
-                        new Span<byte>((byte*)pStr + offset, bufferSize).CopyTo(
-                            new Span<byte>(buffer, bufferSize));
-                        return true;
+                        fixed (char* pStr = frozenStr.Data)
+                        {
+                            new Span<byte>((byte*)pStr + offset, bufferSize).CopyTo(
+                                new Span<byte>(buffer, bufferSize));
+                        }
                     }
+                    else
+                    {
+                        // NAOT-LLVM: the content is the target's memory: FrozenStringNode writes the characters in its byte order.
+                        for (int i = 0; i < bufferSize; i++)
+                            buffer[i] = (byte)(frozenStr.Data[(offset + i) / 2] >> (((offset + i) % 2 == 0) ? 8 : 0));
+                    }
+                    return true;
                 }
             }
             // TODO: handle FrozenObjectNode

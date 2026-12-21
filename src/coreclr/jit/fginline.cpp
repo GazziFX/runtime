@@ -8,6 +8,10 @@
 #pragma hdrstop
 #endif
 
+#ifdef TARGET_LLVM
+#include "llvm.h" // NAOT-LLVM
+#endif
+
 // Flowgraph Inline Support
 
 #ifdef DEBUG
@@ -1602,6 +1606,9 @@ void Compiler::fgInvokeInlineeCompiler(GenTreeCall* call, InlineResult* inlineRe
 #endif // DEBUG
 
     fgInsertInlineeBlocks(&inlineInfo);
+#ifdef TARGET_LLVM
+    inlineInfo.InlineRoot->m_llvm->RecordInlineeLocals(&inlineInfo); // NAOT-LLVM: describe the locals for the debugger.
+#endif // TARGET_LLVM
 
 #ifdef DEBUG
 

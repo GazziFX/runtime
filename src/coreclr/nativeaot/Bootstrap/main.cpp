@@ -11,6 +11,12 @@
 #include <windows.h>
 #endif
 
+#if defined(TARGET_WASI) || defined(HOST_WASM) || defined(TARGET_LLVM) // NAOT-LLVM: HOST_WASM and TARGET_LLVM for the startup failure message
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#endif
+
 //
 // This is the mechanism whereby multiple linked modules contribute their global data for initialization at
 // startup of the application.
@@ -139,6 +145,18 @@ void* PalGetModuleHandleFromPointer(void* pointer, bool pinModule = false);
 #define MANAGED_RUNTIME_EXPORT_NAME(_name) _name
 #endif
 
+#ifdef __wasm__
+// NAOT-LLVM: These declarations must match the definitions, although only the addresses are taken: with LTO,
+// "wasm-ld" replaces a function whose signatures differ with a trap. The first argument of a managed method is the
+// shadow stack.
+extern "C" void* GetRuntimeException(void* pShadowStack, int32_t id);
+extern "C" void RuntimeFailFast(void* pShadowStack, int32_t reason, void* exception, void* pExAddress, void* pExContext);
+extern "C" void AppendExceptionStackFrame(void* pShadowStack, void* exception, void* ip, int32_t flags);
+extern "C" void* ResolveDispatch(void* pShadowStack, void* pObject, void* pCell);
+extern "C" void* GetSystemArrayEEType(void* pShadowStack);
+extern "C" void OnFirstChanceException(void* pShadowStack, void* exception);
+extern "C" void OnUnhandledException(void* pShadowStack, void* exception);
+#else
 MANAGED_RUNTIME_EXPORT(GetRuntimeException)
 MANAGED_RUNTIME_EXPORT(RuntimeFailFast)
 MANAGED_RUNTIME_EXPORT(AppendExceptionStackFrame)
@@ -146,6 +164,7 @@ MANAGED_RUNTIME_EXPORT(ResolveDispatch)
 MANAGED_RUNTIME_EXPORT(GetSystemArrayEEType)
 MANAGED_RUNTIME_EXPORT(OnFirstChanceException)
 MANAGED_RUNTIME_EXPORT(OnUnhandledException)
+#endif
 #ifdef FEATURE_OBJCMARSHAL
 MANAGED_RUNTIME_EXPORT(ObjectiveCMarshalTryGetTaggedMemory)
 MANAGED_RUNTIME_EXPORT(ObjectiveCMarshalGetIsTrackedReferenceCallback)
@@ -164,18 +183,15 @@ extern "C" size_t ThreadEntryPoint(void* pContext);
 #endif // FEATURE_MULTITHREADING
 
 static const pfn c_classlibFunctions[] = {
-    &MANAGED_RUNTIME_EXPORT_NAME(GetRuntimeException),
-    &MANAGED_RUNTIME_EXPORT_NAME(RuntimeFailFast),
-#ifdef FEATURE_MULTITHREADING
+    // NAOT-LLVM: The casts are for the WASM declarations above.
+    (pfn)&MANAGED_RUNTIME_EXPORT_NAME(GetRuntimeException),
+    (pfn)&MANAGED_RUNTIME_EXPORT_NAME(RuntimeFailFast),
     (pfn)&ThreadEntryPoint,
-#else
-    nullptr,
-#endif
-    &MANAGED_RUNTIME_EXPORT_NAME(AppendExceptionStackFrame),
-    &MANAGED_RUNTIME_EXPORT_NAME(ResolveDispatch),
-    &MANAGED_RUNTIME_EXPORT_NAME(GetSystemArrayEEType),
-    &MANAGED_RUNTIME_EXPORT_NAME(OnFirstChanceException),
-    &MANAGED_RUNTIME_EXPORT_NAME(OnUnhandledException),
+    (pfn)&MANAGED_RUNTIME_EXPORT_NAME(AppendExceptionStackFrame),
+    (pfn)&MANAGED_RUNTIME_EXPORT_NAME(ResolveDispatch),
+    (pfn)&MANAGED_RUNTIME_EXPORT_NAME(GetSystemArrayEEType),
+    (pfn)&MANAGED_RUNTIME_EXPORT_NAME(OnFirstChanceException),
+    (pfn)&MANAGED_RUNTIME_EXPORT_NAME(OnUnhandledException),
 #ifdef FEATURE_OBJCMARSHAL
     &MANAGED_RUNTIME_EXPORT_NAME(ObjectiveCMarshalTryGetTaggedMemory),
     &MANAGED_RUNTIME_EXPORT_NAME(ObjectiveCMarshalGetIsTrackedReferenceCallback),
@@ -220,11 +236,18 @@ static int InitializeRuntime()
         /* isLibrary */ false
 #endif
         ))
+    {
+#if defined(HOST_WASM) || defined(TARGET_LLVM)
+        // NAOT-LLVM: the exit code alone does not tell a WASM host that the app never started.
+        fputs("Failed to initialize the .NET runtime.\n", stderr);
+#endif // HOST_WASM || TARGET_LLVM
         return -1;
+    }
 
     void * osModule = PalGetModuleHandleFromPointer((void*)&NATIVEAOT_ENTRYPOINT);
 
-#ifndef TARGET_WASMARCH
+// NAOT-LLVM: code compiled by the LLVM backend is not managed by a native code manager.
+#if !defined(HOST_WASM) && !defined(TARGET_LLVM)
     // TODO: pass struct with parameters instead of the large signature of RhRegisterOSModule
     if (!RhRegisterOSModule(
         osModule,
@@ -234,7 +257,7 @@ static int InitializeRuntime()
     {
         return -1;
     }
-#else // TARGET_WASMARCH
+#elif defined(TARGET_WASMARCH)
     if (!RhRegisterWasmModule(
         &__pdata_start, (uint32_t)(&__pdata_end - &__pdata_start),
         (void**)&c_classlibFunctions, _countof(c_classlibFunctions)))
@@ -277,13 +300,16 @@ int main(int argc, char* argv[])
     _cexit();
     ExitProcess(exitCode);
 #elif defined(TARGET_WASI)
-    // Returning from WASI Preview 2 main reduces the exit code to a boolean result.
-    exit(__managed__Main(argc, argv));
-#elif defined(TARGET_BROWSER)
-    // Same protocol as CoreCLR's RunMainInternal: if the managed Main was async, this first call
-    // is ignored and AsyncHelpers.HandleAsyncEntryPoint reports the real exit code later.
     int exitCode = __managed__Main(argc, argv);
-    SystemJS_ResolveMainPromise(exitCode);
+
+    // NAOT-LLVM: "wasi:cli/exit" only signals success or failure, so the host collapses all non-zero exit codes
+    // into one. Like the other runtimes, print the actual exit code for the test launchers when asked to.
+    const char* printExitCode = getenv("DOTNET_WASI_PRINT_EXIT_CODE");
+    if ((printExitCode != nullptr) && (strcmp(printExitCode, "1") == 0))
+    {
+        fprintf(stderr, "WASM EXIT %d\n", exitCode);
+    }
+
     return exitCode;
 #else
     return __managed__Main(argc, argv);

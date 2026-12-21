@@ -27,7 +27,8 @@ enum EHHandlerType
     EH_HANDLER_FILTER,
     EH_HANDLER_FAULT,
     EH_HANDLER_FINALLY,
-    EH_HANDLER_FAULT_WAS_FINALLY
+    EH_HANDLER_FAULT_WAS_FINALLY,
+    EH_HANDLER_COUNT
 };
 
 // ToCORINFO_EH_CLAUSE_FLAGS: Convert an internal EHHandlerType to a CORINFO_EH_CLAUSE_FLAGS value
@@ -112,6 +113,12 @@ struct EHblkDsc
     //   So this index points to the filter-handler funclet. If you want the filter
     //   funclet index, just subtract 1.
     unsigned short ebdFuncIndex;
+
+#ifdef TARGET_LLVM
+    // WASM backend rewrites the funclet table in a way that makes the above algorithm
+    // insufficient and so uses this auxiliary field for filter funclet indices.
+    unsigned short ebdFilterFuncIndex;
+#endif // TARGET_LLVM
 
     IL_OFFSET ebdTryBegOffset; // IL offsets of EH try/end regions as they are imported
     IL_OFFSET ebdTryEndOffset;

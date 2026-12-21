@@ -13,6 +13,9 @@
     </ItemGroup>
   </Target>
 
+  <PropertyGroup Condition="$(RuntimeIdentifier.EndsWith('wasm'))">
+    <DisableUnsupportedError>true</DisableUnsupportedError>
+  </PropertyGroup>
   <!--
     ============================================================
                                         NativeCompile
@@ -28,8 +31,27 @@
     regardless of whether ILLink itself runs.
     ============================================================
   -->
+  <!-- TODO-LLVM: works around the SDK's empty NativeCompile placeholder overriding our target; remove once the SDK lets the build integration
+       own NativeCompile for these targets. See issue #409. -->
+  <!-- NAOT-LLVM: the implementation lives in a separately named target. Our targets are consumed through a
+       NuGet package (without PublishAot), which means that they get imported before the SDK's own targets,
+       and the SDK's empty "NativeCompile" placeholder would thus override a definition made here. -->
   <Target Name="NativeCompile"
+          DependsOnTargets="_NativeCompileCore" />
+
+  <!-- NAOT-LLVM: runs the compilation after the SDK's placeholder in case it has indeed overridden ours. -->
+  <Target Name="_NativeCompileAfterSdkPlaceholder"
+          AfterTargets="NativeCompile"
+          DependsOnTargets="_NativeCompileCore" />
+
+  <Target Name="_NativeCompileCore"
           DependsOnTargets="_ComputeAssembliesToCompileToNative;LinkNative;CreateShimExes">
+
+    <PropertyGroup Condition="'$(DotNetJsApi)' == 'true' and '$(WasmRuntimeAssetsLocation)' != ''">
+      <!-- NAOT-LLVM: where the JS runtime goes, the same property as for the other WASM runtimes. By default
+           it is placed next to the application. -->
+      <_DotNetJsPublishDir>$(WasmRuntimeAssetsLocation)/</_DotNetJsPublishDir>
+    </PropertyGroup>
 
     <ItemGroup>
       <ResolvedFileToPublish Remove="@(_IlcManagedInputAssemblies)" />

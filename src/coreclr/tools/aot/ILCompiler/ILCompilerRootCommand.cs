@@ -12,7 +12,7 @@ using Internal.TypeSystem;
 
 namespace ILCompiler
 {
-    internal sealed class ILCompilerRootCommand : RootCommand
+    internal sealed partial class ILCompilerRootCommand : RootCommand
     {
         public Argument<Dictionary<string, string>> InputFilePaths { get; } =
             new("input-file-path") { CustomParser = result => Helpers.BuildPathDictionary(result.Tokens, true), Description = "Input file(s)", Arity = ArgumentArity.OneOrMore };
@@ -38,6 +38,9 @@ namespace ILCompiler
             new("--function-alignment") { Description = "Alignment in bytes of method bodies not optimized for size (a power of two)" };
         public Option<string[]> SatelliteFilePaths { get; } =
             new("--satellite") { DefaultValueFactory = _ => Array.Empty<string>(), Description = "Satellite assemblies associated with inputs/references" };
+        // NAOT-LLVM
+        public Option<string[]> ResourceKeys { get; } =
+            new("--resourcekeys") { DefaultValueFactory = _ => Array.Empty<string>(), Description = "<assembly>[,<type>[,<keys>]]: generated resource classes that return resource keys instead of messages" };
         public Option<bool> EnableDebugInfo { get; } =
             new("--debug", "-g") { Description = "Emit debugging information" };
         public Option<bool> UseDwarf5 { get; } =
@@ -126,6 +129,9 @@ namespace ILCompiler
             new("--guard") { Description = "Enable mitigations. Options: 'cf': CFG (Control Flow Guard, Windows only)" };
         public Option<bool> Dehydrate { get; } =
             new("--dehydrate") { Description = "Dehydrate runtime data structures" };
+        // NAOT-LLVM
+        public Option<bool> OmitCompositeTypeHashCodes { get; } =
+            new("--omitcompositetypehashcodes") { Description = "Compute the hash codes of composite types at runtime instead of storing them" };
         public Option<bool> PreinitStatics { get; } =
             new("--preinitstatics") { Description = "Interpret static constructors at compile time if possible (implied by -O)" };
         public Option<bool> NoPreinitStatics { get; } =
@@ -170,6 +176,8 @@ namespace ILCompiler
             new("--targetos") { Description = "Target OS for cross compilation" };
         public Option<bool?> TargetSingleThreaded { get; } =
             new("--target-single-threaded") { Description = "Override whether the target runtime is single-threaded. Single-threaded runtimes lay out [ThreadStatic] fields as regular statics. Defaults to true for WebAssembly targets." };
+        public Option<string> Codegen { get; } = // NAOT-LLVM: LLVM codegen is selectable for non-WASM targets.
+            new("--codegen") { Description = "Code generator (ryujit or llvm); WASM targets always use llvm", HelpName = "arg" };
         public Option<string> JitPath { get; } =
             new("--jitpath") { Description = "Path to JIT compiler library" };
         public Option<string> SingleMethodTypeName { get; } =
@@ -207,6 +215,7 @@ namespace ILCompiler
             Options.Add(OrderFile);
             Options.Add(FunctionAlignment);
             Options.Add(SatelliteFilePaths);
+            Options.Add(ResourceKeys); // NAOT-LLVM
             Options.Add(EnableDebugInfo);
             Options.Add(UseDwarf5);
             Options.Add(NativeLib);
@@ -251,6 +260,7 @@ namespace ILCompiler
             Options.Add(MaxVectorTBitWidth);
             Options.Add(Guard);
             Options.Add(Dehydrate);
+            Options.Add(OmitCompositeTypeHashCodes); // NAOT-LLVM
             Options.Add(PreinitStatics);
             Options.Add(NoPreinitStatics);
             Options.Add(InstrumentReachability);
@@ -272,9 +282,11 @@ namespace ILCompiler
             Options.Add(ConditionallyRootedAssemblies);
             Options.Add(TrimmedAssemblies);
             Options.Add(RootDefaultAssemblies);
+            InitializeLlvmOptions();
             Options.Add(TargetArchitecture);
             Options.Add(TargetOS);
             Options.Add(TargetSingleThreaded);
+            Options.Add(Codegen);
             Options.Add(JitPath);
             Options.Add(SingleMethodTypeName);
             Options.Add(SingleMethodName);

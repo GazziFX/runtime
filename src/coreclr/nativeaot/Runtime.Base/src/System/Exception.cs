@@ -57,6 +57,18 @@ namespace System
         public PlatformNotSupportedException() { }
     }
 
+    // NAOT-LLVM: used by "ThrowHelpers.ThrowEntryPointNotFoundException" in the in-place runtime.
+    internal sealed class EntryPointNotFoundException : Exception
+    {
+        public EntryPointNotFoundException() { }
+    }
+
+    // NAOT-LLVM: used by "ThrowHelpers.ThrowDataMisalignedException" in the in-place runtime.
+    internal sealed class DataMisalignedException : Exception
+    {
+        public DataMisalignedException() { }
+    }
+
     internal sealed class InvalidCastException : Exception
     {
         public InvalidCastException() { }

@@ -52,7 +52,7 @@ namespace ILCompiler.DependencyAnalysis
             dataBuilder.EmitShort(0);       // No interface map
             dataBuilder.EmitInt(_type.GetHashCode());
             OutputTypeManagerIndirection(factory, ref dataBuilder);
-            OutputWritableData(factory, ref dataBuilder);
+            OutputWritableData(factory, ref dataBuilder, relocsOnly); // NAOT-LLVM: inline cache initialization.
 
             // Generic composition only meaningful if there's variance
             if ((flags & (uint)EETypeFlags.GenericVarianceFlag) != 0)

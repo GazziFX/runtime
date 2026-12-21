@@ -14,8 +14,11 @@ namespace Internal.TypeSystem
         X64,
         X86,
         Wasm32,
+        Wasm64,
         LoongArch64,
         RiscV64,
-        Wasm64,
+        // NAOT-LLVM: 32-bit console targets have distinct native ABIs.
+        PowerPC,
+        Mipsel,
     }
 }

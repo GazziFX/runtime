@@ -162,6 +162,10 @@ namespace ILCompiler.DependencyAnalysis
             ModuleData = new PInvokeModuleData(metadata.Module, dllImportSearchPath, declaringModule);
 
             EntryPointName = metadata.Name;
+            // NAOT-LLVM: GetProcAddress needs the decorated x86 fastcall and vectorcall export names.
+            if (target.IsLlvmCodegen && target.IsWindows)
+                EntryPointName = Llvm.LlvmAbi.GetNativeImportName(EntryPointName, pInvokeLazyFixupField.TargetMethod,
+                    pInvokeLazyFixupField.NativeSignature, direct: false);
 
             CharSet charSetMangling = default;
             if (target.IsWindows && !metadata.Flags.ExactSpelling)

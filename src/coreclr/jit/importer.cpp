@@ -13,6 +13,7 @@ XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
 */
 
 #include "jitpch.h"
+
 #ifdef _MSC_VER
 #pragma hdrstop
 #endif
@@ -2723,12 +2724,9 @@ GenTree* Compiler::impImportLdvirtftn(GenTree*                thisPtr,
     // Wasm R2R cannot use the CORINFO_HELP_READYTORUN_VIRTUAL_FUNC_PTR fast path because it
     // relies on DelayLoad_Helper_Obj dynamic-helper thunks, which are not implemented on wasm.
     // Fall through to the runtime CORINFO_HELP_VIRTUAL_FUNC_PTR helper instead.
-#ifdef FEATURE_READYTORUN
-#ifdef TARGET_WASMARCH
-    else if (IsNativeAot())
-#else
+#if defined(FEATURE_READYTORUN) && (!defined(TARGET_WASMARCH) || defined(TARGET_LLVM)) // NAOT-LLVM: uses the R2R helper.
     else if (IsAot())
-#endif
+
     {
         if (!pCallInfo->exactContextNeedsRuntimeLookup)
         {
@@ -2750,7 +2748,7 @@ GenTree* Compiler::impImportLdvirtftn(GenTree*                thisPtr,
             call = gtNewRuntimeLookupHelperCallNode(&pCallInfo->codePointerLookup.runtimeLookup, ctxTree, nullptr);
         }
     }
-#endif // FEATURE_READYTORUN
+#endif // FEATURE_READYTORUN && (!TARGET_WASMARCH || TARGET_LLVM)
 
     if (call == nullptr)
     {
@@ -4040,6 +4038,9 @@ GenTree* Compiler::impImportStaticReadOnlyField(CORINFO_FIELD_HANDLE field, CORI
         assert(bufferSize >= genTypeSize(fieldType));
         if (info.compCompHnd->getStaticFieldContent(field, buffer, genTypeSize(fieldType)))
         {
+            // TODO-LLVM: swaps the constant into host order; remove once the JIT supports a target byte order that
+            // differs from the host. See issue #394.
+            gtTargetToHostOrder(fieldType, buffer); // NAOT-LLVM: the buffer holds target memory.
             GenTree* cnsValue = gtNewGenericCon(fieldType, buffer);
             if (cnsValue != nullptr)
             {
@@ -4174,6 +4175,9 @@ GenTree* Compiler::impImportStaticReadOnlyField(CORINFO_FIELD_HANDLE field, CORI
         unsigned structTempNum = lvaGrabTemp(true DEBUGARG("folding static readonly field struct"));
         lvaSetStruct(structTempNum, fieldClsHnd, false);
 
+        // TODO-LLVM: swaps the constant into host order; remove once the JIT supports a target byte order that differs
+        // from the host. See issue #394.
+        gtTargetToHostOrder(fieldVarType, buffer); // NAOT-LLVM: the buffer holds target memory.
         GenTree* constValTree = gtNewGenericCon(fieldVarType, buffer);
         assert(constValTree != nullptr);
 
@@ -6593,6 +6597,9 @@ void Compiler::impImportBlockCode(BasicBlock* block)
 
     int  prefixFlags = 0;
     bool explicitTailCall, constraintCall, readonlyCall;
+#ifdef TARGET_LLVM
+    bool isJmpCall = false; // NAOT-LLVM: see CEE_JMP.
+#endif // TARGET_LLVM
 
     unsigned numArgs = info.compArgsCount;
 
@@ -7451,6 +7458,27 @@ void Compiler::impImportBlockCode(BasicBlock* block)
                 {
                     BADCODE("Incompatible target for CEE_JMPs");
                 }
+
+#ifdef TARGET_LLVM
+                // NAOT-LLVM: we cannot jump to another function. Call the target with our own arguments instead and
+                // return what it returns, which only differs from the jump in the use of the stack. In an async
+                // version, this is the tail await of the target's async version, like "call; ret" would be.
+                for (unsigned ilArgNum = 0; ilArgNum < info.compILargsCount; ilArgNum++)
+                {
+                    impLoadArg(ilArgNum, opcodeOffs);
+                }
+
+                eeGetCallInfo(&resolvedToken, nullptr,
+                              CORINFO_CALLINFO_ALLOWINSTPARAM | CORINFO_CALLINFO_SECURITYCHECKS, &callInfo);
+                if (compIsAsyncVersion())
+                {
+                    prefixFlags |= PREFIX_IS_ASYNC_VERSION_TAIL_AWAIT;
+                }
+
+                isJmpCall = true;
+                opcode    = CEE_CALL;
+                goto CALL;
+#endif // TARGET_LLVM
 
                 op1 = new (this, GT_JMP) GenTreeVal(GT_JMP, TYP_VOID, (size_t)resolvedToken.hMethod);
 
@@ -9609,6 +9637,18 @@ void Compiler::impImportBlockCode(BasicBlock* block)
                     JITDUMP("\nDiscarding unused result after folded task await\n");
                     impDiscardTopOfStack();
                 }
+#ifdef TARGET_LLVM
+                if (isJmpCall)
+                {
+                    // NAOT-LLVM: return what the target of the jump returned.
+                    isJmpCall = false;
+                    if ((prefixFlags & PREFIX_IS_ASYNC_VERSION_TAIL_AWAIT) == 0)
+                    {
+                        prefixFlags &= ~PREFIX_TAILCALL;
+                        goto RET;
+                    }
+                }
+#endif // TARGET_LLVM
 
                 // For tail awaits we also import the ret right after.
                 // Also, we may have covariant cases like Task<int> return from a Task method,
@@ -9865,6 +9905,10 @@ void Compiler::impImportBlockCode(BasicBlock* block)
                         lclTyp = genActualType(lclTyp);
 #if BIGENDIAN
                         op1 = gtNewIconNode(0, lclTyp);
+#elif defined(TARGET_LLVM) // NAOT-LLVM: the byte order of the target is a Jit option.
+                        // TODO-LLVM: BitConverter.IsLittleEndian from the run-time switch; remove once the JIT supports
+                        // a target byte order that differs from the host. See issue #394.
+                        op1 = gtNewIconNode(JitConfig.JitBigEndian() != 0 ? 0 : 1, lclTyp);
 #else
                         op1 = gtNewIconNode(1, lclTyp);
 #endif
@@ -11712,8 +11756,9 @@ GenTree* Compiler::impStoreMultiRegValueToVar(GenTree*                    op,
     // TODO-1stClassStructs: Handle constant propagation and CSE-ing of multireg returns.
     ret->SetDoNotCSE();
 
+#if !defined(TARGET_LLVM)
     assert(IsMultiRegReturnedType(hClass, callConv) || op->IsMultiRegNode());
-
+#endif // !TARGET_LLVM
     return ret;
 }
 
@@ -12066,7 +12111,7 @@ bool Compiler::impReturnInstruction(int prefixFlags, OPCODE& opcode)
     }
     else if (varTypeIsStruct(info.compRetType))
     {
-#if !FEATURE_MULTIREG_RET
+#if !FEATURE_MULTIREG_RET && !defined(TARGET_LLVM) // NAOT-LLVM: LLVM lowers native aggregate returns.
         // For both ARM architectures the HFA native types are maintained as structs.
         // Also on System V AMD64 the multireg structs returns are also left as structs.
         noway_assert(info.compRetNativeType != TYP_STRUCT);
@@ -14416,6 +14461,13 @@ void Compiler::impInlineInitVars(InlineInfo* pInlineInfo)
 
     CORINFO_ARG_LIST_HANDLE argLst;
     argLst = methInfo->args.args;
+#ifdef TARGET_LLVM
+    // NAOT-LLVM: an explicit 'this' is also the first argument of the signature, which we handled above.
+    if ((thisArg != nullptr) && methInfo->args.hasExplicitThis())
+    {
+        argLst = info.compCompHnd->getArgNext(argLst);
+    }
+#endif // TARGET_LLVM
 
     // TODO-ARGS: We can presumably just use type info stored in CallArgs
     // instead of reiterating the signature.

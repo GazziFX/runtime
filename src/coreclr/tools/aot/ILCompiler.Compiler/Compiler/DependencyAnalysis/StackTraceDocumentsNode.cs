@@ -2,6 +2,7 @@
 // The .NET Foundation licenses this file to you under the MIT license.
 
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
@@ -73,7 +74,10 @@ namespace ILCompiler.DependencyAnalysis
             int position = _documents.Count * sizeof(int);
             for (int i = 0; i < _documents.Count; i++)
             {
-                bw.Write(position);
+                // TODO-LLVM: swaps the offsets on big-endian targets; remove once ILC and the type system support big-
+                // endian targets. See issue #395.
+                // NAOT-LLVM: the runtime reads the offsets as native ints, in the byte order of the target.
+                bw.Write(factory.Target.IsLittleEndian ? position : BinaryPrimitives.ReverseEndianness(position));
                 position += Encoding.UTF8.GetByteCount(_documents[i]) + 1;
             }
 

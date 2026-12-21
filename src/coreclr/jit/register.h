@@ -9,6 +9,8 @@
 #include "registerarm.h"
 #elif defined(TARGET_ARM64)
 #include "registerarm64.h"
+#elif defined(TARGET_LLVM) // NAOT-LLVM: must precede TARGET_WASM, which the LLVM Jit also defines.
+#include "registerllvm.h"
 #elif defined(TARGET_LOONGARCH64)
 #include "registerloongarch64.h"
 #elif defined(TARGET_RISCV64)

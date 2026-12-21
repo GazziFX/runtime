@@ -1,0 +1,224 @@
+﻿// Licensed to the .NET Foundation under one or more agreements.
+// The .NET Foundation licenses this file to you under the MIT license.
+
+using System;
+using System.Diagnostics;
+
+using ILCompiler.DependencyAnalysis.Llvm;
+using ILCompiler.DependencyAnalysis.Wasm;
+
+using Internal.IL;
+using Internal.TypeSystem;
+
+// NAOT LLVM: Upstream methods throw in all methods so this assumes they are never called.
+#if !READYTORUN
+using WasmEmitter = ILCompiler.DependencyAnalysis.Wasm.LlvmWasmEmitter;
+#endif
+
+namespace ILCompiler.DependencyAnalysis
+{
+    public partial class ReadyToRunHelperNode : IWasmFunctionNode, ILlvmFunctionNode
+    {
+        public WasmFunctionType GetWasmFunctionType(NodeFactory factory)
+        {
+            WasmValueType wasmPointerType = LlvmMethodAbi.GetNaturalIntType(factory.Target);
+            switch (_id)
+            {
+                case ReadyToRunHelperId.GetNonGCStaticBase:
+                case ReadyToRunHelperId.GetThreadStaticBase:
+                case ReadyToRunHelperId.GetGCStaticBase:
+                    return new WasmFunctionType(wasmPointerType, [wasmPointerType]);
+                case ReadyToRunHelperId.DelegateCtor:
+                    // (Shadow stack, this, targetObj).
+                    return new WasmFunctionType(WasmValueType.Invalid, [wasmPointerType, wasmPointerType, wasmPointerType]);
+                case ReadyToRunHelperId.ResolveVirtualFunction:
+                    return new WasmFunctionType(wasmPointerType, [wasmPointerType, wasmPointerType]);
+                default:
+                    throw new NotImplementedException();
+            }
+        }
+
+        public LlvmFunctionType GetLlvmFunctionType(NodeFactory factory)
+        {
+            // The types of the arguments and results match the corresponding "CORINFO_HELP_READYTORUN_*" helpers in the Jit.
+            switch (_id)
+            {
+                case ReadyToRunHelperId.GetNonGCStaticBase:
+                case ReadyToRunHelperId.GetThreadStaticBase:
+                case ReadyToRunHelperId.GetGCStaticBase:
+                    return new LlvmFunctionType(LlvmValueType.Ptr, [LlvmValueType.Ptr]);
+                case ReadyToRunHelperId.DelegateCtor:
+                    // (Shadow stack, this, targetObj).
+                    return new LlvmFunctionType(LlvmValueType.Void, [LlvmValueType.Ptr, LlvmValueType.Ptr, LlvmValueType.Ptr]);
+                case ReadyToRunHelperId.ResolveVirtualFunction:
+                    return new LlvmFunctionType(LlvmValueType.Ptr, [LlvmValueType.Ptr, LlvmValueType.Ptr]);
+                default:
+                    throw new NotImplementedException();
+            }
+        }
+
+        protected override void EmitCode(NodeFactory factory, ref WasmEmitter encoder, bool relocsOnly) =>
+            EmitStubCode<WasmEmitter>(factory, ref encoder, relocsOnly);
+
+        protected override void EmitCode(NodeFactory factory, ref LlvmIrEmitter encoder, bool relocsOnly) =>
+            EmitStubCode<LlvmIrEmitter>(factory, ref encoder, relocsOnly);
+
+        private void EmitStubCode<TEmitter>(NodeFactory factory, ref TEmitter encoder, bool relocsOnly) where TEmitter : IStubEmitter
+        {
+            switch (_id)
+            {
+                case ReadyToRunHelperId.GetNonGCStaticBase:
+                {
+                    MetadataType target = (MetadataType)Target;
+                    bool hasLazyStaticConstructor = factory.PreinitializationManager.HasLazyStaticConstructor(target);
+
+                    if (hasLazyStaticConstructor)
+                    {
+                        encoder.DefineNaturalLocals(2);
+                        const uint NonGcStaticBaseLocal = 1;
+                        const uint CctorContextLocal = 2;
+
+                        encoder.EmitNaturalConst(factory.TypeNonGCStaticsSymbol(target));
+                        StubEmitterHelpers.EmitCctorCheck(ref encoder, factory, NonGcStaticBaseLocal, CctorContextLocal);
+                        encoder.EmitLocalGet(NonGcStaticBaseLocal);
+                    }
+                    else
+                    {
+                        encoder.DefineNaturalLocals(0);
+                        encoder.EmitNaturalConst(factory.TypeNonGCStaticsSymbol(target));
+                    }
+                    encoder.EmitEnd();
+                }
+                break;
+
+                case ReadyToRunHelperId.GetThreadStaticBase:
+                {
+                    MetadataType target = (MetadataType)Target;
+                    bool hasLazyStaticConstructor = factory.PreinitializationManager.HasLazyStaticConstructor(target);
+
+                    encoder.DefineNaturalLocals(1);
+                    const uint TypeTlsInfoLocal = 1;
+
+                    encoder.EmitLocalGet(0); // Shadow stack.
+                    encoder.EmitNaturalConst(factory.TypeThreadStaticIndex(target));
+                    encoder.EmitLocalTee(TypeTlsInfoLocal);
+                    encoder.EmitLoadNatural(); // Address of the TypeManager slot.
+                    encoder.EmitLocalGet(TypeTlsInfoLocal);
+                    encoder.EmitLoadInt32((uint)factory.Target.PointerSize); // Index of the type in the ThreadStatic section.
+
+                    if (hasLazyStaticConstructor)
+                    {
+                        // TODO-LLVM: Implement the inline check.
+                        encoder.EmitNaturalConst(factory.TypeNonGCStaticsSymbol(target), -NonGCStaticsNode.GetClassConstructorContextSize(factory.Target));
+                        encoder.EmitCall(factory.HelperEntrypoint(HelperEntrypoint.EnsureClassConstructorRunAndReturnThreadStaticBase));
+                    }
+                    else
+                    {
+                        encoder.EmitCall(factory.HelperEntrypoint(HelperEntrypoint.GetThreadStaticBaseForType));
+                    }
+                    encoder.EmitEnd();
+                }
+                break;
+
+                case ReadyToRunHelperId.GetGCStaticBase:
+                {
+                    MetadataType target = (MetadataType)Target;
+                    bool hasLazyStaticConstructor = factory.PreinitializationManager.HasLazyStaticConstructor(target);
+
+                    if (hasLazyStaticConstructor)
+                    {
+                        encoder.DefineNaturalLocals(2);
+                        encoder.EmitNaturalConst(factory.TypeNonGCStaticsSymbol(target));
+                        StubEmitterHelpers.EmitCctorCheck(ref encoder, factory, nonGcStaticBaseLocal: 1, cctorContextLocal: 2);
+                    }
+                    else
+                    {
+                        encoder.DefineNaturalLocals(0);
+                    }
+                    encoder.EmitNaturalConst(factory.TypeGCStaticsSymbol(target));
+                    encoder.EmitLoadNatural();
+                    encoder.EmitEnd();
+                }
+                break;
+
+                case ReadyToRunHelperId.DelegateCtor:
+                {
+                    DelegateCreationInfo target = (DelegateCreationInfo)Target;
+                    const uint TargetObjArg = 2;
+
+                    encoder.DefineNaturalLocals(0);
+                    encoder.EmitLocalGet(0); // Shadow stack.
+                    encoder.EmitLocalGet(1); // Delegate's "this".
+                    encoder.EmitLocalGet(TargetObjArg); // Target object.
+
+                    if (target.TargetNeedsVTableLookup)
+                    {
+                        if (!relocsOnly)
+                        {
+                            EmitVTableLookup(factory, ref encoder, TargetObjArg, target.TargetMethod);
+                        }
+                    }
+                    else
+                    {
+                        encoder.EmitNaturalConst(target.GetTargetNode(factory));
+                    }
+
+                    if (target.Thunk != null)
+                    {
+                        Debug.Assert(target.Constructor.Method.Signature.Length == 3);
+                        encoder.EmitNaturalConst(target.Thunk);
+                    }
+                    else
+                    {
+                        Debug.Assert(target.Constructor.Method.Signature.Length == 2);
+                    }
+
+                    encoder.EmitCall(target.Constructor);
+                    encoder.EmitEnd();
+                }
+                break;
+
+                case ReadyToRunHelperId.ResolveVirtualFunction:
+                {
+                    MethodDesc targetMethod = (MethodDesc)Target;
+
+                    encoder.DefineNaturalLocals(0);
+                    const uint ObjThisArg = 1;
+
+                    if (targetMethod.OwningType.IsInterface)
+                    {
+                        MetadataType helperType = factory.TypeSystemContext.SystemModule.GetKnownType("System.Runtime"u8, "RuntimeImports"u8);
+                        MethodDesc helperMethod = helperType.GetKnownMethod("RhpResolveInterfaceMethod"u8, null);
+
+                        encoder.EmitLocalGet(0); // Shadow stack.
+                        encoder.EmitLocalGet(ObjThisArg); // "this".
+                        encoder.EmitNaturalConst(factory.DispatchCell(targetMethod));
+                        encoder.EmitCall(factory.MethodEntrypoint(helperMethod));
+                    }
+                    else if (!relocsOnly)
+                    {
+                        EmitVTableLookup(factory, ref encoder, ObjThisArg, targetMethod);
+                    }
+                    encoder.EmitEnd();
+                }
+                break;
+
+                default:
+                    throw new NotImplementedException();
+            }
+        }
+
+        private static void EmitVTableLookup<TEmitter>(NodeFactory factory, ref TEmitter encoder, uint thisObjLocal, MethodDesc method)
+            where TEmitter : IStubEmitter
+        {
+            Debug.Assert(!method.CanMethodBeInSealedVTable(factory));
+            int slot = VirtualMethodSlotHelper.GetVirtualMethodSlot(factory, method, method.OwningType);
+            int slotOffset = EETypeNode.GetVTableOffset(factory.Target.PointerSize) + (slot * factory.Target.PointerSize);
+            Debug.Assert(slot != -1);
+
+            encoder.EmitLocalGet(thisObjLocal);
+            encoder.EmitLoadNatural(); // [this] -> MethodTable*.
+            encoder.EmitLoadNatural(checked((uint)slotOffset)); // MethodTable*[slot] -> value.
+        }
+    }
+}

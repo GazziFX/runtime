@@ -201,7 +201,9 @@ var_types ABIPassingSegment::GetRegisterType(ClassLayout* layout) const
 //
 ABIPassingSegment ABIPassingSegment::InRegister(regNumber reg, unsigned offset, unsigned size)
 {
+#if !defined(TARGET_LLVM)
     assert(reg != REG_NA);
+#endif //!TARGET_LLVM - TODO-LLVM: Delete when old classifer has gone.
     ABIPassingSegment segment;
     segment.m_register    = static_cast<regNumberSmall>(reg);
     segment.m_stackOffset = 0;

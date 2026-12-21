@@ -16,6 +16,9 @@ XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
 #endif
 
 #include "allocacheck.h" // for alloca
+#ifdef TARGET_LLVM
+#include "llvm.h" // NAOT-LLVM
+#endif
 
 //-------------------------------------------------------------
 // fgMorphInit: prepare for running the morph phases
@@ -27,6 +30,7 @@ PhaseStatus Compiler::fgMorphInit()
 {
     bool madeChanges = false;
 
+#ifndef TARGET_LLVM
     // We could allow ESP frames. Just need to reserve space for
     // pushing EBP if the method becomes an EBP-frame after an edit.
     // Note that requiring a EBP Frame disallows double alignment.  Thus if we change this
@@ -42,6 +46,7 @@ PhaseStatus Compiler::fgMorphInit()
         //
         // compLocallocUsed            = true;
     }
+#endif // TARGET_LLVM
 
     fgAvailableOutgoingArgTemps = hashBv::Create(this);
 
@@ -190,6 +195,14 @@ GenTree* Compiler::fgMorphIntoHelperCall(GenTree* tree, int helper, bool morphAr
     INDEBUG(call->gtCallDebugFlags = GTF_CALL_MD_EMPTY);
     call->gtControlExpr = nullptr;
     call->ClearInlineInfo();
+#ifdef TARGET_LLVM
+    // NAOT-LLVM: the helper call has no IL offset of its own, and its debug info is that of its statement.
+    call->gtCallILOffset  = BAD_IL_OFFSET;
+    call->gtInlineContext = compInlineContext;
+#endif // TARGET_LLVM
+#ifdef UNIX_X86_ABI
+    call->gtFlags |= GTF_CALL_POP_ARGS;
+#endif // UNIX_X86_ABI
 
 #if DEBUG
     // Helper calls are never candidates.
@@ -283,6 +296,13 @@ GenTree* Compiler::fgMorphExpandCast(GenTreeCast* tree)
     var_types srcType = genActualType(oper);
     var_types dstType = tree->CastToType();
 
+#ifdef TARGET_LLVM
+    // NAOT-LLVM: LLVM codegen supports all casts directly, except those casting away GC information.
+    if (varTypeIsGC(srcType) == varTypeIsGC(dstType))
+    {
+    }
+    else
+#endif // TARGET_LLVM
     if (varTypeIsFloating(srcType) && varTypeIsIntegral(dstType))
     {
         // Do we need to do it in two steps R -> I -> smallType?
@@ -1457,7 +1477,7 @@ void CallArgs::EvalArgsToTemps(Compiler* comp, GenTreeCall* call)
         GenTree* setupArg = nullptr;
         GenTree* defArg;
 
-#if !FEATURE_FIXED_OUT_ARGS
+#if !FEATURE_FIXED_OUT_ARGS && !defined(TARGET_LLVM)
         // Only ever set for FEATURE_FIXED_OUT_ARGS
         assert(!arg.m_needPlace);
 
@@ -1833,7 +1853,7 @@ void CallArgs::AddFinalArgsAndDetermineABIInfo(Compiler* comp, GenTreeCall* call
 
     bool addStubCellArg = true;
 
-#if defined(TARGET_WASMARCH)
+#if defined(TARGET_WASMARCH) && !defined(TARGET_LLVM) // NAOT-LLVM: lowerVirtualStubCall consumes the cell.
     // The portable entrypoint carries enough information to recover the dispatch cell.
     addStubCellArg = false;
 #elif defined(TARGET_X86)
@@ -1864,7 +1884,7 @@ void CallArgs::AddFinalArgsAndDetermineABIInfo(Compiler* comp, GenTreeCall* call
             // add as a non-standard arg.
         }
     }
-#if defined(FEATURE_READYTORUN)
+#if defined(FEATURE_READYTORUN) && !defined(TARGET_LLVM)
 
 #ifdef TARGET_WASMARCH
     // TARGET_WASMARCH does not use an explicit indirection cell arg for the R2R calling convention since
@@ -1907,6 +1927,7 @@ void CallArgs::AddFinalArgsAndDetermineABIInfo(Compiler* comp, GenTreeCall* call
     }
 #endif // defined(FEATURE_READYTORUN)
 
+#if !defined(TARGET_LLVM)
 #if defined(TARGET_WASMARCH)
     // On WASM, we need to add an initial argument for the stack pointer for managed calls.
     if (!call->IsUnmanaged())
@@ -1915,6 +1936,7 @@ void CallArgs::AddFinalArgsAndDetermineABIInfo(Compiler* comp, GenTreeCall* call
         PushFront(comp, NewCallArg::Primitive(stackPointer).WellKnown(WellKnownArg::WasmShadowStackPointer));
     }
 #endif // defined(TARGET_WASMARCH)
+#endif // !defined(TARGET_LLVM)
 
     ClassifierInfo info;
     info.CallConv = call->GetUnmanagedCallConv();
@@ -2322,6 +2344,9 @@ bool Compiler::fgTryMorphStructArg(CallArg* arg)
         if (argNode->OperIs(GT_LCL_VAR) &&
             (lvaGetPromotionType(argNode->AsLclVar()->GetLclNum()) == PROMOTION_TYPE_INDEPENDENT))
         {
+            // TODO-LLVM: promoted struct arguments are kept whole instead of being decomposed into field lists;
+            // remove once morph supports this ABI. See issue #403.
+#ifndef TARGET_LLVM
             // TODO-Arm-CQ: support decomposing "large" promoted structs into field lists.
             if (!isSplit)
             {
@@ -2336,6 +2361,7 @@ bool Compiler::fgTryMorphStructArg(CallArg* arg)
                 *use = fgMorphTree(*use);
             }
             else
+#endif // !TARGET_LLVM
             {
                 // Set DNER to block independent promotion.
                 lvaSetVarDoNotEnregister(argNode->AsLclVar()->GetLclNum() DEBUGARG(DoNotEnregisterReason::IsStructArg));
@@ -2345,6 +2371,9 @@ bool Compiler::fgTryMorphStructArg(CallArg* arg)
         {
             lvaSetVarDoNotEnregister(argNode->AsLclFld()->GetLclNum() DEBUGARG(DoNotEnregisterReason::LocalField));
         }
+        // TODO-LLVM: promoted struct arguments are kept whole instead of being decomposed into field lists;
+        // remove once morph supports this ABI. See issue #403.
+#ifndef TARGET_LLVM
         else if (argNode->OperIs(GT_BLK))
         {
             ClassLayout* layout = argNode->AsBlk()->GetLayout();
@@ -2358,6 +2387,7 @@ bool Compiler::fgTryMorphStructArg(CallArg* arg)
                 argNode->gtType = primitiveType;
             }
         }
+#endif // TARGET_LLVM
 
         // Potentially update commas
         arg->GetNode()->ChangeType((*use)->TypeGet());
@@ -2745,6 +2775,12 @@ void Compiler::fgMakeOutgoingStructArgCopy(GenTreeCall* call, CallArg* arg)
                            !varDsc->lvPromoted && !varDsc->lvIsStructField && ((lcl->gtFlags & GTF_VAR_DEATH) != 0);
             }
 
+#ifdef TARGET_LLVM
+            // NAOT-LLVM: a target can require an aligned copy of a forwarded argument.
+            omitCopy = omitCopy && !m_llvm->MustCopyForwardedStructArg(call, varDsc, implicitByRefLcl != nullptr,
+                                                                       implicitByRefLclOffs);
+#endif
+
             // Disallow the argument from potentially aliasing the return
             // buffer.
             if (omitCopy)
@@ -2947,7 +2983,9 @@ void Compiler::fgMoveOpsLeft(GenTree* tree)
         //
         if (varTypeIsGC(op1->TypeGet()) && op2->TypeIs(TYP_I_IMPL))
         {
-            assert(varTypeIsGC(tree->TypeGet()) && (oper == GT_ADD));
+            // NAOT-LLVM: morph turns the address of an implicit byref parameter taken as a native int (as in the
+            // software fallbacks of Vector128 on WASM) into the byref parameter under the native int ADD.
+            assert((varTypeIsGC(tree->TypeGet()) || tree->TypeIs(TYP_I_IMPL)) && (oper == GT_ADD));
             break;
         }
 
@@ -3077,6 +3115,7 @@ GenTree* Compiler::fgMorphIndexAddr(GenTreeIndexAddr* indexAddr)
 
     noway_assert(!varTypeIsStruct(elemTyp) || (elemStructType != NO_CLASS_HANDLE));
 
+#if !defined(TARGET_LLVM)
     // In minopts, we will not be expanding GT_INDEX_ADDR in order to minimize the size of the IR. As minopts
     // compilation time is roughly proportional to the size of the IR, this helps keep compilation times down.
     // Furthermore, this representation typically saves on code size in minopts w.r.t. the complete expansion
@@ -3104,6 +3143,7 @@ GenTree* Compiler::fgMorphIndexAddr(GenTreeIndexAddr* indexAddr)
 
         return indexAddr;
     }
+#endif // TARGET_LLVM
 
 #ifdef FEATURE_SIMD
     if (varTypeIsStruct(elemTyp))
@@ -4807,6 +4847,14 @@ GenTree* Compiler::fgMorphPotentialTailCall(GenTreeCall* call)
 
         assert(call->IsTailPrefixedCall());
         assert(call->tailCallInfo != nullptr);
+
+#ifdef TARGET_LLVM
+        // NAOT-LLVM: Keep the call and return intact for codegen to emit as musttail.
+        if (m_llvm->IsMustTailCandidate(call))
+        {
+            return nullptr;
+        }
+#endif
 
         // We do not currently handle non-standard args except for VSD stubs.
         if (!call->IsVirtualStub() && (call->HasNonStandardAddedArgs(this) ||
@@ -7243,7 +7291,7 @@ GenTree* Compiler::fgMorphSmpOp(GenTree* tree, bool* optAssertionPropDone)
             }
 #endif // !defined(TARGET_64BIT) && !defined(TARGET_WASMARCH)
 
-#if defined(TARGET_WASMARCH)
+#if defined(TARGET_WASMARCH) && !defined(TARGET_LLVM) // NAOT-LLVM: handled in codegen.
             if (tree->gtOverflow())
             {
                 // For long multiply with overflow, call the helper.
@@ -7545,6 +7593,9 @@ GenTree* Compiler::fgMorphSmpOp(GenTree* tree, bool* optAssertionPropDone)
         {
             GenTree*& retVal = tree->AsOp()->ReturnValueRef();
 
+            // TODO-LLVM: promoted struct arguments are kept whole instead of being decomposed into field lists;
+            // remove once morph supports this ABI. See issue #403.
+#ifndef TARGET_LLVM
             // Apply some optimizations that change the type of the return.
             // These are not applicable when this is a merged return that will
             // be changed into a store and jump to the return BB.
@@ -7557,6 +7608,7 @@ GenTree* Compiler::fgMorphSmpOp(GenTree* tree, bool* optAssertionPropDone)
 
                 fgTryReplaceStructLocalWithFields(GenTree::EffectiveUse(&retVal));
             }
+#endif // !TARGET_LLVM
 
             // normalize small integer return values
             if (fgGlobalMorph && varTypeIsSmall(info.compRetType) && (retVal != nullptr) && !retVal->TypeIs(TYP_VOID) &&
@@ -8486,6 +8538,9 @@ DONE_MORPHING_CHILDREN:
             }
             break;
 
+            // TODO-LLVM: promoted struct arguments are kept whole instead of being decomposed into field lists;
+            // remove once morph supports this ABI. See issue #403.
+#ifndef TARGET_LLVM
         case GT_RETURN:
         case GT_SWIFT_ERROR_RET:
         {
@@ -8511,6 +8566,7 @@ DONE_MORPHING_CHILDREN:
             }
             break;
         }
+#endif // !TARGET_LLVM
 
         default:
             break;
@@ -10822,7 +10878,7 @@ GenTree* Compiler::fgOptimizeMultiply(GenTreeOp* mul)
 {
     assert(mul->OperIs(GT_MUL));
 
-#ifdef TARGET_WASMARCH
+#if defined(TARGET_WASMARCH) && !defined(TARGET_LLVM64) // NAOT-LLVM: native ints are 64-bit in the 64-bit LLVM Jit.
     // TODO-WASM: code below doesn't support a 32 bit target with 64 bit integer ops.
     // For example, for wasm32 op2->IsCnsIntOrI() will return false for long constants,
     // since both "int" and "I" are int32.

@@ -1,0 +1,36 @@
+<!--
+***********************************************************************************************
+Microsoft.DotNet.ILCompiler.props
+WARNING:  DO NOT MODIFY this file unless you are knowledgeable about MSBuild and have
+          created a backup copy.  Incorrect changes to this file will make it
+          impossible to load or build your projects from the command-line or the IDE.
+Copyright (c) .NET Foundation. All rights reserved.
+***********************************************************************************************
+-->
+<Project>
+  <PropertyGroup>
+    <!-- N.B. The ILCompilerTargetsPath is used as a sentinel to indicate a version of this file has already been imported. It will also be the path
+         used to import the targets later in the SDK. -->
+    <ILCompilerTargetsPath>$(MSBuildThisFileDirectory)Microsoft.DotNet.ILCompiler.SingleEntry.targets</ILCompilerTargetsPath>
+  </PropertyGroup>
+
+  <!-- NAOT-LLVM: The Blazor WebAssembly SDK turns on the EventSource, metrics and HTTP activity features for EventPipe
+       diagnostics unless this is false. This runtime has no EventPipe on the browser, so they only add code: 8% of the
+       module of the Blazor template. Set to true to turn them on again. -->
+  <PropertyGroup>
+    <BlazorWebAssemblyDiagnosticsEnabled Condition="'$(BlazorWebAssemblyDiagnosticsEnabled)' == ''">false</BlazorWebAssemblyDiagnosticsEnabled>
+  </PropertyGroup>
+
+  <!-- NAOT-LLVM: assemblies whose classes generated from .resx files return resource keys instead of messages
+       (the "resourcekeys" option of ILC). The item is the assembly name, or, with the "Assembly" metadata, only a name
+       for the entry and "Assembly" the assembly name pattern ("*" matches any text). The optional "Type" metadata
+       limits it to one class (its full name), and the optional "Keys" metadata to those keys (";"-separated, with
+       "*" suffix wildcards). The framework's assemblies are listed here, before the project, so that a project
+       can Remove them; they only apply with UseSystemResourceKeys=true, unless IlcResourceKeysFrameworkDefaults
+       is false. The project's own items always apply. -->
+  <ItemGroup>
+    <IlcResourceKeys Include="System" Assembly="System.*" FrameworkDefault="true" />
+    <IlcResourceKeys Include="Microsoft.Extensions" Assembly="Microsoft.Extensions.*" FrameworkDefault="true" />
+    <IlcResourceKeys Include="Microsoft.AspNetCore" Assembly="Microsoft.AspNetCore.*" FrameworkDefault="true" />
+  </ItemGroup>
+</Project>

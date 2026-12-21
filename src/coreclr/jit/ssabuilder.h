@@ -54,6 +54,20 @@ public:
     void Build();
 
 private:
+#ifdef TARGET_LLVM
+    // NAOT-LLVM: the LLVM Jit also builds SSA for LIR, after lowering. See llvmssabuilder.cpp.
+    static bool HasMemorySsa(BasicBlock* block)
+    {
+        // TODO-LLVM: LIR memory liveness is NYI upstream. Delete when that is fixed. See issue #401.
+        return !block->IsLIR();
+    }
+
+    void InsertPhiLIR(BasicBlock* block, unsigned lclNum);
+    bool AddDefToEHSuccessorPhiLIR(BasicBlock* block, BasicBlock* succ, unsigned lclNum, unsigned ssaNum);
+    void BlockRenameVariablesLIR(BasicBlock* block);
+    void AddPhiArgsToSuccessorLIR(BasicBlock* block, BasicBlock* succ);
+#endif // TARGET_LLVM
+
     // Insert a new GT_PHI statement.
     static Statement* InsertPhi(Compiler* comp, BasicBlock* block, unsigned lclNum);
 

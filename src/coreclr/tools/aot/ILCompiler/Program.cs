@@ -11,7 +11,6 @@ using System.CommandLine.Parsing;
 using System.IO;
 using System.Reflection.Metadata;
 using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
 using System.Text;
 using System.Xml;
 
@@ -28,7 +27,7 @@ using InstructionSet = Internal.JitInterface.InstructionSet;
 
 namespace ILCompiler
 {
-    internal sealed class Program
+    internal sealed partial class Program
     {
         private readonly ILCompilerRootCommand _command;
         private static readonly char[] s_separator = new char[] { ',', ';', ' ' };
@@ -108,7 +107,22 @@ namespace ILCompiler
                 Helpers.GetTargetSpec(Get(_command.TargetArchitecture), Get(_command.TargetOS));
             bool targetIsSingleThreaded = Get(_command.TargetSingleThreaded)
                 ?? targetArchitecture is TargetArchitecture.Wasm32;
-            InstructionSetSupport instructionSetSupport = Helpers.ConfigureInstructionSetSupport(Get(_command.InstructionSet), Get(_command.MaxVectorTBitWidth), isVectorTOptimistic, targetArchitecture, targetOS,
+
+            // NAOT-LLVM: The LLVM code generator is used for WASM and, when requested, for any other architecture.
+            string codegen = Get(_command.Codegen);
+            if (codegen is not (null or "ryujit" or "llvm"))
+            {
+                throw new CommandLineException($"Unsupported code generator '{codegen}'");
+            }
+            bool isWasm = targetArchitecture is TargetArchitecture.Wasm32 or TargetArchitecture.Wasm64;
+            bool isLlvmCodegen = isWasm || codegen == "llvm";
+            // NAOT-LLVM: Only the LLVM backend implements the 32-bit console ABIs.
+            if (targetArchitecture is TargetArchitecture.PowerPC or TargetArchitecture.Mipsel && (!isLlvmCodegen || targetOS != TargetOS.Linux))
+                throw new CommandLineException("PowerPC and MIPS console targets require --codegen:llvm --targetos:linux.");
+
+            // NAOT-LLVM: Both WebAssembly widths use the Wasm32 instruction set table.
+            InstructionSetSupport instructionSetSupport = Helpers.ConfigureInstructionSetSupport(Get(_command.InstructionSet), Get(_command.MaxVectorTBitWidth), isVectorTOptimistic,
+                isWasm ? TargetArchitecture.Wasm32 : targetArchitecture, targetOS,
                 "Unrecognized instruction set {0}", "Unsupported combination of instruction sets: {0}/{1}", logger,
                 allowOptimistic: _command.OptimizationMode != OptimizationMode.PreferSize,
                 isReadyToRun: false);
@@ -124,12 +138,24 @@ namespace ILCompiler
             SharedGenericsMode genericsMode = SharedGenericsMode.CanonicalReferenceTypes;
 
             var simdVectorLength = instructionSetSupport.GetVectorTSimdVector();
-            var targetDetails = new TargetDetails(targetArchitecture, targetOS, targetAbi, simdVectorLength, Get(_command.FunctionAlignment));
+            // TODO-LLVM: sets the byte order from the architecture token; remove once ILC and the type system support
+            // big-endian targets. See issue #395.
+            // NAOT-LLVM: "armeb" is 32-bit ARM with big-endian data, which only the LLVM code generator supports.
+            var targetDetails = new TargetDetails(targetArchitecture, targetOS, targetAbi, simdVectorLength, Get(_command.FunctionAlignment), llvmCodegen: isLlvmCodegen)
+            {
+                IsLittleEndian = !Helpers.IsBigEndianArchitecture(Get(_command.TargetArchitecture))
+            };
+            if (!targetDetails.IsLittleEndian && !isLlvmCodegen)
+            {
+                throw new CommandLineException("Big-endian targets require the LLVM code generator.");
+            }
             CompilerTypeSystemContext typeSystemContext =
                 new CompilerTypeSystemContext(targetDetails, genericsMode, supportsReflection ? DelegateFeature.All : 0,
                     genericCycleDepthCutoff: Get(_command.MaxGenericCycleDepth),
                     genericCycleBreadthCutoff: Get(_command.MaxGenericCycleBreadth),
                     targetIsSingleThreaded: targetIsSingleThreaded);
+
+            InitializeLlvmCompilationOptions(typeSystemContext);
 
             typeSystemContext.InputFilePaths = _command.Result.GetValue(_command.InputFilePaths);
             typeSystemContext.ReferenceFilePaths = Get(_command.ReferenceFiles);
@@ -146,6 +172,9 @@ namespace ILCompiler
                 instructionSetSupport,
                 new ExternSymbolMappedField(typeSystemContext.GetWellKnownType(WellKnownType.Int32), "g_cpuFeatures"),
                 ilProvider);
+            // NAOT-LLVM: Gate the shared IsSupported bodies on LLVM lowering availability.
+            if (isLlvmCodegen)
+                ilProvider = new LlvmIntrinsicILProvider(ilProvider, instructionSetSupport);
 
             SecurityMitigationOptions securityMitigationOptions = 0;
             string guard = Get(_command.Guard);
@@ -188,6 +217,8 @@ namespace ILCompiler
             {
                 // Either single file, or multifile library, or multifile consumption.
                 EcmaModule entrypointModule = null;
+                // NAOT-LLVM: dllexport on a native alias bypasses the exports file, so propagate the switch to the writer.
+                bool hideLlvmExports = isLlvmCodegen && !targetDetails.IsWasm && !Get(_command.ExportUnmanagedEntryPoints);
                 foreach (var inputFile in typeSystemContext.InputFilePaths)
                 {
                     EcmaModule module = typeSystemContext.GetModuleFromPath(inputFile.Value);
@@ -199,7 +230,7 @@ namespace ILCompiler
                         entrypointModule = module;
                     }
 
-                    compilationRoots.Add(new UnmanagedEntryPointsRootProvider(module));
+                    compilationRoots.Add(new UnmanagedEntryPointsRootProvider(module, hideLlvmExports));
                 }
 
                 bool nativeLib = Get(_command.NativeLib);
@@ -297,7 +328,7 @@ namespace ILCompiler
                         continue;
                     }
                     EcmaModule module = typeSystemContext.GetModuleForSimpleName(unmanagedEntryPointsAssembly);
-                    compilationRoots.Add(new UnmanagedEntryPointsRootProvider(module, hidden));
+                    compilationRoots.Add(new UnmanagedEntryPointsRootProvider(module, hidden || hideLlvmExports));
                 }
 
                 foreach (var rdXmlFilePath in Get(_command.RdXmlFilePaths))
@@ -364,9 +395,18 @@ namespace ILCompiler
             //
             // Compile
             //
+            CompilationBuilder builder;
+            if (isLlvmCodegen)
+            {
+                builder = new LLVMCodegenCompilationBuilder(typeSystemContext, compilationGroup);
+            }
+            else
+            {
+                builder = new RyuJitCompilationBuilder(typeSystemContext, compilationGroup);
+            }
 
             string compilationUnitPrefix = multiFile ? Path.GetFileNameWithoutExtension(outputFilePath) : "";
-            var builder = new RyuJitCompilationBuilder(typeSystemContext, compilationGroup)
+            builder = ((RyuJitCompilationBuilder)builder)
                 .FileLayoutAlgorithms(Get(_command.MethodLayout), Get(_command.FileLayout))
                 .UseSymbolOrder(Get(_command.OrderFile))
                 .UseCompilationUnitPrefix(compilationUnitPrefix);
@@ -379,8 +419,18 @@ namespace ILCompiler
             if (!string.IsNullOrEmpty(jitPath))
                 ((RyuJitCompilationBuilder)builder).UseJitPath(jitPath);
 
-            PInvokeILEmitterConfiguration pinvokePolicy = new ConfigurablePInvokePolicy(typeSystemContext.Target,
-                Get(_command.DirectPInvokes), Get(_command.DirectPInvokeLists));
+            PInvokeILEmitterConfiguration pinvokePolicy;
+            // NAOT-LLVM: only WASM requires all P/Invokes to be resolved at link time.
+            if (typeSystemContext.Target.IsWasm)
+            {
+                pinvokePolicy = new WasmConfigurablePInvokePolicy(typeSystemContext.Target,
+                    Get(_command.DirectPInvokes), Get(_command.DirectPInvokeLists));
+            }
+            else
+            {
+                pinvokePolicy = new ConfigurablePInvokePolicy(typeSystemContext.Target,
+                    Get(_command.DirectPInvokes), Get(_command.DirectPInvokeLists));
+            }
 
             var featureSwitches = new Dictionary<string, bool>();
             foreach (var switchPair in Get(_command.FeatureSwitches))
@@ -391,6 +441,7 @@ namespace ILCompiler
                     throw new CommandLineException($"Unexpected feature switch pair '{switchPair}'");
                 featureSwitches[switchAndValue[0]] = switchValue;
             }
+            AddInternalLlvmFeatureSwitches(typeSystemContext, featureSwitches);
 
             BodyAndFieldSubstitutions substitutions = default;
             IReadOnlyDictionary<ModuleDesc, IReadOnlySet<string>> resourceBlocks = default;
@@ -406,6 +457,7 @@ namespace ILCompiler
                     ManifestResourceBlockingPolicy.SubstitutionsReader.GetSubstitutions(
                         logger, typeSystemContext, XmlReader.Create(fs), substitutionFilePath, featureSwitches));
             }
+            AddInternalLlvmSubstitutions(typeSystemContext, ref substitutions);
 
             CompilerGeneratedState compilerGeneratedState = new CompilerGeneratedState(ilProvider, logger, Get(_command.DisableGeneratedCodeHeuristics));
 
@@ -415,6 +467,7 @@ namespace ILCompiler
             }
 
             SubstitutionProvider substitutionProvider = new SubstitutionProvider(logger, featureSwitches, substitutions);
+            substitutionProvider.AddResourceKeyRules(Get(_command.ResourceKeys)); // NAOT-LLVM
             ILProvider unsubstitutedILProvider = ilProvider;
             ilProvider = new SubstitutedILProvider(ilProvider, substitutionProvider, new DevirtualizationManager());
 
@@ -458,8 +511,18 @@ namespace ILCompiler
             var flowAnnotations = new ILLink.Shared.TrimAnalysis.FlowAnnotations(logger, ilProvider, compilerGeneratedState);
 
             MetadataManagerOptions metadataOptions = default;
+            metadataOptions |= GetLlvmMetadataOptions(typeSystemContext, featureSwitches); // NAOT-LLVM: closed-world embedded images.
             if (Get(_command.Dehydrate))
+            {
+                // TODO-LLVM: rejects dehydration on big-endian targets; remove once ILC and the type system support
+                // big-endian targets. See issue #395.
+                // NAOT-LLVM: DehydratedDataNode reads relocation addends in host order.
+                if (!typeSystemContext.Target.IsLittleEndian)
+                    throw new CommandLineException("Dehydration is not supported on big-endian targets.");
                 metadataOptions |= MetadataManagerOptions.DehydrateData;
+            }
+            if (Get(_command.OmitCompositeTypeHashCodes)) // NAOT-LLVM
+                metadataOptions |= MetadataManagerOptions.OmitCompositeTypeHashCodes;
 
             MetadataManager metadataManager = new UsageBasedMetadataManager(
                     compilationGroup,
@@ -603,7 +666,22 @@ namespace ILCompiler
             }
 
             string ilDump = Get(_command.IlDump);
-            DebugInformationProvider debugInfoProvider = Get(_command.EnableDebugInfo) ?
+            // NAOT-LLVM: The line numbers of stack traces are read from the managed debug info, with or without native (DWARF) debug info.
+            bool needsManagedDebugInfo = isLlvmCodegen && stackTraceLineNumbers;
+            string[] codegenOptions = Get(_command.CodegenOptions);
+            if (isLlvmCodegen)
+            {
+                ((LLVMCodegenCompilationBuilder)builder).UseNativeDebugInfo(Get(_command.EnableDebugInfo));
+
+                // NAOT-LLVM: native LLVM methods bypass CorInfoImpl.PublishCode. Keep the backend default
+                // unless the user requested an alignment for methods not optimized for size.
+                if (!isWasm && Get(_command.FunctionAlignment) is int alignment && _command.OptimizationMode != OptimizationMode.PreferSize)
+                {
+                    codegenOptions = [.. codegenOptions, $"JitLlvmFunctionAlignment={alignment:X}"];
+                }
+            }
+
+            DebugInformationProvider debugInfoProvider = (Get(_command.EnableDebugInfo) || needsManagedDebugInfo) ?
                 (ilDump == null ? new DebugInformationProvider() : new ILAssemblyGeneratingMethodDebugInfoProvider(ilDump, new EcmaOnlyDebugInformationProvider())) :
                 new NullDebugInformationProvider();
 
@@ -621,7 +699,7 @@ namespace ILCompiler
 
             builder
                 .UseInstructionSetSupport(instructionSetSupport)
-                .UseBackendOptions(Get(_command.CodegenOptions))
+                .UseBackendOptions(codegenOptions)
                 .UseMethodBodyFolding(foldingMode)
                 .UseParallelism(parallelism)
                 .UseMetadataManager(metadataManager)
@@ -658,7 +736,7 @@ namespace ILCompiler
             string exportsFile = Get(_command.ExportsFile);
             if (exportsFile != null)
             {
-                ExportsFileWriter defFileWriter = new ExportsFileWriter(typeSystemContext, exportsFile, Get(_command.ExportDynamicSymbols));
+                ExportsFileWriter defFileWriter = new ExportsFileWriter(typeSystemContext, !Get(_command.NativeLib), exportsFile, Get(_command.ExportDynamicSymbols));
 
                 if (Get(_command.ExportUnmanagedEntryPoints))
                 {
@@ -841,8 +919,11 @@ namespace ILCompiler
 
         private T Get<T>(Option<T> option) => _command.Result.GetValue(option);
 
-        private static int Main(string[] args) =>
-            new ILCompilerRootCommand(args)
+        private static int Main(string[] args)
+        {
+            EnableFailFastOnInternalFault(); // NAOT-LLVM
+
+            return new ILCompilerRootCommand(args)
                 .UseVersion()
                 .UseExtendedHelp(ILCompilerRootCommand.PrintExtendedHelp)
                 .Parse(args, new()
@@ -853,5 +934,6 @@ namespace ILCompiler
                 {
                     EnableDefaultExceptionHandler = false
                 });
+        }
     }
 }

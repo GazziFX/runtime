@@ -301,8 +301,10 @@ namespace Internal.IL.Stubs
 
             if (_pInvokeILEmitterConfiguration.GetLinkageMetadata(_targetMethod) is null)
             {
+                // NAOT-LLVM: Preserve the native calling convention when a lazy P/Invoke becomes a calli.
+                MethodSignatureFlags nativeFlags = _targetMethod.Signature.GetLlvmCallFlags(_targetMethod);
                 MethodSignature nativeSig = new MethodSignature(
-                    MethodSignatureFlags.Static | MethodSignatureFlags.UnmanagedCallingConvention, 0, nativeReturnType, nativeParameterTypes,
+                    MethodSignatureFlags.Static | MethodSignatureFlags.UnmanagedCallingConvention | nativeFlags, 0, nativeReturnType, nativeParameterTypes,
                     _targetMethod.GetPInvokeMethodCallingConventions().EncodeAsEmbeddedSignatureData(context));
 
                 MetadataType lazyHelperType = context.GetHelperType("InteropHelpers"u8);

@@ -16,7 +16,7 @@ namespace System
     {
         private readonly RuntimeTypeHandle _typeHandle;
 
-        private Type(RuntimeTypeHandle typeHandle)
+        private protected Type(RuntimeTypeHandle typeHandle)
         {
             _typeHandle = typeHandle;
         }
@@ -25,13 +25,13 @@ namespace System
 
         public static Type GetTypeFromHandle(RuntimeTypeHandle rh)
         {
-            return new Type(rh);
+            return new RuntimeType(rh);
         }
 
         // Implementation of CORINFO_HELP_TYPEHANDLE_TO_RUNTIMETYPE
         internal static unsafe Type GetTypeFromMethodTable(MethodTable* pMT)
         {
-            return new Type(new RuntimeTypeHandle(pMT));
+            return new RuntimeType(new RuntimeTypeHandle(pMT));
         }
 
         [Intrinsic]
@@ -46,5 +46,13 @@ namespace System
         public override bool Equals(object o) => o is Type && this == (Type)o;
 
         public override int GetHashCode() => 0;
+    }
+
+    // NAOT-LLVM: the compiler asks for the type that the runtime uses for typeof when it optimizes the comparison of types.
+    internal sealed class RuntimeType : Type
+    {
+        internal RuntimeType(RuntimeTypeHandle typeHandle) : base(typeHandle)
+        {
+        }
     }
 }

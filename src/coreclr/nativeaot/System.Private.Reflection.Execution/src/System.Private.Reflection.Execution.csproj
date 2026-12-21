@@ -68,4 +68,12 @@
       <Link>Internal\LowLevelLinq\LowLevelEnumerable.ToArray.cs</Link>
     </Compile>
   </ItemGroup>
+
+  <ItemGroup>
+    <!-- NAOT-LLVM: native LLVM and WebAssembly both look up methods through virtual unwind metadata. -->
+    <Compile Include="Internal\Reflection\Execution\ExecutionEnvironmentImplementation.MappingTables.NotLlvm.cs" Condition="'$(TargetsLlvm)' != 'true'" />
+    <Compile Include="Internal\Reflection\Execution\ExecutionEnvironmentImplementation.MappingTables.Llvm.cs" Condition="'$(TargetsLlvm)' == 'true'" />
+    <Compile Include="Internal\Reflection\Execution\ExecutionEnvironmentImplementation.MappingTables.Llvm.NonBrowser.cs" Condition="'$(TargetsLlvm)' == 'true' and '$(TargetsBrowser)' != 'true'" />
+    <Compile Include="Internal\Reflection\Execution\ExecutionEnvironmentImplementation.MappingTables.Browser.cs" Condition="'$(TargetsBrowser)' == 'true'" />
+  </ItemGroup>
 </Project>

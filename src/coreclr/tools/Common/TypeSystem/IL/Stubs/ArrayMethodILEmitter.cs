@@ -81,7 +81,8 @@ namespace Internal.IL.Stubs
 
             int pointerSize = context.Target.PointerSize;
 
-            bool isX86 = context.Target.Architecture == TargetArchitecture.X86;
+            // NAOT-LLVM: the LLVM Jit passes the hidden argument first on every target (see ArrayType).
+            bool isX86 = context.Target.Architecture == TargetArchitecture.X86 && !context.Target.IsLlvmCodegen;
             int argStartOffset = !isX86 && _method.Kind == ArrayMethodKind.AddressWithHiddenArg ? 2 : 1;
             int hiddenArg = !isX86 ? 1 : 1 + _rank;
 

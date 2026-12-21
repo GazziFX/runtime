@@ -140,21 +140,28 @@ namespace Internal.JitInterface
 
         private static string GetTargetSpec(TargetDetails target)
         {
-            string targetArchComponent = target.Architecture switch
+            // NAOT-LLVM: The LLVM JIT is built as an abstract 32/64 bit machine for every non-WASM target.
+            string targetArchComponent = target.IsLlvmCodegen && !target.IsWasm ? (target.PointerSize == 8 ? "llvm64" : "llvm32") : target.Architecture switch
             {
                 TargetArchitecture.X86 => "x86",
                 TargetArchitecture.X64 => "x64",
                 TargetArchitecture.ARM => "arm",
                 TargetArchitecture.ARM64 => "arm64",
+#if READYTORUN
                 TargetArchitecture.Wasm32 => "wasm",
-                TargetArchitecture.Wasm64 => "wasm64",
+                TargetArchitecture.Wasm64 => "wasm", /* TODO: wasm64 does not exist yet */
+#else
+                // NAOT-LLVM: NativeAOT uses the LLVM JIT, ReadyToRun uses the upstream Wasm JIT.
+                TargetArchitecture.Wasm32 => "llvm32",
+                TargetArchitecture.Wasm64 => "llvm64",
+#endif
                 TargetArchitecture.LoongArch64 => "loongarch64",
                 TargetArchitecture.RiscV64 => "riscv64",
                 _ => throw new NotImplementedException(target.Architecture.ToString())
             };
 
             string targetOSComponent;
-            if (target.Architecture is TargetArchitecture.ARM64 or TargetArchitecture.ARM || target.IsWasm)
+            if (target.Architecture is TargetArchitecture.ARM64 or TargetArchitecture.ARM || target.IsLlvmCodegen)
             {
                 targetOSComponent = "universal";
             }

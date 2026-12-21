@@ -13,7 +13,14 @@ namespace System.Threading
     /// </summary>
     internal sealed partial class PortableThreadPool
     {
+#if TARGET_LLVM
+        // NAOT-LLVM: On DS the 256 KiB gate stack alone can exhaust native memory.
+        [System.Diagnostics.CodeAnalysis.FeatureSwitchDefinition("Internal.Runtime.SmallThreadPoolStacks")]
+        private static bool SmallThreadPoolStacks => false;
+        private static int SmallStackSizeBytes => SmallThreadPoolStacks ? 16 * 1024 : 256 * 1024;
+#else
         private const int SmallStackSizeBytes = 256 * 1024;
+#endif
 
         private const short MaxPossibleThreadCount = short.MaxValue;
 

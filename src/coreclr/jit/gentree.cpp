@@ -1645,6 +1645,7 @@ bool CallArgs::GetCustomRegister(Compiler* comp, CorInfoCallConvExtension cc, We
             *reg = comp->virtualStubParamInfo->GetReg();
             return true;
 
+#if !defined(TARGET_LLVM)
         case WellKnownArg::R2RIndirectionCell:
             *reg = REG_R2R_INDIRECT_PARAM;
             return true;
@@ -1655,6 +1656,7 @@ bool CallArgs::GetCustomRegister(Compiler* comp, CorInfoCallConvExtension cc, We
                 *reg = REG_VALIDATE_INDIRECT_CALL_ADDR;
                 return true;
             }
+#endif // !TARGET_LLVM
 
             break;
 
@@ -1903,7 +1905,9 @@ void CallArgs::PushLateBack(CallArg* arg)
 //
 void CallArgs::Remove(CallArg* arg)
 {
+#ifndef TARGET_LLVM
     assert(!m_hasAddedFinalArgs && !m_argsComplete);
+#endif // !TARGET_LLVM
 
     CallArg** slot = &m_head;
     while (*slot != nullptr)
@@ -1961,6 +1965,27 @@ void CallArgs::RemoveUnsafe(CallArg* arg)
     assert(!"Did not find arg to remove in CallArgs::Remove");
 }
 
+#ifdef TARGET_LLVM
+//------------------------------------------------------------------------
+// MoveLateToEarly: Sets all late nodes as the early nodes
+//
+// Moves and clears all the late nodes, leaving the "CallArgs" as just
+// containing early nodes.
+//
+void CallArgs::MoveLateToEarly()
+{
+    CallArg* lateArg = m_lateHead;
+
+    while (lateArg != nullptr)
+    {
+        lateArg->SetEarlyNode(lateArg->GetLateNode());
+        lateArg->SetLateNode(nullptr);
+        lateArg = lateArg->GetLateNext();
+    }
+
+    m_lateHead = nullptr;
+}
+#endif
 #ifdef TARGET_XARCH
 //---------------------------------------------------------------
 // NeedsVzeroupper: Determines if the call needs a vzeroupper emitted before it is invoked
@@ -5650,6 +5675,447 @@ bool Compiler::gtCanSwapOrder(GenTree* firstNode, GenTree* secondNode)
     return canSwap;
 }
 
+#ifdef TARGET_LLVM
+// TODO-LLVM: copy of CodeGen::genCreateAddrMode, kept in sync by hand; remove once address mode marking is
+// skipped for LLVM or the upstream implementation is shared. See issue #35.
+bool genCreateAddrMode(Compiler* compiler,
+                       GenTree*  addr,
+                       bool      fold,
+                       unsigned  naturalMul,
+                       bool*     revPtr,
+                       GenTree** rv1Ptr,
+                       GenTree** rv2Ptr,
+                       unsigned* mulPtr,
+                       ssize_t*  cnsPtr)
+{
+    /*
+        The following indirections are valid address modes on x86/x64:
+
+            [                  icon]      * not handled here
+            [reg                   ]
+            [reg             + icon]
+            [reg1 +     reg2       ]
+            [reg1 +     reg2 + icon]
+            [reg1 + 2 * reg2       ]
+            [reg1 + 4 * reg2       ]
+            [reg1 + 8 * reg2       ]
+            [       2 * reg2 + icon]
+            [       4 * reg2 + icon]
+            [       8 * reg2 + icon]
+            [reg1 + 2 * reg2 + icon]
+            [reg1 + 4 * reg2 + icon]
+            [reg1 + 8 * reg2 + icon]
+
+        The following indirections are valid address modes on arm64:
+
+            [reg]
+            [reg  + icon]
+            [reg1 + reg2]
+            [reg1 + reg2 * natural-scale]
+
+     */
+
+     /* All indirect address modes require the address to be an addition */
+
+    if (addr->gtOper != GT_ADD)
+    {
+        return false;
+    }
+
+    // Can't use indirect addressing mode as we need to check for overflow.
+    // Also, can't use 'lea' as it doesn't set the flags.
+
+    if (addr->gtOverflow())
+    {
+        return false;
+    }
+
+    GenTree* rv1 = nullptr;
+    GenTree* rv2 = nullptr;
+
+    GenTree* op1;
+    GenTree* op2;
+
+    ssize_t cns;
+    unsigned mul;
+
+    GenTree* tmp;
+
+    /* What order are the sub-operands to be evaluated */
+
+    if (addr->gtFlags & GTF_REVERSE_OPS)
+    {
+        op1 = addr->AsOp()->gtOp2;
+        op2 = addr->AsOp()->gtOp1;
+    }
+    else
+    {
+        op1 = addr->AsOp()->gtOp1;
+        op2 = addr->AsOp()->gtOp2;
+    }
+
+    bool rev = false; // Is op2 first in the evaluation order?
+
+    /*
+        A complex address mode can combine the following operands:
+
+            op1     ...     base address
+            op2     ...     optional scaled index
+            mul     ...     optional multiplier (2/4/8) for op2
+            cns     ...     optional displacement
+
+        Here we try to find such a set of operands and arrange for these
+        to sit in registers.
+     */
+
+    cns = 0;
+    mul = 0;
+
+AGAIN:
+    /* We come back to 'AGAIN' if we have an add of a constant, and we are folding that
+       constant, or we have gone through a GT_NOP or GT_COMMA node. We never come back
+       here if we find a scaled index.
+    */
+    assert(mul == 0);
+
+    /* Special case: keep constants as 'op2', but don't do this for constant handles
+       because they don't fit I32 that we're going to check for below anyway. */
+
+    if (op1->IsCnsIntOrI() && !op1->IsIconHandle())
+    {
+        // Presumably op2 is assumed to not be a constant (shouldn't happen if we've done constant folding)?
+        tmp = op1;
+        op1 = op2;
+        op2 = tmp;
+    }
+
+    /* Check for an addition of a constant */
+
+    if (op2->IsIntCnsFitsInI32() && op2->AsIntConCommon()->ImmedValCanBeFolded(compiler, addr->OperGet()) &&
+        !op2->TypeIs(TYP_REF) && FitsIn<INT32>(cns + op2->AsIntConCommon()->IconValue()))
+    {
+        /* We're adding a constant */
+
+        cns += op2->AsIntConCommon()->IconValue();
+
+#if defined(TARGET_ARMARCH)
+        if (cns == 0)
+#endif
+        {
+            /* Inspect the operand the constant is being added to */
+
+            switch (op1->gtOper)
+            {
+            case GT_ADD:
+
+                if (op1->gtOverflow())
+                {
+                    break;
+                }
+
+                op2 = op1->AsOp()->gtOp2;
+                op1 = op1->AsOp()->gtOp1;
+
+                goto AGAIN;
+
+#if !defined(TARGET_ARMARCH)
+                // TODO-ARM64-CQ, TODO-ARM-CQ: For now we don't try to create a scaled index.
+            case GT_MUL:
+                if (op1->gtOverflow())
+                {
+                    return false; // Need overflow check
+                }
+
+                FALLTHROUGH;
+
+            case GT_LSH:
+
+                mul = op1->GetScaledIndex();
+                if (mul)
+                {
+                    /* We can use "[mul*rv2 + icon]" */
+
+                    rv1 = nullptr;
+                    rv2 = op1->AsOp()->gtOp1;
+
+                    goto FOUND_AM;
+                }
+                break;
+#endif // !defined(TARGET_ARMARCH)
+
+            default:
+                break;
+            }
+        }
+
+        /* The best we can do is "[rv1 + icon]" */
+
+        rv1 = op1;
+        rv2 = nullptr;
+
+        goto FOUND_AM;
+    }
+
+    // op2 is not a constant. So keep on trying.
+
+    /* Neither op1 nor op2 are sitting in a register right now */
+
+    switch (op1->gtOper)
+    {
+#if !defined(TARGET_ARMARCH)
+        // TODO-ARM64-CQ, TODO-ARM-CQ: For now we don't try to create a scaled index.
+    case GT_ADD:
+
+        if (op1->gtOverflow())
+        {
+            break;
+        }
+
+        if (op1->AsOp()->gtOp2->IsIntCnsFitsInI32() &&
+            op1->AsOp()->gtOp2->AsIntCon()->ImmedValCanBeFolded(compiler, GT_ADD) &&
+            FitsIn<INT32>(cns + op1->AsOp()->gtOp2->AsIntCon()->IconValue()))
+        {
+            cns += op1->AsOp()->gtOp2->AsIntCon()->IconValue();
+            op1 = op1->AsOp()->gtOp1;
+
+            goto AGAIN;
+        }
+
+        break;
+
+    case GT_MUL:
+
+        if (op1->gtOverflow())
+        {
+            break;
+        }
+
+        FALLTHROUGH;
+
+    case GT_LSH:
+
+        mul = op1->GetScaledIndex();
+        if (mul)
+        {
+            /* 'op1' is a scaled value */
+
+            rv1 = op2;
+            rv2 = op1->AsOp()->gtOp1;
+
+            int argScale;
+            while ((rv2->gtOper == GT_MUL || rv2->gtOper == GT_LSH) && (argScale = rv2->GetScaledIndex()) != 0)
+            {
+                if (jitIsScaleIndexMul(argScale * mul))
+                {
+                    mul = mul * argScale;
+                    rv2 = rv2->AsOp()->gtOp1;
+                }
+                else
+                {
+                    break;
+                }
+            }
+
+            noway_assert(rev == false);
+            rev = true;
+
+            goto FOUND_AM;
+        }
+        break;
+
+#endif // !TARGET_ARMARCH
+
+    case GT_NOP:
+
+        op1 = op1->AsOp()->gtOp1;
+        goto AGAIN;
+
+    case GT_COMMA:
+
+        op1 = op1->AsOp()->gtOp2;
+        goto AGAIN;
+
+    default:
+        break;
+    }
+
+    noway_assert(op2);
+    switch (op2->gtOper)
+    {
+#if !defined(TARGET_ARMARCH)
+        // TODO-ARM64-CQ, TODO-ARM-CQ: For now we don't try to create a scaled index.
+    case GT_ADD:
+
+        if (op2->gtOverflow())
+        {
+            break;
+        }
+
+        if (op2->AsOp()->gtOp2->IsIntCnsFitsInI32() &&
+            op2->AsOp()->gtOp2->AsIntCon()->ImmedValCanBeFolded(compiler, GT_ADD) &&
+            FitsIn<INT32>(cns + op2->AsOp()->gtOp2->AsIntCon()->IconValue()))
+        {
+            cns += op2->AsOp()->gtOp2->AsIntCon()->IconValue();
+            op2 = op2->AsOp()->gtOp1;
+
+            goto AGAIN;
+        }
+
+        break;
+
+    case GT_MUL:
+
+        if (op2->gtOverflow())
+        {
+            break;
+        }
+
+        FALLTHROUGH;
+
+    case GT_LSH:
+
+        mul = op2->GetScaledIndex();
+        if (mul)
+        {
+            // 'op2' is a scaled value...is it's argument also scaled?
+            int argScale;
+            rv2 = op2->AsOp()->gtOp1;
+            while ((rv2->gtOper == GT_MUL || rv2->gtOper == GT_LSH) && (argScale = rv2->GetScaledIndex()) != 0)
+            {
+                if (jitIsScaleIndexMul(argScale * mul))
+                {
+                    mul = mul * argScale;
+                    rv2 = rv2->AsOp()->gtOp1;
+                }
+                else
+                {
+                    break;
+                }
+            }
+
+            rv1 = op1;
+
+            goto FOUND_AM;
+        }
+        break;
+
+#endif // !TARGET_ARMARCH
+
+    case GT_NOP:
+
+        op2 = op2->AsOp()->gtOp1;
+        goto AGAIN;
+
+    case GT_COMMA:
+
+        op2 = op2->AsOp()->gtOp2;
+        goto AGAIN;
+
+    default:
+        break;
+    }
+
+    /* The best we can do "[rv1 + rv2]" or "[rv1 + rv2 + cns]" */
+
+    rv1 = op1;
+    rv2 = op2;
+#ifdef TARGET_ARM64
+    assert(cns == 0);
+#endif
+
+FOUND_AM:
+
+    if (rv2)
+    {
+        /* Make sure a GC address doesn't end up in 'rv2' */
+
+        if (varTypeIsGC(rv2->TypeGet()))
+        {
+            noway_assert(rv1 && !varTypeIsGC(rv1->TypeGet()));
+
+            tmp = rv1;
+            rv1 = rv2;
+            rv2 = tmp;
+
+            rev = !rev;
+        }
+
+        /* Special case: constant array index (that is range-checked) */
+
+        if (fold)
+        {
+            ssize_t  tmpMul;
+            GenTree* index;
+
+            if ((rv2->gtOper == GT_MUL || rv2->gtOper == GT_LSH) && (rv2->AsOp()->gtOp2->IsCnsIntOrI()))
+            {
+                /* For valuetype arrays where we can't use the scaled address
+                   mode, rv2 will point to the scaled index. So we have to do
+                   more work */
+                assert(false); //TODO: this method is copied from Compiler, but not properly refactored so this call is not available, put off for now and investigate when it gets hit
+                index = NULL;
+                tmpMul = 1; // compiler->optGetArrayRefScaleAndIndex(rv2, &index DEBUGARG(false));
+                if (mul)
+                {
+                    tmpMul *= mul;
+                }
+            }
+            else
+            {
+                /* May be a simple array. rv2 will points to the actual index */
+
+                index = rv2;
+                tmpMul = mul;
+            }
+
+            /* Get hold of the array index and see if it's a constant */
+            if (index->IsIntCnsFitsInI32() && !index->AsIntConCommon()->ImmedValNeedsReloc(compiler))
+            {
+                /* Get hold of the index value */
+                ssize_t ixv = index->AsIntConCommon()->IconValue();
+
+                /* Scale the index if necessary */
+                if (tmpMul)
+                {
+                    ixv *= tmpMul;
+                }
+
+                if (FitsIn<INT32>(cns + ixv))
+                {
+                    /* Add the scaled index to the offset value */
+
+                    cns += ixv;
+
+                    /* There is no scaled operand any more */
+                    mul = 0;
+                    rv2 = nullptr;
+                }
+            }
+        }
+    }
+
+    // We shouldn't have [rv2*1 + cns] - this is equivalent to [rv1 + cns]
+    noway_assert(rv1 || mul != 1);
+
+    noway_assert(FitsIn<INT32>(cns));
+
+    if (rv1 == nullptr && rv2 == nullptr)
+    {
+        return false;
+    }
+
+    /* Success - return the various components to the caller */
+
+    *revPtr = rev;
+    *rv1Ptr = rv1;
+    *rv2Ptr = rv2;
+    * mulPtr = mul;
+    * cnsPtr = cns;
+
+    return true;
+}
+#endif // TARGET_LLVM
+
 //------------------------------------------------------------------------
 // gtCanReorderWithoutTemp: Check whether operands can be evaluated in either order.
 //
@@ -5746,7 +6212,11 @@ bool Compiler::gtMarkAddrMode(GenTree* addr, int* pCostEx, int* pCostSz, var_typ
     naturalMul = genTypeSize(type);
 #endif
 
+#ifdef TARGET_LLVM
+    if (genCreateAddrMode(this, addr, false /*fold*/, naturalMul, &rev, &base, &idx, &mul, &cns))
+#else
     if (codeGen->genCreateAddrMode(addr, false /*fold*/, naturalMul, &rev, &base, &idx, &mul, &cns))
+#endif
     {
 #ifdef TARGET_ARM64
         assert((mul == 0) || (mul == 1) || (mul == naturalMul));
@@ -5761,7 +6231,7 @@ bool Compiler::gtMarkAddrMode(GenTree* addr, int* pCostEx, int* pCostSz, var_typ
         int addrModeCostEx     = 0;
         int addrModeCostSz     = 0;
 
-#ifdef TARGET_XARCH
+#if defined(TARGET_XARCH) || defined(TARGET_LLVM) // TODO Wasm
         // addrmodeCount is the count of items that we used to form
         // an addressing mode.  The maximum value is 4 when we have
         // all of these:   { base, idx, cns, mul }
@@ -5995,7 +6465,7 @@ bool Compiler::gtMarkAddrMode(GenTree* addr, int* pCostEx, int* pCostSz, var_typ
         gtWalkOp(&op1, &op2, base, false);
 
         // op1 and op2 are now descendents of the root GT_ADD of the addressing mode.
-#if defined(TARGET_XARCH)
+#if defined(TARGET_XARCH) || defined(TARGET_LLVM)
         // Walk the operands again (the third operand is unused in this case).
         // This time we will only consider adds with constant op2's, since
         // we have already found either a non-ADD op1 or a non-constant op2.
@@ -6012,7 +6482,7 @@ bool Compiler::gtMarkAddrMode(GenTree* addr, int* pCostEx, int* pCostSz, var_typ
         // into the addressing mode.
         // Walk op2 looking for non-overflow GT_ADDs of constants.
         gtWalkOp(&op2, &op1, nullptr, true);
-#endif // defined(TARGET_XARCH)
+#endif // defined(TARGET_XARCH) || defined(TARGET_LLVM)
 
         bool noCSE = (op2 != nullptr) && op2->OperIs(GT_LSH, GT_MUL);
 #if defined(TARGET_RISCV64)
@@ -6262,7 +6732,7 @@ unsigned Compiler::gtSetEvalOrder(GenTree* tree)
                 goto COMMON_CNS;
             }
 
-#elif defined TARGET_XARCH
+#elif defined(TARGET_XARCH) || defined(TARGET_LLVM) // TODO Wasm
 
             case GT_CNS_STR:
 #ifdef TARGET_AMD64
@@ -6490,7 +6960,7 @@ unsigned Compiler::gtSetEvalOrder(GenTree* tree)
             case GT_CNS_DBL:
             {
                 level = 0;
-#if defined(TARGET_XARCH)
+#if defined(TARGET_XARCH) || defined(TARGET_LLVM)
                 if (tree->IsFloatPositiveZero() || tree->IsFloatAllBitsSet())
                 {
                     // Zero:       vxorps   xmm0, xmm0, xmm0
@@ -7104,6 +7574,16 @@ unsigned Compiler::gtSetEvalOrder(GenTree* tree)
                             costEx = 4 + 1 + 1 + 7 + (3 + FLT_IND_COST_EX) + 1; // 17 + FLT_IND_COST_EX
                             costSz = 5 + 4 + 5 + 4 + 8 + 3;                     // 29
                         }
+                    }
+#elif defined(TARGET_LLVM)
+                    costEx = 1;
+                    costSz = 2;
+
+                    if (isflt || varTypeIsFloating(op1->TypeGet()))
+                    {
+                        /* cast involving floats always go through memory */
+                        costEx = IND_COST_EX * 2;
+                        costSz = 6;
                     }
 #elif defined(TARGET_LOONGARCH64)
                     // TODO-LoongArch64-CQ: tune the costs.
@@ -9657,7 +10137,7 @@ GenTree* Compiler::gtNewPhysRegNode(regNumber reg, var_types type)
 {
 #ifdef TARGET_ARM64
     assert(genIsValidIntReg(reg) || (reg == REG_SPBASE) || (reg == REG_FFR));
-#else
+#elif !defined(TARGET_LLVM)
     assert(genIsValidIntReg(reg) || (reg == REG_SPBASE));
 #endif
     GenTree* result = new (this, GT_PHYSREG) GenTreePhysReg(reg, type);
@@ -10676,6 +11156,10 @@ GenTreeCall* Compiler::gtNewCallNode(gtCallTypes           callType,
     node->gtRawILOffset       = BAD_IL_OFFSET;
 
 #endif
+
+#ifdef TARGET_LLVM
+    node->gtCallILOffset = BAD_IL_OFFSET; // NAOT-LLVM: see the field.
+#endif // TARGET_LLVM
 
     node->gtInlineContext = compInlineContext;
 
@@ -12218,6 +12702,9 @@ void CallArgs::InternalCopyFrom(Compiler* comp, CallArgs* other, CopyNodeFunc co
     for (CallArg& arg : other->Args())
     {
         CallArg* carg           = new (comp, CMK_CallArgs) CallArg();
+#ifdef TARGET_LLVM
+        carg->m_signatureCorInfoType = arg.m_signatureCorInfoType;
+#endif // TARGET_LLVM
         carg->m_earlyNode       = arg.m_earlyNode != nullptr ? copyNode(arg.m_earlyNode) : nullptr;
         carg->m_lateNode        = arg.m_lateNode != nullptr ? copyNode(arg.m_lateNode) : nullptr;
         carg->m_signatureLayout = arg.m_signatureLayout;
@@ -12315,6 +12802,9 @@ GenTreeCall* Compiler::gtCloneExprCallHelper(GenTreeCall* tree)
 
     copy->gtCallType   = tree->gtCallType;
     copy->gtReturnType = tree->gtReturnType;
+#ifdef TARGET_LLVM
+    copy->gtCorInfoType = tree->gtCorInfoType;
+#endif // TARGET_LLVM
 
 #if FEATURE_MULTIREG_RET
     copy->gtReturnTypeDesc = tree->gtReturnTypeDesc;
@@ -12328,6 +12818,10 @@ GenTreeCall* Compiler::gtCloneExprCallHelper(GenTreeCall* tree)
     copy->gtInlineObservation = tree->gtInlineObservation;
     copy->gtRawILOffset       = tree->gtRawILOffset;
 #endif
+
+#ifdef TARGET_LLVM
+    copy->gtCallILOffset = tree->gtCallILOffset; // NAOT-LLVM: see the field.
+#endif // TARGET_LLVM
 
     copy->gtInlineContext = tree->gtInlineContext;
 
@@ -13961,12 +14455,15 @@ void Compiler::gtDispNode(GenTree* tree, IndentStack* indentStack, _In_ _In_opt_
 
 #if HAS_FIXED_REGISTER_SET
         // for tracking down problems in reguse prediction or liveness tracking
+
+#if !defined(TARGET_LLVM)
         if (verbose && 0)
         {
             printf(" RR=");
             dspRegMask(JitTls::GetCompiler()->codeGen->internalRegisters.GetAll(tree));
             printf("\n");
         }
+#endif //!TARGET_LLVM
 #endif // HAS_FIXED_REGISTER_SET
     }
 }
@@ -31598,7 +32095,12 @@ GenTree* Compiler::gtNewSimdSumNode(var_types type, GenTree* op1, var_types simd
 
         for (unsigned index = 0; index < vectorLength; index++)
         {
+#ifdef TARGET_LLVM
+            // NAOT-LLVM: Swap adjacent groups so discarded lanes need no zero vector as a second shuffle input.
+            indices->SetElementIntegral(indexType, index, index ^ stride);
+#else
             indices->SetElementIntegral(indexType, index, index + stride);
+#endif
         }
 
         assert(IsValidForShuffle(indices, simdSize, simdBaseType, nullptr, false));
@@ -35619,6 +36121,10 @@ void ReturnTypeDesc::InitializeStructReturnType(Compiler*                comp,
                 m_regType[i] = comp->getJitGCType(gcPtrs[i]);
             }
 
+#elif defined(TARGET_LLVM)
+            // NAOT-LLVM: A direct C ABI aggregate is a single LLVM SSA value, even if the native
+            // backend will eventually use several physical registers for it.
+            m_regType[0] = TYP_STRUCT;
 #elif defined(TARGET_WASMARCH)
 
             // For Wasm, structs are either returned by-ref or as primitives.
@@ -35945,7 +36451,11 @@ regNumber ReturnTypeDesc::GetABIReturnReg(unsigned idx, CorInfoCallConvExtension
             resultReg = varTypeIsIntegralOrI(GetReturnRegType(0)) ? REG_FLOATRET : REG_FLOATRET_1; // FA0 or FA1
         }
     }
+#elif defined(TARGET_LLVM)
+    // Need something for verbose debugging.
+    resultReg = REG_LLVM;
 #endif
+
 
 #if HAS_FIXED_REGISTER_SET
     assert(resultReg != REG_NA);

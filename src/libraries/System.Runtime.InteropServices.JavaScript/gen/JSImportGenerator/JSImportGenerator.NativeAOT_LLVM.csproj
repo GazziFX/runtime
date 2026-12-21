@@ -1,0 +1,8 @@
+<Project>
+  <!-- Build the generator with its private source generation dependency in a
+       separate output and intermediate directory from the framework generator. -->
+  <PropertyGroup>
+    <NativeAotLlvmRefOverride>.NativeAOT_LLVM</NativeAotLlvmRefOverride>
+  </PropertyGroup>
+  <Import Project="JSImportGenerator.csproj" />
+</Project>

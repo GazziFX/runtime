@@ -497,6 +497,8 @@
     <Compile Include="..\..\Common\TypeSystem\Ecma\EcmaModule.cs">
       <Link>Ecma\EcmaModule.cs</Link>
     </Compile>
+    <!-- NAOT-LLVM: Decode C vararg call sites without enabling managed varargs. -->
+    <Compile Include="LlvmNativeCallSite.cs" />
     <Compile Include="..\..\Common\TypeSystem\Ecma\EcmaSignatureParser.cs">
       <Link>Ecma\EcmaSignatureParser.cs</Link>
     </Compile>

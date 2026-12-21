@@ -2052,6 +2052,15 @@ private:
             {
                 if (varTypeIsIntegral(indir) && varTypeIsIntegral(varDsc))
                 {
+#ifdef TARGET_LLVM
+                    // TODO-LLVM: uses a field access instead of a narrowing cast on big-endian targets; remove once the
+                    // JIT supports a target byte order that differs from the host. See issue #394.
+                    // NAOT-LLVM: on a big-endian target the low bytes of the local are not at offset 0.
+                    if ((JitConfig.JitBigEndian() != 0) && (genTypeSize(indir) != genTypeSize(varDsc)))
+                    {
+                        return IndirTransform::LclFld;
+                    }
+#endif // TARGET_LLVM
                     return IndirTransform::NarrowCast;
                 }
 

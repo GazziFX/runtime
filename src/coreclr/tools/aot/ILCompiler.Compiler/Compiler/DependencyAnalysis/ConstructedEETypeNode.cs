@@ -17,6 +17,9 @@ namespace ILCompiler.DependencyAnalysis
             CheckCanGenerateConstructedEEType(factory, type);
         }
 
+        // NAOT-LLVM: use exactly the size emitted in the EEType for known allocations.
+        public int AllocationBaseSize => BaseSize;
+
         protected override string GetName(NodeFactory factory) => this.GetMangledName(factory.NameMangler) + " constructed";
 
         public override bool ShouldSkipEmittingObjectNode(NodeFactory factory) => false;

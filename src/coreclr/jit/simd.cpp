@@ -203,6 +203,14 @@ var_types Compiler::getBaseTypeAndSizeOfSIMDType(CORINFO_CLASS_HANDLE typeHnd, u
     var_types simdBaseType = TYP_UNDEF;
     unsigned  size         = 0;
 
+#ifdef TARGET_LLVM
+    // NAOT-LLVM: SIMD types are only used with the "simd128" instruction set.
+    if (!compOpportunisticallyDependsOn(InstructionSet_Vector128))
+    {
+        return TYP_UNDEF;
+    }
+#endif // TARGET_LLVM
+
     if (isNumericsNamespace(namespaceName))
     {
         switch (className[0])

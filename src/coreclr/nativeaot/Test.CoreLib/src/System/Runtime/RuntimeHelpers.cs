@@ -18,5 +18,11 @@ namespace System.Runtime.CompilerServices
 
         [Intrinsic]
         internal static void WriteBarrier(ref object? dst, object? obj) => dst = obj;
+
+        // NAOT-LLVM: lets C# initialize arrays from RVA data in the ILCompiler.Compiler.Tests assets, which test how
+        // ILC lays out that data. Not implemented at run time.
+        [Intrinsic]
+        [MethodImpl(MethodImplOptions.InternalCall)]
+        public static extern void InitializeArray(Array array, RuntimeFieldHandle fldHandle);
     }
 }

@@ -43,7 +43,7 @@ namespace ILCompiler
     /// module. It also helps facilitate mappings between generated runtime structures or code,
     /// and the native metadata.
     /// </summary>
-    public abstract class MetadataManager : ICompilationRootProvider
+    public abstract partial class MetadataManager : ICompilationRootProvider
     {
         internal const int MetadataOffsetMask = 0x1FFFFFF;
 
@@ -73,6 +73,9 @@ namespace ILCompiler
         private readonly SortedSet<TypeDesc> _typesWithEETypesGenerated = new SortedSet<TypeDesc>(TypeSystemComparer.Instance);
         private readonly SortedSet<TypeDesc> _typesWithConstructedEETypesGenerated = new SortedSet<TypeDesc>(TypeSystemComparer.Instance);
         private readonly SortedSet<MethodDesc> _reflectableMethods = new SortedSet<MethodDesc>(TypeSystemComparer.Instance);
+        private readonly SortedSet<UnboxingStubNode> _unboxingStubs = new SortedSet<UnboxingStubNode>(CompilerComparer.Instance);
+        private readonly SortedSet<ISpecialUnboxThunkNode> _unboxingAndInstantiatingStubs = new SortedSet<ISpecialUnboxThunkNode>(CompilerComparer.Instance);
+        private readonly SortedSet<GenericDictionaryNode> _genericDictionariesGenerated = new SortedSet<GenericDictionaryNode>(CompilerComparer.Instance);
         private readonly SortedSet<IMethodBodyNode> _methodBodiesGenerated = new SortedSet<IMethodBodyNode>(CompilerComparer.Instance);
         private readonly SortedSet<UnboxingStubNode> _unboxingStubsGenerated = new SortedSet<UnboxingStubNode>(CompilerComparer.Instance);
         private readonly SortedSet<FrozenObjectNode> _frozenObjects = new SortedSet<FrozenObjectNode>(CompilerComparer.Instance);
@@ -111,7 +114,15 @@ namespace ILCompiler
             FlowAnnotations = flowAnnotations;
         }
 
+        // TODO-LLVM: tables that map unboxing thunks to their targets, as a thunk cannot be resolved by its code address; remove once
+        // the runtime can find the target of an unboxing thunk without a table. See issue #399.
+        public bool GenerateUnboxingStubTargetMappings => _typeSystemContext.Target.IsLlvmCodegen;
+        public bool GenerateUnboxingAndInstantiatingStubTargetMappings => _typeSystemContext.Target.IsLlvmCodegen;
+        public StackTraceEmissionPolicy StackTraceEmissionPolicy => _stackTraceEmissionPolicy;
+
         public bool IsDataDehydrated => (_options & MetadataManagerOptions.DehydrateData) != 0;
+
+        public bool OmitCompositeTypeHashCodes => (_options & MetadataManagerOptions.OmitCompositeTypeHashCodes) != 0; // NAOT-LLVM
 
         internal ObjectNode.ObjectData PrepareForDehydration(DehydratableObjectNode node, ObjectNode.ObjectData hydratedData)
         {
@@ -173,6 +184,18 @@ namespace ILCompiler
             var invokeMapNode = new ReflectionInvokeMapNode(commonFixupsTableNode);
             header.Add(BlobIdToReadyToRunSection(ReflectionMapBlob.InvokeMap), invokeMapNode);
 
+            if (GenerateUnboxingStubTargetMappings)
+            {
+                var unboxingStubTargetsMapNode = new UnboxingStubTargetMappingsNode();
+                header.Add(BlobIdToReadyToRunSection(ReflectionMapBlob.UnboxingStubMap), unboxingStubTargetsMapNode);
+            }
+
+            if (GenerateUnboxingAndInstantiatingStubTargetMappings)
+            {
+                var unboxingAndInstantiatingStubTargetsMapNode = new UnboxingAndInstantiatingStubTargetMappingsNode();
+                header.Add(BlobIdToReadyToRunSection(ReflectionMapBlob.UnboxingAndInstantiatingStubMap), unboxingAndInstantiatingStubTargetsMapNode);
+            }
+
             var arrayMapNode = new ArrayMapNode(commonFixupsTableNode);
             header.Add(BlobIdToReadyToRunSection(ReflectionMapBlob.ArrayMap), arrayMapNode);
 
@@ -194,11 +217,15 @@ namespace ILCompiler
             var exactMethodInstantiations = new ExactMethodInstantiationsNode(nativeReferencesTableNode);
             header.Add(BlobIdToReadyToRunSection(ReflectionMapBlob.ExactMethodInstantiationsHashtable), exactMethodInstantiations);
 
-            var genericsTypesHashtableNode = new GenericTypesHashtableNode(nativeReferencesTableNode);
-            header.Add(BlobIdToReadyToRunSection(ReflectionMapBlob.GenericsHashtable), genericsTypesHashtableNode);
+            // NAOT-LLVM: Only the type loader queries these reverse maps. Dispatch cells still need NativeReferences.
+            if ((_options & MetadataManagerOptions.OmitTypeLoaderLookups) == 0)
+            {
+                var genericsTypesHashtableNode = new GenericTypesHashtableNode(nativeReferencesTableNode);
+                header.Add(BlobIdToReadyToRunSection(ReflectionMapBlob.GenericsHashtable), genericsTypesHashtableNode);
 
-            var genericMethodsHashtableNode = new GenericMethodsHashtableNode(nativeReferencesTableNode);
-            header.Add(BlobIdToReadyToRunSection(ReflectionMapBlob.GenericMethodsHashtable), genericMethodsHashtableNode);
+                var genericMethodsHashtableNode = new GenericMethodsHashtableNode(nativeReferencesTableNode);
+                header.Add(BlobIdToReadyToRunSection(ReflectionMapBlob.GenericMethodsHashtable), genericMethodsHashtableNode);
+            }
 
             var genericVirtualMethodTableNode = new GenericVirtualMethodTableNode(commonFixupsTableNode);
             header.Add(BlobIdToReadyToRunSection(ReflectionMapBlob.GenericVirtualMethodTable), genericVirtualMethodTableNode);
@@ -212,8 +239,11 @@ namespace ILCompiler
             var genericTypesTemplatesMapNode = new GenericTypesTemplateMap(commonFixupsTableNode);
             header.Add(BlobIdToReadyToRunSection(ReflectionMapBlob.TypeTemplateMap), genericTypesTemplatesMapNode);
 
-            var staticsInfoHashtableNode = new StaticsInfoHashtableNode(nativeReferencesTableNode, nativeStaticsTableNode);
-            header.Add(BlobIdToReadyToRunSection(ReflectionMapBlob.StaticsInfoHashtable), staticsInfoHashtableNode);
+            if ((_options & MetadataManagerOptions.OmitTypeLoaderLookups) == 0) // NAOT-LLVM: type loader lookup only.
+            {
+                var staticsInfoHashtableNode = new StaticsInfoHashtableNode(nativeReferencesTableNode, nativeStaticsTableNode);
+                header.Add(BlobIdToReadyToRunSection(ReflectionMapBlob.StaticsInfoHashtable), staticsInfoHashtableNode);
+            }
 
             var virtualInvokeMapNode = new ReflectionVirtualInvokeMapNode(commonFixupsTableNode);
             header.Add(BlobIdToReadyToRunSection(ReflectionMapBlob.VirtualInvokeMap), virtualInvokeMapNode);
@@ -224,8 +254,14 @@ namespace ILCompiler
             var stackTraceDocumentsNode = new StackTraceDocumentsNode();
             header.Add(BlobIdToReadyToRunSection(ReflectionMapBlob.BlobIdStackTraceDocuments), stackTraceDocumentsNode);
 
-            var stackTraceLineNumbersNode = new StackTraceLineNumbersNode(commonFixupsTableNode, stackTraceDocumentsNode);
-            header.Add(BlobIdToReadyToRunSection(ReflectionMapBlob.BlobIdStackTraceLineNumbers), stackTraceLineNumbersNode);
+            // TODO-LLVM: no line numbers without precise virtual unwinding, as the IPs are not code addresses; remove once stack trace
+            // data does not need code addresses. See issue #399.
+            // NAOT-LLVM: on WASM, line numbers are only supported with precise virtual unwinding.
+            if (!nodeFactory.Target.IsWasm || nodeFactory.TypeSystemContext.LlvmMethodLevelVirtualUnwindModel == DependencyAnalysis.Llvm.LlvmMethodLevelVirtualUnwindModel.Precise)
+            {
+                var stackTraceLineNumbersNode = new StackTraceLineNumbersNode(commonFixupsTableNode, stackTraceDocumentsNode);
+                header.Add(BlobIdToReadyToRunSection(ReflectionMapBlob.BlobIdStackTraceLineNumbers), stackTraceLineNumbersNode);
+            }
 
             if (nodeFactory.Target.IsWasm)
                 header.Add(BlobIdToReadyToRunSection(ReflectionMapBlob.UnboxingStubMap), new UnboxingStubMapNode());
@@ -268,14 +304,25 @@ namespace ILCompiler
                 return;
             }
 
+            if (GenerateUnboxingStubTargetMappings && obj is UnboxingStubNode unboxingStub)
+            {
+                _unboxingStubs.Add(unboxingStub);
+            }
+
+            if (GenerateUnboxingAndInstantiatingStubTargetMappings &&
+                obj is ISpecialUnboxThunkNode { IsSpecialUnboxingThunk: true } unboxingAndInstantiatingStub)
+            {
+                _unboxingAndInstantiatingStubs.Add(unboxingAndInstantiatingStub);
+            }
+
             IMethodBodyNode methodBodyNode = obj as IMethodBodyNode;
             if (methodBodyNode != null)
             {
                 _methodBodiesGenerated.Add(methodBodyNode);
             }
 
-            if (obj is UnboxingStubNode unboxingStub)
-                _unboxingStubsGenerated.Add(unboxingStub);
+            if (obj is UnboxingStubNode wasmStub)
+                _unboxingStubsGenerated.Add(wasmStub);
 
             IMethodNode methodNode = methodBodyNode;
             if (methodNode != null)
@@ -705,12 +752,19 @@ namespace ILCompiler
                 !method.Signature.IsStatic && method.OwningType.IsValueType);
         }
 
+        // TODO-LLVM: lock added because the metadata can be computed from several threads; remove once upstream computes it on one thread. See issue #407.
+        // NAOT-LLVM: the metadata can be computed ahead of the nodes that use it, on another thread.
+        private readonly object _metadataLock = new object();
+
         protected void EnsureMetadataGenerated(NodeFactory factory)
         {
-            if (_metadataBlob != null)
-                return;
+            lock (_metadataLock)
+            {
+                if (_metadataBlob != null)
+                    return;
 
-            ComputeMetadata(factory, out _metadataBlob, out _typeMappings, out _methodMappings, out _methodHandleMap, out _fieldMappings, out _fieldHandleMap, out _stackTraceMappings, out _reflectionStackTraceMappings);
+                ComputeMetadata(factory, out _metadataBlob, out _typeMappings, out _methodMappings, out _methodHandleMap, out _fieldMappings, out _fieldHandleMap, out _stackTraceMappings, out _reflectionStackTraceMappings);
+            }
         }
 
         void ICompilationRootProvider.AddCompilationRoots(IRootingServiceProvider rootProvider)
@@ -767,6 +821,10 @@ namespace ILCompiler
                 // If the method will be folded, no need to emit stack trace info for this one
                 ISymbolNode internedBody = factory.ObjectInterner.GetDeduplicatedSymbol(factory, methodBody);
                 if (internedBody != methodBody)
+                    continue;
+
+                // TODO-LLVM: stack trace mappings of LLVM methods are filtered here because of the method-level IPs; see issue #399.
+                if (SkipGeneratingStackTraceMappingForWasmMethod(factory, methodBody))
                     continue;
 
                 methodBodies.Add(method);
@@ -1067,7 +1125,7 @@ namespace ILCompiler
             return _cctorContextsGenerated;
         }
 
-        internal IEnumerable<MetadataType> GetTypesWithStaticBases()
+        public IEnumerable<MetadataType> GetTypesWithStaticBases()
         {
             var allTypes = new SortedSet<MetadataType>(CompilerComparer.Instance);
             allTypes.UnionWith(_typesWithNonGCStaticsGenerated);
@@ -1099,6 +1157,16 @@ namespace ILCompiler
         public IEnumerable<MethodDesc> GetReflectableMethods()
         {
             return _reflectableMethods;
+        }
+
+        internal IEnumerable<UnboxingStubNode> GetUnboxingStubs()
+        {
+            return _unboxingStubs;
+        }
+
+        internal IEnumerable<ISpecialUnboxThunkNode> GetUnboxingAndInstantiatingStubs()
+        {
+            return _unboxingAndInstantiatingStubs;
         }
 
         public IEnumerable<TypeDesc> GetTypeTemplates()
@@ -1137,7 +1205,6 @@ namespace ILCompiler
             return _methodBodiesGenerated;
         }
 
-        internal IEnumerable<UnboxingStubNode> GetUnboxingStubs() => _unboxingStubsGenerated;
 
         internal bool TypeGeneratesEEType(TypeDesc type)
         {
@@ -1378,5 +1445,10 @@ namespace ILCompiler
     public enum MetadataManagerOptions
     {
         DehydrateData = 0x01,
+
+        // NAOT-LLVM: leave the hash codes of composite types (generic instantiations, arrays, pointers, byrefs) out of
+        // their MethodTables; the runtime computes them from the components.
+        OmitCompositeTypeHashCodes = 0x100,
+        OmitTypeLoaderLookups = 0x200, // NAOT-LLVM: closed-world embedded builds without System.Private.TypeLoader.
     }
 }

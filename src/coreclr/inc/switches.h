@@ -59,6 +59,8 @@
     #define USE_LAZY_PREFERRED_RANGE       1
 #endif
 
+#elif defined(TARGET_WASM)
+    #define USE_UPPER_ADDRESS       0 // not used but is required to be defined
 #else
     #error Please add a new #elif clause and define all portability macros for the new platform
 #endif

@@ -12,17 +12,22 @@ using Internal.JitInterface;
 
 namespace ILCompiler
 {
-    public sealed class RyuJitCompilationBuilder : CompilationBuilder
+    public class RyuJitCompilationBuilder : CompilationBuilder
     {
         // These need to provide reasonable defaults so that the user can optionally skip
         // calling the Use/Configure methods and still get something reasonable back.
-        private KeyValuePair<string, string>[] _ryujitOptions = Array.Empty<KeyValuePair<string, string>>();
-        private MethodLayoutAlgorithm _methodLayoutAlgorithm;
-        private FileLayoutAlgorithm _fileLayoutAlgorithm;
+        protected KeyValuePair<string, string>[] _ryujitOptions = Array.Empty<KeyValuePair<string, string>>();
+        protected MethodLayoutAlgorithm _methodLayoutAlgorithm;
+        protected FileLayoutAlgorithm _fileLayoutAlgorithm;
         private ILProvider _ilProvider = new NativeAotILProvider();
-        private ProfileDataManager _profileDataManager;
-        private string _orderFile;
-        private string _jitPath;
+        protected ProfileDataManager _profileDataManager;
+        protected string _orderFile;
+        protected string _jitPath;
+
+        protected RyuJitCompilationBuilder(CompilerTypeSystemContext context, CompilationModuleGroup group, NameMangler mangler)
+            : base(context, group, mangler)
+        {
+        }
 
         public RyuJitCompilationBuilder(CompilerTypeSystemContext context, CompilationModuleGroup group)
             : base(context, group,
@@ -80,6 +85,8 @@ namespace ILCompiler
             return this;
         }
 
+        protected IEnumerable<KeyValuePair<string, string>> GetBackendOptions() => _ryujitOptions;
+
         public override CompilationBuilder UseILProvider(ILProvider ilProvider)
         {
             _ilProvider = ilProvider;
@@ -91,7 +98,7 @@ namespace ILCompiler
             return _ilProvider;
         }
 
-        public override ICompilation ToCompilation()
+        public sealed override ICompilation ToCompilation()
         {
             ArrayBuilder<CorJitFlag> jitFlagBuilder = default(ArrayBuilder<CorJitFlag>);
 
@@ -136,6 +143,11 @@ namespace ILCompiler
             if (_resilient)
                 options |= RyuJitCompilationOptions.UseResilience;
 
+            return CreateCompilation(options, jitFlagBuilder.ToArray());
+        }
+
+        protected virtual RyuJitCompilation CreateCompilation(RyuJitCompilationOptions options, CorJitFlag[] jitFlags)
+        {
             MethodBodyDeduplicator methodBodyDeduplicator = _methodBodyFolding switch
             {
                 MethodBodyFoldingMode.Generic => new MethodBodyDeduplicator(genericsOnly: true),
@@ -149,8 +161,9 @@ namespace ILCompiler
 
             var factory = new RyuJitNodeFactory(_context, _compilationGroup, _metadataManager, _interopStubManager, _nameMangler, _vtableSliceProvider, _dictionaryLayoutProvider, _inlinedThreadStatics, GetPreinitializationManager(), _devirtualizationManager, interner, methodBodyDeduplicator, _typeMapManager);
 
-            JitConfigProvider.Initialize(_context.Target, jitFlagBuilder.ToArray(), _ryujitOptions, _jitPath);
+            JitConfigProvider.Initialize(_context.Target, jitFlags, _ryujitOptions, _jitPath);
             DependencyAnalyzerBase<NodeFactory> graph = CreateDependencyGraph(factory, new ObjectNode.ObjectNodeComparer(CompilerComparer.Instance));
+
             return new RyuJitCompilation(graph,
                 factory,
                 [.._compilationRoots, _typeMapManager],

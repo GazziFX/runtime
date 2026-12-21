@@ -9,8 +9,9 @@ namespace Internal.TypeSystem
     // Extension to TargetDetails related to code generation
     public partial class TargetDetails
     {
-        public TargetDetails(TargetArchitecture architecture, TargetOS targetOS, TargetAbi abi, SimdVectorLength simdVectorLength, int? optimumFunctionAlignment = null)
-            : this(architecture, targetOS, abi)
+        // NAOT-LLVM: "llvmCodegen" selects the LLVM code generator for the non-WASM architectures.
+        public TargetDetails(TargetArchitecture architecture, TargetOS targetOS, TargetAbi abi, SimdVectorLength simdVectorLength, int? optimumFunctionAlignment = null, bool llvmCodegen = false)
+            : this(architecture, targetOS, abi, llvmCodegen)
         {
             MaximumSimdVectorLength = simdVectorLength;
             if (optimumFunctionAlignment.HasValue)

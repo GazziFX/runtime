@@ -1,7 +1,8 @@
 // Licensed to the .NET Foundation under one or more agreements.
 // The .NET Foundation licenses this file to you under the MIT license.
-/*****************************************************************************/
 
+#ifndef TARGET_LLVM
+/*****************************************************************************/
 #ifndef _EMIT_H_
 #define _EMIT_H_
 
@@ -4538,3 +4539,4 @@ inline BYTE* emitter::emitCodeWithInstructionSize(BYTE* codePtrBefore, BYTE* new
 /*****************************************************************************/
 #endif // _EMIT_H_
 /*****************************************************************************/
+#endif // !TARGET_LLVM

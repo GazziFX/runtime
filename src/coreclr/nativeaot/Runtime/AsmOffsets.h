@@ -33,7 +33,12 @@ ASM_OFFSET(    8,     C, String, m_FirstChar)
 ASM_CONST(     2,     2, STRING_COMPONENT_SIZE)
 ASM_CONST(     E,    16, STRING_BASE_SIZE)
 ASM_CONST(     C,    18, SZARRAY_BASE_SIZE)
+// NAOT-LLVM: Only the physical allocation minimum shrinks. Array metadata stays logical.
+#ifdef FEATURE_COMPACT_OBJECT_HEADERS
+ASM_CONST(     8,    18, MIN_OBJECT_SIZE)
+#else
 ASM_CONST(     C,    18, MIN_OBJECT_SIZE)
+#endif
 ASM_CONST(3FFFFFDF,3FFFFFDF,MAX_STRING_LENGTH)
 
 
@@ -52,10 +57,14 @@ ASM_OFFSET(    0,     0, Thread, m_eeAllocContext)
 ASM_OFFSET(   2c,    40, Thread, m_ThreadStateFlags)
 ASM_OFFSET(   30,    48, Thread, m_pTransitionFrame)
 ASM_OFFSET(   34,    50, Thread, m_pDeferredTransitionFrame)
+#if defined(TARGET_LLVM) && defined(HOST_64BIT)
+// NAOT-LLVM: native reverse P/Invoke entry uses the bottom of the shadow stack.
+ASM_OFFSET(   FF,    B8, Thread, m_pShadowStackBottom)
+ASM_OFFSET(   FF,     0, ReversePInvokeFrame, m_savedPInvokeTransitionFrame)
+#endif
 #ifdef FEATURE_HIJACK
 ASM_OFFSET(   40,    68, Thread, m_ppvHijackedReturnAddressLocation)
 ASM_OFFSET(   44,    70, Thread, m_pvHijackedReturnAddress)
-#endif // FEATURE_HIJACK
 #if defined(TARGET_ARM64)
 ASM_OFFSET(   48,    78, Thread, m_pSpForPacSign)
 ASM_OFFSET(   4c,    80, Thread, m_pExInfoStackHead)
@@ -64,6 +73,10 @@ ASM_OFFSET(   40,    FF, Thread, m_pExInfoStackHead)
 #else
 ASM_OFFSET(   48,    78, Thread, m_pExInfoStackHead)
 #endif
+#else // FEATURE_HIJACK
+// NAOT-LLVM: the hijack fields are absent from the thread in the LLVM runtime.
+ASM_OFFSET(   40,    68, Thread, m_pExInfoStackHead)
+#endif // FEATURE_HIJACK
 #ifdef TARGET_X86
 ASM_OFFSET(   4c,    FF, Thread, m_uHijackedReturnValueFlags)
 #endif

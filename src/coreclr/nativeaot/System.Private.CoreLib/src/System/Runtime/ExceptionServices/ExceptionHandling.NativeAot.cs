@@ -7,10 +7,14 @@ namespace System.Runtime.ExceptionServices
     {
         public static partial Exception? GetCurrentException()
         {
+#if TARGET_LLVM
+            return EH.GetCurrentException() as Exception;
+#else
             unsafe
             {
                 return EH.GetCurrentException(RuntimeImports.RhpGetCurrentExInfo()) as Exception;
             }
+#endif
         }
     }
 }

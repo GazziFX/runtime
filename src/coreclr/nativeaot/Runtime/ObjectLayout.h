@@ -56,7 +56,17 @@ public:
 #else
         { return dac_cast<PTR_EEType>((dac_cast<TADDR>(m_pEEType)) & ~((uintptr_t)3)); }
 #endif
+    // NAOT-LLVM: Only finalization accesses this word on compact heaps.
+#ifdef FEATURE_COMPACT_OBJECT_HEADERS
+    ObjHeader* GetHeader()
+    {
+        MethodTable* mt = GetGCSafeMethodTable();
+        _ASSERTE(mt->HasFinalizer());
+        return (ObjHeader*)((uint8_t*)this + mt->GetBaseSize() - sizeof(ObjHeader));
+    }
+#else
     ObjHeader * GetHeader() { return dac_cast<DPTR(ObjHeader)>(dac_cast<TADDR>(this) - SYNC_BLOCK_SKEW); }
+#endif
 #ifndef DACCESS_COMPILE
     void SetMethodTable(MethodTable * pEEType)
         { m_pEEType = pEEType; }
@@ -82,7 +92,12 @@ typedef DPTR(Object) PTR_Object;
 typedef DPTR(PTR_Object) PTR_PTR_Object;
 
 //-------------------------------------------------------------------------------------------------
+// NAOT-LLVM: Physical stride differs from the logical size in EEType metadata.
+#ifdef FEATURE_COMPACT_OBJECT_HEADERS
+static uintptr_t const MIN_OBJECT_SIZE = 2 * sizeof(void*);
+#else
 static uintptr_t const MIN_OBJECT_SIZE  = (2 * sizeof(void*)) + sizeof(ObjHeader);
+#endif
 
 //-------------------------------------------------------------------------------------------------
 static uintptr_t const REFERENCE_SIZE   = sizeof(Object *);
@@ -130,7 +145,8 @@ static uintptr_t const STRING_COMPONENT_SIZE = StringConstants::ComponentSize;
 static uintptr_t const STRING_BASE_SIZE = StringConstants::BaseSize;
 
 //-------------------------------------------------------------------------------------------------
-static uintptr_t const SZARRAY_BASE_SIZE = MIN_OBJECT_SIZE;
+// NAOT-LLVM: Array classification always uses the logical EEType base size.
+static uintptr_t const SZARRAY_BASE_SIZE = 2 * sizeof(void*) + sizeof(ObjHeader);
 
 //-------------------------------------------------------------------------------------------------
 static uintptr_t const MAX_STRING_LENGTH = 0x3FFFFFDF;

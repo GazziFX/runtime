@@ -138,7 +138,8 @@ FCIMPL2(int32_t, RhGetModuleFileName, HANDLE moduleHandle, _Out_ const TCHAR** p
 }
 FCIMPLEND
 
-#ifdef TARGET_WINDOWS
+// NAOT-LLVM: the portable helpers do not support hardware exceptions on Windows (they require unwinding managed code).
+#if defined(TARGET_WINDOWS) && !defined(FEATURE_PORTABLE_HELPERS)
 FCIMPL3(void, RhpCopyContextFromExInfo, void * pOSContext, int32_t cbOSContext, PAL_LIMITED_CONTEXT * pPalContext)
 {
     ASSERT((size_t)cbOSContext >= sizeof(CONTEXT));
@@ -203,8 +204,10 @@ FCDECL3(void, RhpFailFastForPInvokeExceptionCoop, intptr_t PInvokeCallsiteReturn
 
 LONG WINAPI RhpVectoredExceptionHandler(PEXCEPTION_POINTERS pExPtrs);
 
-#endif // TARGET_WINDOWS
+#endif // TARGET_WINDOWS && !FEATURE_PORTABLE_HELPERS
 
+// NAOT-LLVM: see above, no hardware exception support in the portable helpers on Windows.
+#if !defined(TARGET_WINDOWS) || !defined(FEATURE_PORTABLE_HELPERS)
 FCDECL2(void, RhpThrowHwEx, int exceptionCode, TADDR faultingIP);
 
 EXTERN_C CODE_LOCATION RhpAssignRefAVLocation;
@@ -361,7 +364,8 @@ static uintptr_t UnwindSimpleHelperToCaller(
     uintptr_t sp = pContext->GetSp();
     uintptr_t adjustedFaultingIP = *(uintptr_t *)sp;
     pContext->SetSp(sp+sizeof(uintptr_t)); // pop the stack
-#elif defined(HOST_ARM) || defined(HOST_ARM64)
+// NAOT-LLVM: the LLVM runtime has no assembly helpers and its limited context has no registers.
+#elif (defined(HOST_ARM) || defined(HOST_ARM64)) && !defined(TARGET_LLVM)
     uintptr_t adjustedFaultingIP = pContext->GetLr();
 #if defined(HOST_ARM)
     // Interface dispatch pushes {r1,r2} (8 bytes) before the potential null-this AV.
@@ -624,6 +628,7 @@ LONG WINAPI RhpVectoredExceptionHandler(PEXCEPTION_POINTERS pExPtrs)
 }
 
 #endif // TARGET_UNIX
+#endif // !TARGET_WINDOWS || !FEATURE_PORTABLE_HELPERS
 
 FCIMPL0(void, RhpFallbackFailFast)
 {

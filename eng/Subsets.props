@@ -157,6 +157,8 @@
     <SubsetName Include="Clr.ILTools" Description="The CoreCLR IL tools (ilasm/ildasm)." />
     <SubsetName Include="Clr.Runtime" Description="The CoreCLR .NET runtime. Includes clr.jit, clr.iltools, clr.hosts." />
     <SubsetName Include="Clr.Native" Description="All CoreCLR native non-test components, including the runtime, jits, and other native tools. Includes clr.hosts, clr.runtime, clr.jit, clr.alljits, clr.paltests, clr.iltools, clr.nativeaotruntime, clr.spmi." />
+    <SubsetName Include="NativeAot.Build" Description="Stage build integration and ILCompiler tasks." />
+    <SubsetName Include="NativeAot.Packages" Description="Pack the NativeAOT LLVM compiler and runtime." />
     <SubsetName Include="Clr.Aot" Description="Everything needed for Native AOT workloads, including clr.jit, clr.tools, clr.nativeaotlibs, and clr.nativeaotruntime" />
     <SubsetName Include="Clr.NativeAotLibs" Description="The CoreCLR native AOT CoreLib and other low level class libraries." />
     <SubsetName Include="Clr.NativeAotRuntime" Description="The stripped-down CoreCLR native AOT runtime." />
@@ -413,8 +415,13 @@
     <ProjectToBuild Include="$(CoreClrProjectRoot).nuget\Microsoft.CrossOsDiag.Private.CoreCLR\Microsoft.CrossOsDiag.Private.CoreCLR.proj" Category="clr" />
   </ItemGroup>
 
+  <!-- NAOT-LLVM: allow packaging the locally built LLVM runtime and compiler independently. -->
+  <ItemGroup Condition="$(_subset.Contains('+nativeaot.packages+'))">
+    <ProjectToBuild Include="$(InstallerProjectRoot)\pkg\projects\nativeaot-packages.proj" Category="packs" />
+  </ItemGroup>
+
   <!-- Stage the shared ILCompiler assets before publishing tools or packing the RID-less ILCompiler. -->
-  <ItemGroup Condition="($(_subset.Contains('+clr.tools+')) and ('$(SdkToolsSupported)' == 'true' or '$(NativeAotSupported)' == 'true')) or
+  <ItemGroup Condition="$(_subset.Contains('+nativeaot.build+')) or ($(_subset.Contains('+clr.tools+')) and ('$(SdkToolsSupported)' == 'true' or '$(NativeAotSupported)' == 'true')) or
                         ($(_subset.Contains('+clr.packages+')) and '$(NativeAotSupported)' == 'true')">
     <ProjectToBuild Include="$(CoreClrProjectRoot)nativeaot\BuildIntegration\BuildIntegration.proj" Category="clr" />
     <ProjectToBuild Include="$(CoreClrProjectRoot)tools\aot\ILCompiler.Build.Tasks\ILCompiler.Build.Tasks.csproj" Category="clr" />

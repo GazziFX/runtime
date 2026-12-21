@@ -974,10 +974,15 @@ void Liveness<TLiveness>::MarkUseDef(const TOccurrence& occurrence)
 
         if (TLiveness::IsLIR && (varDsc->lvType != TYP_STRUCT) && !varTypeIsMultiReg(varDsc))
         {
+#if defined(TARGET_LLVM)
+            // The async liveness runs before lowering, which is what sets "lvHasLocalAddr".
+            assert(!tree->OperIs(GT_LCL_ADDR) || varDsc->lvHasLocalAddr || TLiveness::TrackAddressExposedLocals);
+#else
             // If this is an enregisterable variable that is not marked doNotEnregister and not defined via address,
             // we should only see direct references (not ADDRs).
             assert(varDsc->lvDoNotEnregister || varDsc->lvDefinedViaAddress ||
-                   tree->OperIs(GT_LCL_VAR, GT_STORE_LCL_VAR, GT_STORE_LCL_VARS));
+                   tree->OperIs(GT_LCL_VAR, GT_STORE_LCL_VAR));
+#endif // TARGET_LLVM
         }
 
         if (isUse && !VarSetOps::IsMember(m_compiler, m_curDefSet, varDsc->lvVarIndex))
@@ -2479,7 +2484,9 @@ void Liveness<TLiveness>::ComputeLifeLIR(VARSET_TP& life, BasicBlock* block, VAR
 
                                 if (data->isIndir())
                                 {
+#ifndef TARGET_LLVM // NAOT-LLVM: LLVM codegen handles unused indirections.
                                     Lowering::TransformUnusedIndirection(data->AsIndir(), m_compiler, block);
+#endif // !TARGET_LLVM
                                 }
                                 else if (data->OperIs(GT_LCL_VAR, GT_LCL_FLD))
                                 {
@@ -2538,10 +2545,12 @@ void Liveness<TLiveness>::ComputeLifeLIR(VARSET_TP& life, BasicBlock* block, VAR
                     GenTree* value = lclVarNode->Data();
                     value->SetUnusedValue();
 
+#ifndef TARGET_LLVM // NAOT-LLVM: LLVM codegen handles unused indirections.
                     if (value->isIndir())
                     {
                         Lowering::TransformUnusedIndirection(value->AsIndir(), m_compiler, block);
                     }
+#endif // !TARGET_LLVM
                 }
                 break;
             }
@@ -2652,12 +2661,14 @@ void Liveness<TLiveness>::ComputeLifeLIR(VARSET_TP& life, BasicBlock* block, VAR
             case GT_BLK:
             {
                 bool removed = TryRemoveNonLocalLIR(node, &blockRange);
+#ifndef TARGET_LLVM // NAOT-LLVM: LLVM codegen handles unused indirections.
                 if (!removed && node->IsUnusedValue())
                 {
                     // IR doesn't expect dummy uses of `GT_BLK`.
                     JITDUMP("Transform an unused BLK node [%06d]\n", Compiler::dspTreeID(node));
                     Lowering::TransformUnusedIndirection(node->AsIndir(), m_compiler, block);
                 }
+#endif // !TARGET_LLVM
             }
             break;
 
@@ -2910,6 +2921,41 @@ void Compiler::fgSsaLiveness()
     SsaLivenessClass liveness(this);
     liveness.Run();
 }
+
+#ifdef TARGET_LLVM
+//------------------------------------------------------------------------
+// fgSsaLivenessLIR: Run SSA liveness on LIR.
+//
+// The LLVM backend (re)builds SSA after lowering, which the upstream SSA
+// liveness, tied to HIR, does not support.
+// TODO-LLVM: remove once upstream SSA liveness supports LIR. See issue #401.
+//
+void Compiler::fgSsaLivenessLIR()
+{
+    struct SsaLivenessLIRClass : public Liveness<SsaLivenessLIRClass>
+    {
+        enum
+        {
+            SsaLiveness               = true,
+            ComputeMemoryLiveness     = true,
+            IsLIR                     = true,
+            IsEarly                   = false,
+            EliminateDeadCode         = true,
+            TrackAddressExposedLocals = false,
+        };
+
+        SsaLivenessLIRClass(Compiler* comp)
+            : Liveness(comp)
+        {
+        }
+    };
+
+    assert(fgNodeThreading == NodeThreading::LIR);
+
+    SsaLivenessLIRClass liveness(this);
+    liveness.Run();
+}
+#endif // TARGET_LLVM
 
 //------------------------------------------------------------------------
 // fgAsyncLiveness: Run async liveness.

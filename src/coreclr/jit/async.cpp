@@ -43,6 +43,7 @@
 
 #include "jitpch.h"
 #include "jitstd/algorithm.h"
+#include "treelifeupdater.h"
 #include "async.h"
 
 //------------------------------------------------------------------------

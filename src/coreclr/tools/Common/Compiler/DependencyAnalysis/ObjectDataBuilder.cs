@@ -84,29 +84,52 @@ namespace ILCompiler.DependencyAnalysis
             _data.Add(emit);
         }
 
+        // TODO-LLVM: emits in the target byte order; remove once ILC and the type system support big-endian targets.
+        // See issue #395.
+        // NAOT-LLVM: multi-byte values are written in the byte order of the target (here, in EmitLong and in the
+        // reservations below), which is big-endian for "armeb".
+        private void WriteInt16(Span<byte> destination, short value)
+        {
+            if (_target.IsLittleEndian)
+                BinaryPrimitives.WriteInt16LittleEndian(destination, value);
+            else
+                BinaryPrimitives.WriteInt16BigEndian(destination, value);
+        }
+
+        private void WriteInt32(Span<byte> destination, int value)
+        {
+            if (_target.IsLittleEndian)
+                BinaryPrimitives.WriteInt32LittleEndian(destination, value);
+            else
+                BinaryPrimitives.WriteInt32BigEndian(destination, value);
+        }
+
         public void EmitShort(short emit)
         {
-            BinaryPrimitives.WriteInt16LittleEndian(_data.AppendSpan(sizeof(short)), emit);
+            WriteInt16(_data.AppendSpan(sizeof(short)), emit);
         }
 
         public void EmitUShort(ushort emit)
         {
-            BinaryPrimitives.WriteUInt16LittleEndian(_data.AppendSpan(sizeof(ushort)), emit);
+            WriteInt16(_data.AppendSpan(sizeof(ushort)), (short)emit);
         }
 
         public void EmitInt(int emit)
         {
-            BinaryPrimitives.WriteInt32LittleEndian(_data.AppendSpan(sizeof(int)), emit);
+            WriteInt32(_data.AppendSpan(sizeof(int)), emit);
         }
 
         public void EmitUInt(uint emit)
         {
-            BinaryPrimitives.WriteUInt32LittleEndian(_data.AppendSpan(sizeof(uint)), emit);
+            WriteInt32(_data.AppendSpan(sizeof(uint)), (int)emit);
         }
 
         public void EmitLong(long emit)
         {
-            BinaryPrimitives.WriteInt64LittleEndian(_data.AppendSpan(sizeof(long)), emit);
+            if (_target.IsLittleEndian)
+                BinaryPrimitives.WriteInt64LittleEndian(_data.AppendSpan(sizeof(long)), emit);
+            else
+                BinaryPrimitives.WriteInt64BigEndian(_data.AppendSpan(sizeof(long)), emit);
         }
 
         public void EmitNaturalInt(int emit)
@@ -162,8 +185,16 @@ namespace ILCompiler.DependencyAnalysis
             else
             {
                 EmitByte((byte)15);
-                EmitInt((int)emit);
+                EmitLittleEndianUInt(emit); // NAOT-LLVM: the compressed format is little-endian on every target.
             }
+        }
+
+        // TODO-LLVM: little-endian emits for NativeFormat on big-endian targets; remove once ILC and the type system
+        // support big-endian targets. See issue #395.
+        // NAOT-LLVM: for the parts of compressed (NativeFormat) streams that are fixed-width: the format is little-endian.
+        public void EmitLittleEndianUInt(uint emit)
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(_data.AppendSpan(sizeof(uint)), emit);
         }
 
         public void EmitBytes(byte[] bytes)
@@ -179,6 +210,11 @@ namespace ILCompiler.DependencyAnalysis
         internal void EmitBytes(ArrayBuilder<byte> bytes)
         {
             _data.Append(bytes);
+        }
+
+        internal void EmitBytes(ReadOnlySpan<byte> bytes)
+        {
+            bytes.CopyTo(_data.AppendSpan(bytes.Length));
         }
 
         public void EmitZeroPointer()
@@ -231,7 +267,7 @@ namespace ILCompiler.DependencyAnalysis
         public void EmitShort(Reservation reservation, short emit)
         {
             int offset = ReturnReservationTicket(reservation);
-            BinaryPrimitives.WriteInt16LittleEndian(_data.AsSpan(offset), emit);
+            WriteInt16(_data.AsSpan(offset), emit); // NAOT-LLVM: target byte order
         }
 
         public Reservation ReserveInt()
@@ -242,13 +278,19 @@ namespace ILCompiler.DependencyAnalysis
         public void EmitInt(Reservation reservation, int emit)
         {
             int offset = ReturnReservationTicket(reservation);
-            BinaryPrimitives.WriteInt32LittleEndian(_data.AsSpan(offset), emit);
+            WriteInt32(_data.AsSpan(offset), emit); // NAOT-LLVM: target byte order
         }
 
         public void EmitUInt(Reservation reservation, uint emit)
         {
             int offset = ReturnReservationTicket(reservation);
-            BinaryPrimitives.WriteUInt32LittleEndian(_data.AsSpan(offset), emit);
+            WriteInt32(_data.AsSpan(offset), (int)emit); // NAOT-LLVM: target byte order
+        }
+
+        public void AddReloc(Relocation reloc)
+        {
+            Debug.Assert(_relocs.Count == 0 || _relocs[^1].Offset < reloc.Offset);
+            _relocs.Add(reloc);
         }
 
         public void EmitReloc(ISymbolNode symbol, RelocType relocType, int delta = 0)
@@ -267,6 +309,24 @@ namespace ILCompiler.DependencyAnalysis
             // And add space for the reloc
             switch (relocType)
             {
+                case RelocType.R_WASM_MEMORY_ADDR_SLEB:
+                case RelocType.R_WASM_TABLE_INDEX_SLEB:
+                case RelocType.R_WASM_FUNCTION_INDEX_LEB:
+                    int lebSize = 5; // All 32 bit LEBs must be padded out to 5 bytes.
+                    goto WriteLeb128;
+                case RelocType.R_WASM_MEMORY_ADDR_SLEB64:
+                case RelocType.R_WASM_TABLE_INDEX_SLEB64:
+                    lebSize = 10; // All 64 bit LEBs must be padded out to 10 (!) bytes.
+                WriteLeb128:
+                    unsafe
+                    {
+                        fixed (byte* location = _data.AppendSpan(lebSize))
+                        {
+                            Relocation.WriteValue(relocType, location, delta);
+                        }
+                    }
+                    break;
+                case RelocType.R_WASM_FUNCTION_INDEX_I32:
                 case RelocType.WASM_TABLE_INDEX_I32:
                 case RelocType.WASM_TABLE_INDEX_REL_I32:
                 case RelocType.WASM_METHOD_RELATIVE_VIRTUAL_IP_I32:

@@ -27,6 +27,8 @@ namespace Internal.Runtime.CompilerHelpers
         /// </summary>
         private static IntPtr s_moduleGCStaticsSpines;
 
+        static partial void InitializeMainThreadExceptionDispatch();
+
         [UnmanagedCallersOnly(EntryPoint = "InitializeModules")]
         internal static unsafe void InitializeModules(IntPtr osModule, IntPtr* pModuleHeaders, int count, IntPtr* pClasslibFunctions, int nClasslibFunctions)
         {
@@ -162,6 +164,9 @@ namespace Internal.Runtime.CompilerHelpers
 
         internal static void RunModuleInitializers()
         {
+            // NAOT-LLVM: Preallocate the exception dispatch data of the main thread (on Wasm).
+            InitializeMainThreadExceptionDispatch();
+
             for (int i = 0; i < s_moduleCount; i++)
             {
                 RunInitializers(s_modules[i], ReadyToRunSectionType.ModuleInitializerList);

@@ -100,6 +100,10 @@ struct ContinuationMember;
 
 class Lowering; // defined in lower.h
 
+#ifdef TARGET_LLVM
+class Llvm; // defined in llvm.h
+#endif // TARGET_LLVM
+
 // The following are defined in this file, Compiler.h
 
 class Compiler;
@@ -698,6 +702,12 @@ public:
     unsigned char lvFldOffset;
     unsigned char lvFldOrdinal;
 
+#if defined(TARGET_LLVM)
+    unsigned int lvLlvmArgNum;
+    CorInfoType  lvCorInfoType;
+    unsigned char lvHasLocalAddr : 1;
+#endif
+
 #ifdef DEBUG
     unsigned char lvSingleDefDisqualifyReason = 'H';
 #endif
@@ -1164,7 +1174,8 @@ public:
     ClassLayout* GetLayout() const
     {
 #if FEATURE_IMPLICIT_BYREFS
-        assert(varTypeIsStruct(TypeGet()) || (lvIsImplicitByRef && TypeIs(TYP_I_IMPL, TYP_BYREF)));
+        // LLVM: We differ from upstream here by adding the TYP_I_IMPL option.
+        assert(varTypeIsStruct(TypeGet()) || (lvIsImplicitByRef && (TypeIs(TYP_BYREF) || (TypeIs(TYP_I_IMPL)))));
 #else
         assert(varTypeIsStruct(TypeGet()));
 #endif
@@ -2766,7 +2777,6 @@ struct LoopSideEffects
 };
 
 //  The following holds information about instr offsets in terms of generated code.
-
 enum class IPmappingDscKind
 {
     Prolog,    // The mapping represents the start of a prolog.
@@ -3009,7 +3019,9 @@ public:
     var_types GetHfaType(CORINFO_CLASS_HANDLE hClass);
     unsigned GetHfaCount(CORINFO_CLASS_HANDLE hClass);
 
+#if !defined(TARGET_LLVM)
     bool IsMultiRegReturnedType(CORINFO_CLASS_HANDLE hClass, CorInfoCallConvExtension callConv);
+#endif // !TARGET_LLVM
 
     //-------------------------------------------------------------------------
     // The following is used for validating format of EH table
@@ -3285,7 +3297,9 @@ public:
     bool AddInsertedSsaLiveIn(BasicBlock* block, unsigned lclNum);
 
     void* ehEmitCookie(BasicBlock* block);
+#ifndef TARGET_LLVM
     UNATIVE_OFFSET ehCodeOffset(BasicBlock* block);
+#endif // !TARGET_LLVM
 
     EHblkDsc* ehInitHndRange(BasicBlock* src, IL_OFFSET* hndBeg, IL_OFFSET* hndEnd, bool* inFilter);
 
@@ -3457,6 +3471,17 @@ public:
     GenTree* gtNewOneConNode(var_types type, var_types simdBaseType = TYP_UNDEF);
 
     GenTree* gtNewGenericCon(var_types type, uint8_t* cnsVal);
+
+    // TODO-LLVM: converts constants from target memory to host order; remove once the JIT supports a target byte order
+    // that differs from the host. See issue #394.
+#ifdef TARGET_LLVM
+    // NAOT-LLVM: constants read from target memory are in the target's byte order (see llvm.cpp).
+    static void gtTargetToHostOrder(var_types type, uint8_t* value);
+#else
+    static void gtTargetToHostOrder(var_types type, uint8_t* value)
+    {
+    }
+#endif // TARGET_LLVM
 
     GenTree* gtNewConWithPattern(var_types type, uint8_t pattern);
 
@@ -5269,6 +5294,7 @@ public:
                              bool                    isExplicitTailCall,
                              IL_OFFSET               ilOffset = BAD_IL_OFFSET);
 
+    void impResolveToken(const BYTE* addr, CORINFO_RESOLVED_TOKEN* pResolvedToken, CorInfoTokenKind kind);
     // Information needed to turn a resolved devirtualization target into a direct call.
     struct DevirtualizedCallInfo
     {
@@ -5371,8 +5397,6 @@ protected:
 
     bool impIsPrimitive(CorInfoType type);
     bool impILConsumesAddr(const BYTE* codeAddr, const BYTE* codeEndp);
-
-    void impResolveToken(const BYTE* addr, CORINFO_RESOLVED_TOKEN* pResolvedToken, CorInfoTokenKind kind);
 
     void impPushOnStack(GenTree* tree, typeInfo ti);
     StackEntry impPopStack();
@@ -6117,7 +6141,9 @@ public:
     BasicBlock** fgIndexToBlockMap = nullptr;
     bool fgWasmHasCatchResumptions = false;
     FlowGraphTryRegions* fgTryRegions = nullptr;
+#ifndef TARGET_LLVM
     EHClauseInfo* fgWasmEHInfo = nullptr;
+#endif
 #endif
 
     FlowGraphDfsTree* m_dfsTree = nullptr;
@@ -7401,9 +7427,10 @@ private:
 
     bool fgIsCommaThrow(GenTree* tree, bool forFolding = false);
 
+public:
+    // TODO-LLVM: This is a diff to upstream as we want it public.
     bool fgIsThrow(GenTree* tree);
 
-public:
     bool fgInDifferentRegions(const BasicBlock* blk1, const BasicBlock* blk2) const;
 
 private:
@@ -7552,6 +7579,9 @@ public:
     }
 
     void fgSsaLiveness();
+#ifdef TARGET_LLVM
+    void fgSsaLivenessLIR();
+#endif // TARGET_LLVM
     void fgAsyncLiveness();
     void fgPostLowerLiveness();
     PhaseStatus fgEarlyLiveness();
@@ -7660,13 +7690,18 @@ public:
     AddCodeDscMap* fgGetAddCodeDscMap();
 
 private:
+#if !defined(TARGET_LLVM)
     static unsigned acdHelper(SpecialCodeKind codeKind);
+#endif
 
     AddCodeDscMap* fgAddCodeDscMap = nullptr;
     AddCodeDsc* fgCreateAddCodeDsc(BasicBlock* fromBlock, SpecialCodeKind kind);
     void fgCreateThrowHelperBlock(AddCodeDsc* add);
 
 public:
+#if defined(TARGET_LLVM) // Accessed in llvmcodegen.cpp
+    static unsigned acdHelper(SpecialCodeKind codeKind);
+#endif
 
     bool fgRngChkThrowAdded = false;
     bool fgHasAddCodeDscMap() const { return fgAddCodeDscMap != nullptr; }
@@ -9843,6 +9878,9 @@ public:
 #elif defined(TARGET_ARM64)
             reg     = REG_R11;
             regMask = RBM_R11;
+#elif defined(TARGET_LLVM)
+            reg     = REG_R0;
+            regMask = SRBM_R0;
 #elif defined(TARGET_LOONGARCH64)
             reg     = REG_T8;
             regMask = RBM_T8;
@@ -9913,6 +9951,7 @@ public:
     unsigned eeVarsCount    = 0;
     unsigned eeVarsCapacity = 0;
 
+#ifndef TARGET_LLVM
     struct VarResultInfo
     {
         UNATIVE_OFFSET             startOffset;
@@ -9934,6 +9973,7 @@ public:
     void eeDispVar(ICorDebugInfo::NativeVarInfo* var);
     void eeDispVars(CORINFO_METHOD_HANDLE ftn, ULONG32 cVars, ICorDebugInfo::NativeVarInfo* vars);
 #endif // DEBUG
+#endif
 
     // ICorJitInfo wrappers
 
@@ -10077,6 +10117,11 @@ public:
     */
 
 public:
+#ifdef TARGET_LLVM
+    Llvm* m_llvm;
+    void compCompileLlvm();
+#endif // TARGET_LLVM
+
     CodeGenInterface* codeGen = nullptr;
 
     // Record the instr offset mapping to the generated code
@@ -10301,7 +10346,7 @@ private:
 
     UNATIVE_OFFSET unwindGetCurrentOffset(FuncInfoDsc* func);
 
-#if defined(TARGET_AMD64)
+#if defined(TARGET_AMD64) || defined(TARGET_LLVM) // TODO: delete?
 
     void unwindBegPrologWindows();
     void unwindPushWindows(regNumber reg);
@@ -10616,6 +10661,13 @@ public:
             return XMM_REGSIZE_BYTES;
         }
 #elif defined(TARGET_ARM64) || defined(TARGET_WASMARCH)
+#ifdef TARGET_LLVM
+        // NAOT-LLVM: there are no vectors without WASM SIMD ("simd128") or a native Vector128.
+        if (!compOpportunisticallyDependsOn(InstructionSet_Vector128))
+        {
+            return 0;
+        }
+#endif // TARGET_LLVM
         return FP_REGSIZE_BYTES;
 #else
         assert(!"getMaxVectorByteLength() unimplemented on target arch");
@@ -10714,6 +10766,12 @@ public:
         // Return 0 if size is even less than XMM, otherwise - XMM
         return (size >= XMM_REGSIZE_BYTES) ? XMM_REGSIZE_BYTES : 0;
 #elif defined(TARGET_ARM64) || defined(TARGET_WASMARCH)
+#ifdef TARGET_LLVM
+        if (getMaxVectorByteLength() == 0) // NAOT-LLVM: no SIMD.
+        {
+            return 0;
+        }
+#endif // TARGET_LLVM
         assert(getMaxVectorByteLength() == FP_REGSIZE_BYTES);
         return (size >= FP_REGSIZE_BYTES) ? FP_REGSIZE_BYTES : 0;
 #else
@@ -10724,7 +10782,11 @@ public:
 
     uint32_t getMinVectorByteLength()
     {
+#ifdef TARGET_LLVM
+        return 8; // NAOT-LLVM: the size of TYP_SIMD8; there is no emitter.
+#else
         return emitTypeSize(TYP_SIMD8);
+#endif
     }
 
     // Returns the codegen type for a given SIMD size.
@@ -10944,6 +11006,9 @@ public:
         unsigned threshold  = maxRegSize;
 
 #if defined(FEATURE_SIMD)
+#ifdef TARGET_LLVM
+        canUseSimd = canUseSimd && (getPreferredVectorByteLength() != 0); // NAOT-LLVM: no SIMD.
+#endif // TARGET_LLVM
         if (canUseSimd)
         {
             maxRegSize = getPreferredVectorByteLength();
@@ -11143,7 +11208,7 @@ public:
     // on which the function is executed (except for CoreLib, unless preserveNegativeDependency is true)
     bool compExactlyDependsOn(CORINFO_InstructionSet isa, bool preserveNegativeDependency = false) const
     {
-#if defined(TARGET_XARCH) || defined(TARGET_ARM64) || defined(TARGET_RISCV64)
+#if defined(TARGET_XARCH) || defined(TARGET_ARM64) || defined(TARGET_RISCV64) || defined(TARGET_LLVM)
         // ISA usage for non-deterministic intrinsics always notifies the EE regardless of the cache, to make sure
         // that the method preserves a negative ISA prerequisite.
         if (preserveNegativeDependency || (opts.compSupportsISAReported.HasInstructionSet(isa) == false))
@@ -11398,7 +11463,11 @@ public:
 
     bool getNeedsGSSecurityCookie() const
     {
+#ifdef TARGET_LLVM
+        return false; // Cookie checks NYI in the LLVM backend.
+#else
         return compNeedsGSSecurityCookie;
+#endif
     }
 
     // Request stack security for this method. Returns false if security cannot be enabled.
@@ -12645,9 +12714,9 @@ public:
     void compFunctionTraceStart();
     void compFunctionTraceEnd(void* methodCodePtr, ULONG methodCodeSize, bool isNYI);
 
-protected:
     size_t compMaxUncheckedOffsetForNullObject;
 
+protected:
     void compInitOptions(JitFlags* compileFlags);
 
     void compSetProcessor();
@@ -14077,7 +14146,9 @@ const instruction INS_BREAKPOINT = INS_ebreak;
 #endif // TARGET_RISCV64
 
 #ifdef TARGET_WASMARCH
+#ifndef TARGET_LLVM
 const instruction INS_BREAKPOINT = INS_unreachable;
+#endif
 #endif
 
 /*****************************************************************************/

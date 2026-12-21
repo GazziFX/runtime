@@ -418,7 +418,7 @@ namespace Internal.TypeSystem.Interop
                     return MarshallerKind.Invalid;
                 }
 
-                if (!isField && ((DefType)type).IsInt128OrHasInt128Fields && !isByRef)
+                if (!isField && ((DefType)type).IsInt128OrHasInt128Fields && !isByRef && !AllowsInt128ByValue(type)) // NAOT-LLVM
                 {
                     // Int128 types or structs that contain them cannot be passed by value
                     return MarshallerKind.Invalid;
@@ -934,7 +934,7 @@ namespace Internal.TypeSystem.Interop
                 var defType = (DefType)underlyingType;
                 if (!defType.ContainsGCPointers
                     && !defType.IsAutoLayoutOrHasAutoLayoutFields
-                    && !defType.IsInt128OrHasInt128Fields
+                    && (!defType.IsInt128OrHasInt128Fields || AllowsInt128ByValue(defType)) // NAOT-LLVM
                     && !defType.IsDecimalFloatingPointOrHasDecimalFloatingPointFields
                     && IsValidForGenericMarshalling(defType, isFieldScenario, builtInMarshallingEnabled: false))
                 {
@@ -942,6 +942,16 @@ namespace Internal.TypeSystem.Interop
                 }
             }
             return MarshallerKind.Invalid;
+        }
+
+        // NAOT-LLVM: LLVM targets can pass Int128 by value, like "__int128" (see MarshalHelpers.Llvm.cs).
+        static partial void AllowInt128ByValue(TypeDesc type, ref bool allowed);
+
+        private static bool AllowsInt128ByValue(TypeDesc type)
+        {
+            bool allowed = false;
+            AllowInt128ByValue(type, ref allowed);
+            return allowed;
         }
 
         private const string ObjectiveCLibrary = "/usr/lib/libobjc.dylib";

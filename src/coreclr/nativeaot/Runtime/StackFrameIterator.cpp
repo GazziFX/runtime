@@ -77,6 +77,7 @@ static TADDR ReturnAddressToCanonicalPC(TADDR returnAddress)
     return PCODEToPINSTR(dac_cast<PCODE>(returnAddress));
 }
 
+#ifndef TARGET_LLVM // TODO-LLVM: consider excluding this whole file from the portable runtime build...
 StackFrameIterator::StackFrameIterator(Thread * pThreadToWalk, PInvokeTransitionFrame* pInitialTransitionFrame)
 {
     STRESS_LOG0(LF_STACKWALK, LL_INFO10000, "----Init---- [ GC ]\n");
@@ -103,6 +104,7 @@ StackFrameIterator::StackFrameIterator(Thread * pThreadToWalk, PInvokeTransition
 
     PrepareToYieldFrame();
 }
+#endif // !TARGET_LLVM
 
 StackFrameIterator::StackFrameIterator(Thread * pThreadToWalk, PTR_PAL_LIMITED_CONTEXT pCtx)
 {
@@ -111,12 +113,14 @@ StackFrameIterator::StackFrameIterator(Thread * pThreadToWalk, PTR_PAL_LIMITED_C
     PrepareToYieldFrame();
 }
 
+#if !defined(TARGET_LLVM) // NAOT-LLVM: LLVM targets do not walk native contexts.
 StackFrameIterator::StackFrameIterator(Thread* pThreadToWalk, NATIVE_CONTEXT* pCtx)
 {
     STRESS_LOG0(LF_STACKWALK, LL_INFO10000, "----Init with native ctx---- [ hijack ]\n");
     InternalInit(pThreadToWalk, pCtx, 0);
     PrepareToYieldFrame();
 }
+#endif // !TARGET_LLVM
 
 void StackFrameIterator::ResetNextExInfoForSP(uintptr_t SP)
 {
@@ -325,6 +329,9 @@ void StackFrameIterator::InternalInit(Thread * pThreadToWalk, PInvokeTransitionF
 
     if (pFrame->m_Flags & PTFF_SAVE_RA) { m_RegDisplay.pRA = pPreservedRegsCursor++; }
 
+#elif defined(TARGET_LLVM)
+    // NAOT-LLVM: managed frames are enumerated by the shadow stack walker.
+    UNREACHABLE();
 #elif defined(FEATURE_PORTABLE_HELPERS)
     m_RegDisplay.SP = pFrame->m_ShadowSP;
     m_RegDisplay.FP = ICodeManager::GetFramePointerFromSP(m_RegDisplay.SP);
@@ -627,13 +634,14 @@ void StackFrameIterator::InternalInit(Thread * pThreadToWalk, PTR_PAL_LIMITED_CO
     m_RegDisplay.pR10 = NULL;
     m_RegDisplay.pR11 = NULL;
 #endif // TARGET_AMD64
-#elif defined(FEATURE_PORTABLE_HELPERS)
+#elif defined(FEATURE_PORTABLE_HELPERS) && !defined(TARGET_LLVM)
     m_RegDisplay.FP = ICodeManager::GetFramePointerFromSP(m_RegDisplay.SP);
 #else
     PORTABILITY_ASSERT("StackFrameIterator::InternalInit");
 #endif // TARGET_ARM
 }
 
+#if !defined(TARGET_LLVM)
 // Prepare to start a stack walk from the context listed in the supplied NATIVE_CONTEXT.
 // NOTE: When a return address hijack is executed, the PC in the NATIVE_CONTEXT
 // matches the hijacked return address.  This PC is not guaranteed to be in managed code
@@ -898,6 +906,7 @@ void StackFrameIterator::EnsureInitializedToManagedFrame()
     }
 #endif // !FEATURE_PORTABLE_HELPERS
 }
+#endif // !TARGET_LLVM
 
 PTR_VOID StackFrameIterator::HandleExCollide(PTR_ExInfo pExInfo)
 {
@@ -1077,7 +1086,10 @@ void StackFrameIterator::UnwindFuncletInvokeThunk()
     ASSERT((CategorizeUnadjustedReturnAddress(m_ControlPC) == InFuncletInvokeThunk) ||
            (CategorizeUnadjustedReturnAddress(m_ControlPC) == InFilterFuncletInvokeThunk));
 
-#ifdef FEATURE_PORTABLE_HELPERS
+#if defined(TARGET_LLVM)
+    // NAOT-LLVM: EH dispatch uses virtual unwind frames and never enters a native EH helper thunk.
+    FAILFAST_OR_DAC_FAIL_UNCONDITIONALLY("Unexpected native EH helper in a virtual unwind frame");
+#elif defined(FEATURE_PORTABLE_HELPERS)
     ICodeManager::UnwindEHHelperFrame(&m_RegDisplay);
 #else // FEATURE_PORTABLE_HELPERS
     PTR_uintptr_t SP;
@@ -1634,7 +1646,7 @@ public:
         pRegisterSet->pA7 = GET_POINTER_TO_FIELD(m_intArgRegs[7]);
     }
 
-#elif defined(TARGET_WASMARCH)
+#elif defined(TARGET_LLVM)
 private:
     // WASMTODO: #error NYI for this arch
     uintptr_t m_stackPassedArgs[1];        // Placeholder
@@ -1714,6 +1726,11 @@ void StackFrameIterator::UnwindInterfaceDispatchSlowThunk()
 #define STACK_ALIGN_SIZE 4
 #elif defined(TARGET_LOONGARCH64) || defined(TARGET_RISCV64)
 #define STACK_ALIGN_SIZE 16
+// NAOT-LLVM: the LLVM targets are defined by their pointer size, not by a concrete architecture.
+#elif defined(TARGET_LLVM) && defined(TARGET_64BIT)
+#define STACK_ALIGN_SIZE 8
+#elif defined(TARGET_LLVM)
+#define STACK_ALIGN_SIZE 4
 #endif
 
 void StackFrameIterator::UnwindThrowSiteThunk()
@@ -1722,7 +1739,10 @@ void StackFrameIterator::UnwindThrowSiteThunk()
 
     ASSERT(CategorizeUnadjustedReturnAddress(m_ControlPC) == InThrowSiteThunk);
 
-#ifdef FEATURE_PORTABLE_HELPERS
+#if defined(TARGET_LLVM)
+    // NAOT-LLVM: EH dispatch uses virtual unwind frames and never enters a native EH helper thunk.
+    FAILFAST_OR_DAC_FAIL_UNCONDITIONALLY("Unexpected native EH helper in a virtual unwind frame");
+#elif defined(FEATURE_PORTABLE_HELPERS)
     ICodeManager::UnwindEHHelperFrame(&m_RegDisplay);
 #else // FEATURE_PORTABLE_HELPERS
     const uintptr_t STACKSIZEOF_ExInfo = ((sizeof(ExInfo) + (STACK_ALIGN_SIZE-1)) & ~(STACK_ALIGN_SIZE-1));

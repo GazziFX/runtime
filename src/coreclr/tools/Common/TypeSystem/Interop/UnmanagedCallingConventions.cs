@@ -113,6 +113,9 @@ namespace Internal.TypeSystem
                 method = pinvokeTarget.Target;
 
             MethodSignatureFlags unmanagedCallConv = method.GetPInvokeMethodMetadata().Flags.UnmanagedCallingConvention;
+            // NAOT-LLVM: only LLVM code generation supports DllImport fastcall.
+            if (unmanagedCallConv == MethodSignatureFlags.UnmanagedCallingConventionFastCall && !method.Context.Target.IsLlvmCodegen)
+                ThrowHelper.ThrowBadImageFormatException();
             if (unmanagedCallConv != MethodSignatureFlags.None)
             {
                 Debug.Assert((int)MethodSignatureFlags.UnmanagedCallingConventionCdecl == (int)UnmanagedCallingConventions.Cdecl

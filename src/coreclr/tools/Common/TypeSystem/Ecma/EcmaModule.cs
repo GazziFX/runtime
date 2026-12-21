@@ -555,10 +555,19 @@ namespace Internal.TypeSystem.Ecma
             return Context.GetInstantiatedMethod(methodDef, new Instantiation(instantiation));
         }
 
+        // NAOT-LLVM: Native variadic calls need the signature of each call site.
+        // Other type system consumers have no implementation of this partial method.
+        partial void ResolveLlvmVarArgs(BlobReader reader, object parent, MemberReferenceHandle handle, ref object result);
+
         private object ResolveStandaloneSignature(StandaloneSignatureHandle handle)
         {
             StandaloneSignature signature = _metadataReader.GetStandaloneSignature(handle);
             BlobReader signatureReader = _metadataReader.GetBlobReader(signature.Signature);
+            // NAOT-LLVM: Preserve the sentinel of an unmanaged vararg calli.
+            object nativeCall = null;
+            ResolveLlvmVarArgs(signatureReader, null, default, ref nativeCall);
+            if (nativeCall != null)
+                return nativeCall;
             EcmaSignatureParser parser = new EcmaSignatureParser(this, signatureReader, NotFoundBehavior.ReturnResolutionFailure);
 
             MethodSignature methodSig = parser.ParseMethodSignature();
@@ -590,6 +599,12 @@ namespace Internal.TypeSystem.Ecma
 
             if (parent is ResolutionFailure)
                 return parent;
+
+            // NAOT-LLVM: A vararg MemberRef can target a local MethodDef or a method on a referenced type.
+            object nativeCall = null;
+            ResolveLlvmVarArgs(_metadataReader.GetBlobReader(memberReference.Signature), parent, handle, ref nativeCall);
+            if (nativeCall != null)
+                return nativeCall;
 
             TypeDesc parentTypeDesc = parent as TypeDesc;
             if (parentTypeDesc != null)

@@ -27,6 +27,8 @@ namespace ILCompiler.DependencyAnalysis
             _isIndirection = isIndirection;
         }
 
+        public Utf8String Utf8Name => _name;
+
         protected override string GetName(NodeFactory factory) => $"ExternSymbol {_name}{(_isIndirection ? " (indirected)" : "")}";
 
         public Utf8String Name => _name;
@@ -66,6 +68,10 @@ namespace ILCompiler.DependencyAnalysis
     /// </summary>
     public class ExternFunctionSymbolNode : ExternSymbolNode, INodeWithTypeSignature, INodeWithLinkageMetadata
     {
+        // NAOT-LLVM: native helpers use a direct symbol without managed signature metadata.
+        public ExternFunctionSymbolNode(Utf8String name)
+            : this(name, null, false, false, false, new Internal.IL.LinkageMetadata(name)) { }
+
         private readonly MethodSignature _signature;
         private readonly bool _isUnmanagedCallersOnly;
         private readonly bool _isAsyncCall;

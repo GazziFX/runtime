@@ -17,7 +17,18 @@
 #define STDCALL
 #endif
 
+#ifdef TARGET_LLVM
+// NAOT-LLVM: Runtime imports use the C convention with an explicit shadow stack, including on x86.
+// The Windows x86 runtime defaults to __stdcall (/Gz), which matches the unmanaged callbacks, so name
+// the C convention for the helpers called from managed code.
+#if defined(HOST_X86) && !defined(HOST_UNIX)
+#define F_CALL_CONV __cdecl
+#else
+#define F_CALL_CONV
+#endif
+#else
 #define F_CALL_CONV FASTCALL
+#endif
 #define QCALLTYPE
 
 #ifdef _MSC_VER
@@ -95,7 +106,7 @@ typedef uint8_t CODE_LOCATION;
 #define FCALL_METHOD_NAME(name, ...) name
 #define FCALL_METHOD_NAME_(tuple) FCALL_METHOD_NAME tuple
 
-#if defined(HOST_X86) && defined(HOST_WINDOWS)
+#if defined(HOST_X86) && defined(HOST_WINDOWS) && !defined(TARGET_LLVM) // NAOT-LLVM: preserve shadow stack and argument order.
 
 // x86 is special case. It supports multiple calling conventions (fastcall, stdcall, cdecl)
 // and mangles the method names according to the calling convention (eg. @fastcall@4, _stdcall@4,
@@ -215,7 +226,15 @@ typedef uint8_t CODE_LOCATION;
 #define FCDECL_RENAME(_rettype, ...)
 #define FCIMPL_RENAME(_rettype, ...)
 
+#ifdef TARGET_LLVM
+//
+// The managed calling convention of LLVM targets uses an additional argument - the shadow stack.
+//
+#define FCALL_METHOD_ARGS_NO_METHOD_NAME(...) (void* pShadowStack __VA_OPT__(,) __VA_ARGS__)
+#else
 #define FCALL_METHOD_ARGS_NO_METHOD_NAME(...) (__VA_ARGS__)
+#endif
+
 #define FCALL_METHOD_ARGS(dummy, ...) FCALL_METHOD_ARGS_NO_METHOD_NAME(__VA_ARGS__)
 #define FCALL_METHOD_ARGS_(tuple) FCALL_METHOD_ARGS tuple
 

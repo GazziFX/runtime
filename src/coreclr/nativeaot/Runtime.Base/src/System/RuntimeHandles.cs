@@ -7,8 +7,13 @@
 
 namespace System
 {
-    internal struct RuntimeFieldHandle
+    // NAOT-LLVM: public and pointer-sized for RuntimeHelpers.InitializeArray in Test.CoreLib, which the static
+    // constructor interpreter models like the real handle.
+    public struct RuntimeFieldHandle
     {
+#pragma warning disable 169 // The field is never used
+        private IntPtr _value;
+#pragma warning restore 169
     }
 
     internal struct RuntimeMethodHandle

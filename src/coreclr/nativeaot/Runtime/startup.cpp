@@ -108,7 +108,12 @@ static bool InitDLL(HANDLE hPalInstance)
         return false;
 
     // Note: The global exception handler uses RuntimeInstance
-#if !defined(FEATURE_PORTABLE_HELPERS) && defined(HOST_WINDOWS)
+#if defined(TARGET_LLVM) && !defined(TARGET_WASM)
+    // NAOT-LLVM: native hardware faults need a fatal diagnostic even without a code manager.
+    extern bool InitializeLlvmHardwareExceptions();
+    if (!InitializeLlvmHardwareExceptions())
+        return false;
+#elif !defined(FEATURE_PORTABLE_HELPERS) && defined(HOST_WINDOWS)
     AddVectoredExceptionHandler(1, RhpVectoredExceptionHandler);
 #endif
 
@@ -136,7 +141,7 @@ static bool InitDLL(HANDLE hPalInstance)
     EventPipe_FinishInitialize();
 #endif
 
-#ifndef FEATURE_PORTABLE_HELPERS
+#if !defined(FEATURE_PORTABLE_HELPERS) || (defined(TARGET_LLVM) && !defined(TARGET_WASM)) // NAOT-LLVM: Validate the native baseline.
     if (!DetectCPUFeatures())
         return false;
 #endif
@@ -144,7 +149,7 @@ static bool InitDLL(HANDLE hPalInstance)
     return true;
 }
 
-#ifndef FEATURE_PORTABLE_HELPERS
+#if !defined(FEATURE_PORTABLE_HELPERS) || (defined(TARGET_LLVM) && !defined(TARGET_WASM)) // NAOT-LLVM: Validate the native baseline.
 
 bool DetectCPUFeatures()
 {
@@ -179,7 +184,7 @@ bool DetectCPUFeatures()
 
     return true;
 }
-#endif // !FEATURE_PORTABLE_HELPERS
+#endif // !FEATURE_PORTABLE_HELPERS || (TARGET_LLVM && !TARGET_WASM)
 
 #ifdef TARGET_UNIX
 inline

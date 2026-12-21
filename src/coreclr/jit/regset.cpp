@@ -144,10 +144,12 @@ void RegSet::rsSetRegsModified(regMaskTP mask DEBUGARG(bool suppressDump))
     // code generation isn't actually adding to set of modified registers.
     // Frame layout is only affected by callee-saved registers, so only ensure that callee-saved
     // registers aren't modified after final frame layout.
+#ifndef TARGET_LLVM // NAOT-LLVM: no emitter.
     assert((m_compiler->lvaDoneFrameLayout < Compiler::FINAL_FRAME_LAYOUT) ||
            m_compiler->GetEmitter()->emitGeneratingPrologOrFuncletProlog() ||
            m_compiler->GetEmitter()->emitGeneratingEpilogOrFuncletEpilog() ||
            (((rsModifiedRegsMask | mask) & RBM_CALLEE_SAVED) == (rsModifiedRegsMask & RBM_CALLEE_SAVED)));
+#endif // !TARGET_LLVM
 
 #ifdef DEBUG
     if (m_compiler->verbose && !suppressDump)
@@ -174,10 +176,12 @@ void RegSet::rsRemoveRegsModified(regMaskTP mask)
     assert(rsModifiedRegsMaskInitialized);
 
     // See comment in rsSetRegsModified().
+#ifndef TARGET_LLVM // NAOT-LLVM: no emitter.
     assert((m_compiler->lvaDoneFrameLayout < Compiler::FINAL_FRAME_LAYOUT) ||
            m_compiler->GetEmitter()->emitGeneratingPrologOrFuncletProlog() ||
            m_compiler->GetEmitter()->emitGeneratingEpilogOrFuncletEpilog() ||
            (((rsModifiedRegsMask & ~mask) & RBM_CALLEE_SAVED) == (rsModifiedRegsMask & RBM_CALLEE_SAVED)));
+#endif // !TARGET_LLVM
 
 #ifdef DEBUG
     if (m_compiler->verbose)
@@ -205,6 +209,7 @@ void RegSet::rsRemoveRegsModified(regMaskTP mask)
 
 void RegSet::SetMaskVars(regMaskTP newMaskVars)
 {
+#ifndef TARGET_LLVM
 #ifdef DEBUG
     if (m_compiler->verbose)
     {
@@ -243,6 +248,7 @@ void RegSet::SetMaskVars(regMaskTP newMaskVars)
         printf("\n");
     }
 #endif // DEBUG
+#endif // !TARGET_LLVM
 
     _rsMaskVars = newMaskVars;
 }
@@ -427,7 +433,12 @@ void RegSet::rsSpillTree(regNumber reg, GenTree* tree, unsigned regIdx /* =0 */)
     // Generate the code to spill the register
     var_types storeType = floatSpill ? treeType : tempType;
 
+#ifndef TARGET_LLVM
     m_compiler->codeGen->spillReg(storeType, temp, reg);
+#else
+    // NAOT-LLVM: the LLVM backend has no register allocator, so nothing is ever spilled to a register temp.
+    unreached();
+#endif // !TARGET_LLVM
 
     // Mark the tree node as having been spilled
     rsMarkSpill(tree, reg);

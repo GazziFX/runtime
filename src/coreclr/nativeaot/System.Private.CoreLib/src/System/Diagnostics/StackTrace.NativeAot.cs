@@ -5,6 +5,8 @@ using System.Runtime;
 using System.Runtime.CompilerServices;
 using System.Text;
 
+using Internal.Runtime.Augments;
+
 namespace System.Diagnostics
 {
     public partial class StackTrace
@@ -16,7 +18,15 @@ namespace System.Diagnostics
         private void InitializeForCurrentThread(int skipFrames, bool needFileInfo)
         {
             const int SystemDiagnosticsStackDepth = 2;
-
+#if TARGET_LLVM
+            if (!RuntimeAugments.PreciseVirtualUnwind)
+            {
+#if TARGET_BROWSER // NAOT-LLVM: Only browsers provide a native stack when precise unwinding is off.
+                InitializeForCurrentThreadViaNativeUnwind(SystemDiagnosticsStackDepth, skipFrames, needFileInfo);
+#endif
+                return;
+            }
+#endif
             int frameCount = -RuntimeImports.RhGetCurrentThreadStackTrace(Array.Empty<IntPtr>());
             Debug.Assert(frameCount >= 0);
             IntPtr[] stackTrace = new IntPtr[frameCount];
@@ -30,6 +40,15 @@ namespace System.Diagnostics
         /// </summary>
         private void InitializeForException(Exception exception, int skipFrames, bool needFileInfo)
         {
+#if TARGET_LLVM
+            if (!RuntimeAugments.PreciseVirtualUnwind)
+            {
+#if TARGET_BROWSER // NAOT-LLVM: Only browsers provide a native stack when precise unwinding is off.
+                InitializeForIpAddressArrayViaNativeUnwind(exception.GetStackIPs(), skipFrames, needFileInfo);
+#endif
+                return;
+            }
+#endif
             IntPtr[] stackIPs = exception.GetStackIPs();
             InitializeForIpAddressArray(stackIPs, skipFrames, stackIPs.Length, needFileInfo);
         }

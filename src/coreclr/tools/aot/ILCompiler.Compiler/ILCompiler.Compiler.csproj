@@ -1,4 +1,4 @@
-<Project Sdk="Microsoft.NET.Sdk">
+﻿<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>Library</OutputType>
     <AssemblyName>ILCompiler.Compiler</AssemblyName>
@@ -105,6 +105,10 @@
     </Compile>
     <Compile Include="..\..\Common\TypeSystem\Interop\IL\MarshalHelpers.Aot.cs">
       <Link>Interop\IL\MarshalHelpers.Aot.cs</Link>
+    </Compile>
+    <!-- NAOT-LLVM -->
+    <Compile Include="..\..\Common\TypeSystem\Interop\IL\MarshalHelpers.Llvm.cs">
+      <Link>Interop\IL\MarshalHelpers.Llvm.cs</Link>
     </Compile>
     <Compile Include="..\..\Common\TypeSystem\Interop\IL\MarshalUtils.cs">
       <Link>Interop\IL\MarshalUtils.cs</Link>
@@ -519,9 +523,33 @@
     <Compile Include="Compiler\DependencyAnalysis\StructMarshallingDataNode.cs" />
     <Compile Include="Compiler\DependencyAnalysis\Target_ARM64\ARM64TentativeMethodNode.cs" />
     <Compile Include="Compiler\DependencyAnalysis\Target_ARM\ARMTentativeMethodNode.cs" />
+    <Compile Include="Compiler\DependencyAnalysis\Target_Llvm\ExternFunctionSignatures.cs" />
+    <Compile Include="Compiler\DependencyAnalysis\Target_Wasm\IWasmFunctionNode.cs" />
+    <!-- NAOT-LLVM: native and WebAssembly targets share the LLVM method and unwind model. -->
+    <Compile Include="Compiler\DependencyAnalysis\Target_Llvm\ILlvmMethodCodeNode.cs" />
+    <Compile Include="Compiler\DependencyAnalysis\Target_Llvm\IStubEmitter.cs" />
+    <Compile Include="Compiler\DependencyAnalysis\Target_Llvm\LlvmAbi.cs" />
+    <Compile Include="Compiler\DependencyAnalysis\Target_Llvm\LlvmIrEmitter.cs" />
+    <Compile Include="Compiler\DependencyAnalysis\Target_Llvm\LlvmMethodAbi.cs" />
+    <Compile Include="Compiler\DependencyAnalysis\Target_Llvm\LlvmMethodLevelVirtualUnwindModel.cs" />
+    <Compile Include="Compiler\DependencyAnalysis\Target_Llvm\LlvmPreciseVirtualUnwindInfoNode.cs" />
+    <Compile Include="Compiler\DependencyAnalysis\Target_Llvm\LlvmStackTraceCallSitesNode.cs" />
+    <Compile Include="Compiler\DependencyAnalysis\Target_Llvm\LlvmStructClassifier.cs" />
+    <Compile Include="Compiler\DependencyAnalysis\Target_Llvm\StackTraceLineNumbersNode.Llvm.cs" />
+    <Compile Include="Compiler\DependencyAnalysis\Target_Llvm\SwappedFieldRvaDataNode.cs" />
+    <Compile Include="Compiler\DependencyAnalysis\Target_Wasm\WasmFunctionType.cs" />
+    <Compile Include="Compiler\DependencyAnalysis\Target_Wasm\LlvmWasmEmitter.cs" />
+    <Compile Include="Compiler\DependencyAnalysis\Target_Llvm\NodeFactory.Llvm.cs" />
+    <Compile Include="Compiler\DependencyAnalysis\Target_Llvm\MetadataManager.Llvm.cs" />
+    <Compile Include="Compiler\DependencyAnalysis\Target_Llvm\CompilerTypeSystemContext.Llvm.cs" />
+    <Compile Include="Compiler\DependencyAnalysis\Target_Llvm\EETypeNode.Llvm.cs" />
+    <Compile Include="Compiler\DependencyAnalysis\Target_Llvm\LlvmJumpStubNode.cs" />
+    <Compile Include="Compiler\DependencyAnalysis\Target_Llvm\LlvmReadyToRunGenericHelperNode.cs" />
+    <Compile Include="Compiler\DependencyAnalysis\Target_Llvm\LlvmReadyToRunHelperNode.cs" />
+    <Compile Include="Compiler\DependencyAnalysis\Target_Llvm\LlvmTentativeMethodNode.cs" />
+    <Compile Include="Compiler\DependencyAnalysis\Target_Llvm\LlvmUnboxingStubNode.cs" />
     <Compile Include="Compiler\DependencyAnalysis\Target_LoongArch64\LoongArch64TentativeMethodNode.cs" />
     <Compile Include="Compiler\DependencyAnalysis\Target_RiscV64\RiscV64TentativeMethodNode.cs" />
-    <Compile Include="Compiler\DependencyAnalysis\Target_Wasm\WasmTentativeMethodNode.cs" />
     <Compile Include="Compiler\DependencyAnalysis\Target_X64\X64TentativeMethodNode.cs" />
     <Compile Include="Compiler\DependencyAnalysis\Target_X86\X86TentativeMethodNode.cs" />
     <Compile Include="Compiler\DependencyAnalysis\TentativeInstanceMethodNode.cs" />
@@ -548,6 +576,7 @@
     <Compile Include="Compiler\SourceLinkWriter.cs" />
     <Compile Include="Compiler\SubstitutedILProvider.cs" />
     <Compile Include="Compiler\SubstitutionProvider.cs" />
+    <Compile Include="Compiler\SubstitutionProvider.ResourceKeys.cs" /> <!-- NAOT-LLVM -->
     <Compile Include="Compiler\GenericRootProvider.cs" />
     <Compile Include="Compiler\HardwareIntrinsicHelpers.Aot.cs" />
     <Compile Include="Compiler\HardwareIntrinsicILProvider.cs" />
@@ -557,6 +586,7 @@
     <Compile Include="Compiler\MethodImportationErrorProvider.cs" />
     <Compile Include="Compiler\InlinedThreadStatics.cs" />
     <Compile Include="Compiler\MstatObjectDumper.cs" />
+    <Compile Include="Compiler\MstatObjectDumper.Llvm.cs" />
     <Compile Include="Compiler\NoMetadataBlockingPolicy.cs" />
     <Compile Include="Compiler\DependencyAnalysis\SerializedFrozenObjectNode.cs" />
     <Compile Include="Compiler\DependencyAnalysis\GCStaticsPreInitDataNode.cs" />
@@ -579,6 +609,7 @@
     <Compile Include="Compiler\DependencyAnalysis\CodeBasedDependencyAlgorithm.cs" />
     <Compile Include="Compiler\DependencyAnalysis\DelegateMarshallingStubMapNode.cs" />
     <Compile Include="Compiler\DependencyAnalysis\StructMarshallingStubMapNode.cs" />
+    <Compile Include="Compiler\DependencyAnalysis\StubTargetMappingsNode.cs" />
     <Compile Include="Compiler\DependencyAnalysis\GenericVirtualMethodTableNode.cs" />
     <Compile Include="Compiler\DependencyAnalysis\InterfaceGenericVirtualMethodTableNode.cs" />
     <Compile Include="Compiler\DependencyAnalysis\TypeGVMEntriesNode.cs" />
@@ -684,10 +715,6 @@
     <Compile Include="Compiler\DependencyAnalysis\Target_RiscV64\RiscV64ReadyToRunHelperNode.cs" />
     <Compile Include="Compiler\DependencyAnalysis\Target_RiscV64\RiscV64ReadyToRunGenericHelperNode.cs" />
     <Compile Include="Compiler\DependencyAnalysis\Target_RiscV64\RiscV64UnboxingStubNode.cs" />
-    <Compile Include="Compiler\DependencyAnalysis\Target_Wasm\WasmJumpStubNode.cs" />
-    <Compile Include="Compiler\DependencyAnalysis\Target_Wasm\WasmReadyToRunHelperNode.cs" />
-    <Compile Include="Compiler\DependencyAnalysis\Target_Wasm\WasmReadyToRunGenericHelperNode.cs" />
-    <Compile Include="Compiler\DependencyAnalysis\Target_Wasm\WasmUnboxingStubNode.cs" />
     <Compile Include="Compiler\ObjectWriter\CodeView\CodeViewFileTableBuilder.cs" />
     <Compile Include="Compiler\ObjectWriter\CodeView\CodeViewNative.cs" />
     <Compile Include="Compiler\ObjectWriter\CodeView\CodeViewSymbolsBuilder.cs" />

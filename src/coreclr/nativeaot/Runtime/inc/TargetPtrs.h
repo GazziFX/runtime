@@ -11,7 +11,10 @@ typedef uint32_t UIntTarget;
 typedef uint32_t UIntTarget;
 #elif defined(TARGET_ARM64)
 typedef uint64_t UIntTarget;
-#elif defined(TARGET_WASMARCH)
+// NAOT-LLVM: the LLVM targets are defined by their pointer size, not by a concrete architecture.
+#elif defined(TARGET_LLVM) && defined(TARGET_64BIT)
+typedef uint64_t UIntTarget;
+#elif defined(TARGET_LLVM)
 typedef uint32_t UIntTarget;
 #elif defined(TARGET_LOONGARCH64) || defined(TARGET_RISCV64)
 typedef uint64_t UIntTarget;

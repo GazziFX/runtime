@@ -1,6 +1,8 @@
 // Licensed to the .NET Foundation under one or more agreements.
 // The .NET Foundation licenses this file to you under the MIT license.
 
+#include "treelifeupdater.h" // NAOT-LLVM: not included via "codegeninterface.h" for TARGET_LLVM.
+
 enum class ContinuationMemberType
 {
     // A custom awaiter, stored so that it can be awaited from the continuation.

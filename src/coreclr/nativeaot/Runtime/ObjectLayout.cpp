@@ -44,6 +44,11 @@ void ObjHeader::ClrBit(uint32_t uBit)
     PalInterlockedAnd(&m_uSyncBlockValue, ~uBit);
 }
 
+// NAOT-LLVM: Account for the omitted preheader in the managed heap.
+#ifdef FEATURE_COMPACT_OBJECT_HEADERS
+#include "../../gc/embedded/compactheaders.h"
+#endif
+
 size_t Object::GetSize()
 {
     MethodTable * pEEType = GetMethodTable();
@@ -52,6 +57,9 @@ size_t Object::GetSize()
     ASSERT(( pEEType->GetComponentSize() <= 2) || pEEType->IsArray());
 
     size_t s = pEEType->GetBaseSize();
+#ifdef FEATURE_COMPACT_OBJECT_HEADERS
+    s -= CompactHeaderSaving(pEEType, this);
+#endif
     if (pEEType->HasComponentSize())
         s += (size_t)((Array*)this)->GetArrayLength() * pEEType->RawGetComponentSize();
 

@@ -269,7 +269,10 @@ public:
 
     uint16_t RawGetComponentSize()
     {
-        return m_usComponentSize;
+        // TODO-LLVM: reads the component size through the flags word; remove once the GC and MethodTable layout support
+        // big-endian targets. See issue #396.
+        // NAOT-LLVM: the low half of m_uFlags, which is not at offset 0 on a big-endian target.
+        return (uint16_t)m_uFlags;
     }
 
     uint16_t GetComponentSize()

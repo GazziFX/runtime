@@ -157,6 +157,13 @@ CompPhaseNameMacro(PHASE_EMIT_CODE,                  "Emit code",               
 CompPhaseNameMacro(PHASE_EMIT_GCEH,                  "Emit GC+EH tables",              false, -1, false)
 CompPhaseNameMacro(PHASE_POST_EMIT,                  "Post-Emit",                      false, -1, false)
 
+#ifdef TARGET_LLVM
+CompPhaseNameMacro(PHASE_LOWER_LLVM,                 "LLVM Lowering",                  false, -1, false)
+CompPhaseNameMacro(PHASE_ALLOCATE_SHADOW_STACK,      "Allocate shadow stack slots",    false, -1, false)
+CompPhaseNameMacro(PHASE_ADD_VIRTUAL_UNWIND_FRAME,   "Add virtual unwind frame",       false, -1, false)
+CompPhaseNameMacro(PHASE_BUILD_LLVM,                 "Build LLVM",                     false, -1, false)
+#endif
+
 #if MEASURE_CLRAPI_CALLS
 // The following is a "pseudo-phase" - it aggregates timing info
 // for calls through ICorJitInfo across all "real" phases.

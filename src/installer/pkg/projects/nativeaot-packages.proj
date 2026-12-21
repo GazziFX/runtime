@@ -1,0 +1,6 @@
+<Project Sdk="Microsoft.Build.Traversal">
+  <ItemGroup>
+    <ProjectReference Include="Microsoft.DotNet.ILCompiler.LLVM\Microsoft.DotNet.ILCompiler.LLVM.proj" />
+    <ProjectReference Include="Microsoft.DotNet.ILCompiler.LLVM\runtime.Microsoft.DotNet.ILCompiler.LLVM.proj" />
+  </ItemGroup>
+</Project>

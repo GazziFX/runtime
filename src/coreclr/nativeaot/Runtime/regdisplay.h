@@ -287,17 +287,16 @@ struct REGDISPLAY
     inline void SetSP(uintptr_t SP) { this->SP = SP; }
 };
 
-#elif defined(TARGET_WASMARCH)
+#elif defined(TARGET_LLVM)
 
 struct REGDISPLAY
 {
     uintptr_t   SP;
-    uintptr_t   FP;
     PCODE       IP;
 
     inline PCODE GetIP() { return IP; }
-    inline uintptr_t GetSP() { return SP; }
-    inline uintptr_t GetFP() { return FP; }
+    inline uintptr_t GetSP() { return 0; }
+    inline uintptr_t GetFP() { return 0; }
 
     inline void SetIP(PCODE IP) { this->IP = IP; }
     inline void SetSP(uintptr_t SP) { this->SP = SP; }

@@ -33,7 +33,12 @@ bool MethodTable::Validate(bool assertOnFail /* default: true */)
         // zero elements.  Our strings take advantage of this.
         minObjSize = (size_t)ALIGN_UP(minObjSize, sizeof(TADDR));
     }
+    // NAOT-LLVM: The GC free-array type has no preheader.
+#ifdef FEATURE_COMPACT_OBJECT_HEADERS
+    if (minObjSize < (2 * sizeof(TADDR)))
+#else
     if (minObjSize < (3 * sizeof(TADDR)))
+#endif
         REPORT_FAILURE();
 
     switch (GetKind())

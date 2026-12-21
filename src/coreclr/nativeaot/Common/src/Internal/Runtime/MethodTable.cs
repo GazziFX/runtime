@@ -262,7 +262,19 @@ namespace Internal.Runtime
         {
             get
             {
-                return _uHashCode;
+                // NAOT-LLVM: the compiler can leave the hash code of a composite type out (zero) to save space
+                // (see --omitcompositetypehashcodes); compute it from the components, the way the compiler would.
+                uint hashCode = _uHashCode;
+                if (hashCode == 0)
+                {
+                    hashCode = ComputeCompositeHashCode();
+#if TARGET_WASM
+                    // WebAssembly has no read-only data, so keep the result for the next time. Every thread computes
+                    // the same value. A hash code that is really zero is computed again each time, which is still right.
+                    _uHashCode = hashCode;
+#endif
+                }
+                return hashCode;
             }
 #if TYPE_LOADER_IMPLEMENTATION
             set
@@ -270,6 +282,43 @@ namespace Internal.Runtime
                 _uHashCode = value;
             }
 #endif
+        }
+
+        // NAOT-LLVM: the hash codes of VersionResilientHashCode for the composite types. A type that isn't composite, or
+        // whose hash code is zero, gives zero.
+        private uint ComputeCompositeHashCode()
+        {
+            if (IsGeneric)
+            {
+                uint hashCode = GenericDefinition->HashCode;
+                MethodTableList arguments = GenericArguments;
+                for (int i = 0; i < (int)GenericArity; i++)
+                    hashCode = (hashCode + RotateLeft(hashCode, 13)) ^ arguments[i]->HashCode;
+                return hashCode + RotateLeft(hashCode, 15);
+            }
+
+            if (IsArray)
+            {
+                uint hashCode = unchecked(0xd5313556 + (uint)ArrayRank);
+                hashCode = (hashCode + RotateLeft(hashCode, 13)) ^ RelatedParameterType->HashCode;
+                return hashCode + RotateLeft(hashCode, 15);
+            }
+
+            if (IsPointer)
+            {
+                uint hashCode = RelatedParameterType->HashCode;
+                return (hashCode + RotateLeft(hashCode, 5)) ^ 0x12D0;
+            }
+
+            if (IsByRef)
+            {
+                uint hashCode = RelatedParameterType->HashCode;
+                return (hashCode + RotateLeft(hashCode, 7)) ^ 0x4C85;
+            }
+
+            return 0;
+
+            static uint RotateLeft(uint value, int bitCount) => (value << bitCount) | (value >> (32 - bitCount));
         }
 
         private EETypeKind Kind

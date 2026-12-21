@@ -19,6 +19,8 @@ namespace Internal.TypeSystem
         UnmanagedCallingConventionCdecl      = 0x0001,
         UnmanagedCallingConventionStdCall    = 0x0002,
         UnmanagedCallingConventionThisCall   = 0x0003,
+        // NAOT-LLVM: Preserve the x86 fastcall convention through P/Invoke marshalling.
+        UnmanagedCallingConventionFastCall   = 0x0004,
         CallingConventionVarargs             = 0x0005,
         UnmanagedCallingConvention           = 0x0009,
 

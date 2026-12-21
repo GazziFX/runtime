@@ -2,6 +2,7 @@
 // The .NET Foundation licenses this file to you under the MIT license.
 /*****************************************************************************/
 
+#ifndef TARGET_LLVM
 #ifndef _INSTR_H_
 #define _INSTR_H_
 /*****************************************************************************/
@@ -696,3 +697,21 @@ enum emitAttr : unsigned
 /*****************************************************************************/
 #endif //_INSTR_H_
 /*****************************************************************************/
+#elif defined(FEATURE_HW_INTRINSICS) // TARGET_LLVM
+// NAOT-LLVM: the hardware intrinsic tables (hwintrinsiclistwasm.h) name Wasm instructions; the LLVM backend
+// does not use them, but they need the instruction enum to compile.
+#ifndef _INSTR_H_
+#define _INSTR_H_
+#define BAD_CODE 0x0BADC0DE
+// clang-format off
+enum instruction : uint32_t
+{
+    #define INST(id, nm, info, fmt, opcode         ) INS_##id,
+    #define INST2(id, nm, info, fmt, prefix, opcode) INS_##id,
+    #include "instrswasm.h"
+    INS_none,
+    INS_count = INS_none
+};
+// clang-format on
+#endif //_INSTR_H_
+#endif // !TARGET_LLVM

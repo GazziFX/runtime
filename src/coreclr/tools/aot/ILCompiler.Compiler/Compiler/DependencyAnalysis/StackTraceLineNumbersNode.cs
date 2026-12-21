@@ -2,6 +2,7 @@
 // The .NET Foundation licenses this file to you under the MIT license.
 
 using System;
+using System.Collections.Generic;
 using System.IO;
 
 using Internal.Text;
@@ -16,7 +17,7 @@ namespace ILCompiler.DependencyAnalysis
     /// <summary>
     /// Contains information about mapping native code offsets to line numbers.
     /// </summary>
-    public sealed class StackTraceLineNumbersNode : ObjectNode, ISymbolDefinitionNode
+    public sealed partial class StackTraceLineNumbersNode : ObjectNode, ISymbolDefinitionNode
     {
         private readonly ExternalReferencesTableNode _externalReferences;
         private readonly StackTraceDocumentsNode _documents;
@@ -59,11 +60,10 @@ namespace ILCompiler.DependencyAnalysis
                 if ((factory.MetadataManager.StackTracePolicy.GetMethodVisibility(mapping.Method) & MethodStackTraceVisibilityFlags.HasLineNumbers) == 0)
                     continue;
 
-                var entrypointSymbol = factory.MethodEntrypoint(mapping.Method);
-                if (entrypointSymbol is not INodeWithDebugInfo debugInfo)
+                if (!TryGetNativeSequencePoints(factory, mapping.Method, out ISymbolNode entrypointSymbol, out IEnumerable<NativeSequencePoint> sequencePoints))
                     continue;
 
-                Vertex blob = CreateLineNumbersBlob(nativeWriter, _documents, debugInfo);
+                Vertex blob = CreateLineNumbersBlob(nativeWriter, _documents, sequencePoints);
                 if (blob == null)
                     continue;
 
@@ -78,11 +78,10 @@ namespace ILCompiler.DependencyAnalysis
             {
                 Debug.Assert((factory.MetadataManager.StackTracePolicy.GetMethodVisibility(mapping.Method) & MethodStackTraceVisibilityFlags.HasLineNumbers) != 0);
 
-                var entrypointSymbol = factory.MethodEntrypoint(mapping.Method);
-                if (entrypointSymbol is not INodeWithDebugInfo debugInfo)
+                if (!TryGetNativeSequencePoints(factory, mapping.Method, out ISymbolNode entrypointSymbol, out IEnumerable<NativeSequencePoint> sequencePoints))
                     continue;
 
-                Vertex blob = CreateLineNumbersBlob(nativeWriter, _documents, debugInfo);
+                Vertex blob = CreateLineNumbersBlob(nativeWriter, _documents, sequencePoints);
                 if (blob == null)
                     continue;
 
@@ -93,7 +92,7 @@ namespace ILCompiler.DependencyAnalysis
                 hashtable.Append(hashcode, nativeSection.Place(hashtableEntry));
             }
 
-            static Vertex CreateLineNumbersBlob(NativeWriter writer, StackTraceDocumentsNode documents, INodeWithDebugInfo debugInfoNode)
+            static Vertex CreateLineNumbersBlob(NativeWriter writer, StackTraceDocumentsNode documents, IEnumerable<NativeSequencePoint> sequencePoints)
             {
                 var encoder = default(NativePrimitiveEncoder);
                 encoder.Init();
@@ -104,7 +103,7 @@ namespace ILCompiler.DependencyAnalysis
 
                 uint numEntries = 0;
 
-                foreach (NativeSequencePoint sequencePoint in debugInfoNode.GetNativeSequencePoints())
+                foreach (NativeSequencePoint sequencePoint in sequencePoints)
                 {
                     // Make sure a zero native offset delta is not possible because we use it below
                     // to indicate an update to the current document.
@@ -141,6 +140,25 @@ namespace ILCompiler.DependencyAnalysis
             byte[] streamBytes = nativeWriter.Save();
 
             return new ObjectData(streamBytes, Array.Empty<Relocation>(), 1, new ISymbolDefinitionNode[] { this });
+        }
+
+        private static bool TryGetNativeSequencePoints(NodeFactory factory, MethodDesc method, out ISymbolNode methodSymbol, out IEnumerable<NativeSequencePoint> sequencePoints)
+        {
+            // TODO-LLVM: line numbers are read from the managed debug info and keyed by method, since the IPs are not code addresses;
+            // remove once stack trace data can be keyed by something other than native code offsets. See issue #399.
+            // NAOT-LLVM: stack trace IPs of LLVM targets are not code addresses.
+            if (factory.Target.IsLlvmCodegen)
+                return TryGetWasmNativeSequencePoints(factory, method, out methodSymbol, out sequencePoints);
+
+            methodSymbol = factory.MethodEntrypoint(method);
+            if (methodSymbol is not INodeWithDebugInfo debugInfo)
+            {
+                sequencePoints = null;
+                return false;
+            }
+
+            sequencePoints = debugInfo.GetNativeSequencePoints();
+            return true;
         }
 
         protected internal override int Phase => (int)ObjectNodePhase.Ordered;

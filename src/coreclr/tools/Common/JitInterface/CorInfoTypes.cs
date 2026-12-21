@@ -896,7 +896,10 @@ namespace Internal.JitInterface
         CORINFO_ARCH_LOONGARCH64,
         CORINFO_ARCH_RISCV64,
         CORINFO_ARCH_WASM32,
+        // NAOT-LLVM: The LLVM JIT identity is independent of the output architecture.
         CORINFO_ARCH_WASM64,
+        CORINFO_ARCH_LLVM32,
+        CORINFO_ARCH_LLVM64,
     }
 
     public enum CORINFO_OS

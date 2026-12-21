@@ -27,6 +27,9 @@ namespace ILCompiler
             ILEmitter emit = new ILEmitter();
             ILCodeStream codestream = emit.NewCodeStream();
 
+            if (_value is ResourceKeyBody resourceKeyBody) // NAOT-LLVM
+                return resourceKeyBody.EmitIL(method);
+
             if (_value == Throw)
             {
                 codestream.EmitCallThrowHelper(emit, method.Context.GetHelperEntryPoint("ThrowHelpers"u8, "ThrowFeatureBodyRemoved"u8));

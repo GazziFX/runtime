@@ -15,6 +15,8 @@
     <DebugType>Portable</DebugType>
 
     <OutputPath Condition="$(MSBuildProjectName.StartsWith('System.Private.'))">$(RuntimeBinDir)/aotsdk/</OutputPath>
+    <!-- NAOT-LLVM: the libraries for non-WASM targets with managed code compiled by the LLVM backend. -->
+    <OutputPath Condition="$(MSBuildProjectName.StartsWith('System.Private.')) and '$(NativeAotLlvm)' == 'true'">$(RuntimeBinDir)/aotsdk/llvm/</OutputPath>
     <Configurations>Debug;Release;Checked</Configurations>
     <Platforms>x64;x86;arm;arm64;wasm</Platforms>
 
@@ -59,7 +61,10 @@
   <PropertyGroup>
     <DefineConstants Condition="'$(FeatureObjCMarshal)' == 'true'">FEATURE_OBJCMARSHAL;$(DefineConstants)</DefineConstants>
   </PropertyGroup>
+  <!-- NAOT-LLVM: whether the managed code is compiled by the LLVM backend (shadow stack and explicit GC polls). -->
   <PropertyGroup>
+    <TargetsLlvm Condition="'$(TargetsWasm)' == 'true' or '$(NativeAotLlvm)' == 'true'">true</TargetsLlvm>
+    <DefineConstants Condition="'$(TargetsLlvm)' == 'true'">TARGET_LLVM;$(DefineConstants)</DefineConstants>
     <FeatureMultithreading Condition="('$(TargetsBrowser)' != 'true' and '$(TargetsWasi)' != 'true') or '$(WasmEnableThreads)' == 'true'">true</FeatureMultithreading>
     <DefineConstants Condition="'$(FeatureMultithreading)' == 'true'">FEATURE_MULTITHREADING;$(DefineConstants)</DefineConstants>
   </PropertyGroup>

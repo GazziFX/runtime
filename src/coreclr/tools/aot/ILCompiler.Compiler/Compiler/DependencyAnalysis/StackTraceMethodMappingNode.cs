@@ -93,7 +93,10 @@ namespace ILCompiler.DependencyAnalysis
                 {
                     currentOwningType = entry.OwningTypeHandle;
                     command |= StackTraceDataCommand.UpdateOwningType;
-                    objData.EmitInt(currentOwningType);
+                    // TODO-LLVM: a little-endian emit on big-endian targets; remove once ILC and the type system
+                    // support big-endian targets. See issue #395.
+                    // NAOT-LLVM: read by NativePrimitiveDecoder.ReadUInt32, which is little-endian on every target.
+                    objData.EmitLittleEndianUInt((uint)currentOwningType);
                 }
 
                 if (currentName != entry.MethodNameHandle)
@@ -124,33 +127,35 @@ namespace ILCompiler.DependencyAnalysis
                     command |= StackTraceDataCommand.IsStackTraceHidden;
                 }
 
-                // On WASM, record the function table index of the method if it can be observed at runtime: either
-                // the method's address was taken, or the method is the target of an unboxing stub (so that results
-                // of RuntimeAugments.GetTargetOfWrapperStub can be mapped back to the method).
-                ISymbolNode functionPointerNode = null;
-                if (factory.Target.IsWasm)
+                // TODO-LLVM: methods are identified by unwind info or function index instead of a code address; remove once stack trace
+                // data is not tied to code addresses. See issue #399.
+                // NAOT-LLVM: code compiled by LLVM uses method-level stack trace "IP"s.
+                if (factory.Target.IsLlvmCodegen)
                 {
-                    var addressTakenNode = factory.AddressTakenMethodEntrypoint(entry.Method);
-                    if (addressTakenNode.Marked)
-                        functionPointerNode = addressTakenNode;
-                    else if (entry.Method.OwningType.IsValueType
-                        && !entry.Method.Signature.IsStatic
-                        && factory.MethodEntrypoint(entry.Method, unboxingStub: true).Marked)
-                        functionPointerNode = factory.MethodEntrypoint(entry.Method);
-                }
+                    Llvm.ILlvmMethodCodeNode methodNode = (Llvm.ILlvmMethodCodeNode)factory.MethodEntrypoint(entry.Method);
 
-                if (functionPointerNode != null)
-                {
-                    command |= StackTraceDataCommand.HasFunctionPointer;
+                    objData.EmitByte(commandReservation, command);
+                    if (factory.TypeSystemContext.LlvmMethodLevelVirtualUnwindModel == Llvm.LlvmMethodLevelVirtualUnwindModel.Precise)
+                    {
+                        // Inlining the unwind info saves one reloc worth of bytes per method with metadata.
+                        int offset = objData.CountBytes;
+                        LlvmMethodPreciseVirtualUnwindInfoNode.Emit(methodNode, ref objData, factory);
+                        Debug.Assert(offset != objData.CountBytes, $"Missing unwind info: {methodNode.GetMangledName(factory.NameMangler)}");
+                    }
+                    else if (factory.Target.OperatingSystem == TargetOS.Browser)
+                    {
+                        objData.EmitReloc(methodNode, RelocType.R_WASM_FUNCTION_INDEX_I32);
+                    }
+                    else
+                    {
+                        // Only the browser has a native unwinding mechanism; we only allow this case for orthogonality.
+                    }
+                    continue;
                 }
 
                 objData.EmitByte(commandReservation, command);
                 objData.EmitReloc(factory.MethodEntrypoint(entry.Method),
                     factory.Target.IsWasm ? RelocType.WASM_METHOD_RELATIVE_VIRTUAL_IP_I32 : RelocType.IMAGE_REL_BASED_RELPTR32);
-                if (functionPointerNode != null)
-                {
-                    objData.EmitReloc(functionPointerNode, RelocType.WASM_TABLE_INDEX_I32);
-                }
             }
 
             return objData.ToObjectData();

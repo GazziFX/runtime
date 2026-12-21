@@ -14,8 +14,12 @@ namespace ILCompiler
         /// <summary>
         /// Gets a value indicating whether this is a hardware intrinsic on the platform that we're compiling for.
         /// </summary>
-        public static bool IsHardwareIntrinsic(MethodDesc method)
+        public static bool IsHardwareIntrinsic(MethodDesc method, bool includeLlvm = false) // NAOT-LLVM: Native ISA bodies can be inlined.
         {
+            // NAOT-LLVM: ILC supplies native ISA bodies. Only Wasm uses the JIT hardware importer.
+            if (!includeLlvm && method.Context.Target.IsLlvmCodegen && !method.Context.Target.IsWasm)
+                return false;
+
             // Matches logic in
             // https://github.com/dotnet/runtime/blob/5c40bb5636b939fb548492fdeb9d501b599ac5f5/src/coreclr/vm/methodtablebuilder.cpp#L1491-L1512
             TypeDesc owningType = method.OwningType;
@@ -80,7 +84,7 @@ namespace ILCompiler
             public const int Vaes = (1 << 15);
             public const int WaitPkg = (1 << 16);
             public const int X86Serialize = (1 << 17);
-            public const int Avx512Bmm = (1 << 18); // NativeAOT does not currently consume this here.
+            public const int Avx512Bmm = (1 << 18); // NAOT-LLVM: Used for the BMM startup check.
 
             public static void AddToBuilder(InstructionSetSupportBuilder builder, int flags)
             {
@@ -136,6 +140,9 @@ namespace ILCompiler
                     builder.AddSupportedInstructionSet("waitpkg");
                 if ((flags & X86Serialize) != 0)
                     builder.AddSupportedInstructionSet("x86serialize");
+                // NAOT-LLVM: Include BMM when targeting the build machine.
+                if ((flags & Avx512Bmm) != 0)
+                    builder.AddSupportedInstructionSet("avx512bmm");
             }
 
             public static int FromInstructionSet(InstructionSet instructionSet)
@@ -160,6 +167,7 @@ namespace ILCompiler
 
                     InstructionSet.X64_AVX512v3 => Avx512v3,
                     InstructionSet.X64_AVX512v3_X64 => Avx512v3,
+                    InstructionSet.X64_AVX512BMM => Avx512Bmm, // NAOT-LLVM: Require BMM only for images targeting it.
 
                     InstructionSet.X64_AVX10v1 => Avx10v1,
                     InstructionSet.X64_AVX10v1_X64 => Avx10v1,

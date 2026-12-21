@@ -67,6 +67,7 @@ void GCInfo::gcResetForBB()
     VarSetOps::AssignNoCopy(m_compiler, gcVarPtrSetCur, VarSetOps::MakeEmpty(m_compiler));
 }
 
+#ifndef TARGET_LLVM
 #ifdef DEBUG
 
 /*****************************************************************************
@@ -213,6 +214,7 @@ void GCInfo::gcMarkRegPtrVal(regNumber reg, var_types type)
     }
 #endif // EMIT_GENERATE_GCINFO && HAS_FIXED_REGISTER_SET
 }
+#endif // !TARGET_LLVM
 
 //------------------------------------------------------------------------
 // gcIsWriteBarrierCandidate: Get the write barrier kind for the given store.

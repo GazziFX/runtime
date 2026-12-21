@@ -47,7 +47,30 @@ namespace ILCompiler
             protected override int GetKeyHashCode(EcmaModule key) => key.GetHashCode();
             protected override int GetValueHashCode(ModuleCycleInfo value) => value.Module.GetHashCode();
 
+            // TODO-LLVM: serializes the creation of a value per hashtable; remove once the upstream hashtable user does not repeat the walk. See issue #407.
+            // NAOT-LLVM: LockFreeReaderHashtable may call CreateValueFromKey on several threads at once for the same key and
+            // keeps one of the results. Building the cycle info walks every generic type and method of a whole module, so
+            // build each module only once and let the other threads wait for it, instead of repeating the walk per thread.
+            // This saves work but is not a known fix for issue #243: the NullReferenceException there read a null
+            // GraphBuilder._metadataReader in WalkMethod, which this walk always sets before it reads it. That points to
+            // the GraphBuilder or its register being stale (memory or GC reporting), not to a race between two walks.
+            private readonly object _createLock = new object();
+            private readonly Dictionary<EcmaModule, ModuleCycleInfo> _created = new Dictionary<EcmaModule, ModuleCycleInfo>();
+
             protected override ModuleCycleInfo CreateValueFromKey(EcmaModule key)
+            {
+                lock (_createLock)
+                {
+                    if (!_created.TryGetValue(key, out ModuleCycleInfo info))
+                    {
+                        info = BuildCycleInfo(key);
+                        _created.Add(key, info);
+                    }
+                    return info;
+                }
+            }
+
+            private static ModuleCycleInfo BuildCycleInfo(EcmaModule key)
             {
                 GraphBuilder gb = new GraphBuilder(key);
                 Graph<EcmaGenericParameter> graph = gb.Graph;

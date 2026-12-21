@@ -52,6 +52,11 @@ inline bool compFeatureArgSplit()
 #define TARGET_READABLE_NAME "ARM"
 #elif defined(TARGET_ARM64)
 #define TARGET_READABLE_NAME "ARM64"
+// NAOT-LLVM: Identify the pointer-size-specific JIT separately from the output platform.
+#elif defined(TARGET_LLVM64)
+#define TARGET_READABLE_NAME "LLVM64"
+#elif defined(TARGET_LLVM32)
+#define TARGET_READABLE_NAME "LLVM32"
 #elif defined(TARGET_LOONGARCH64)
 #define TARGET_READABLE_NAME "LOONGARCH64"
 #elif defined(TARGET_RISCV64)
@@ -82,6 +87,10 @@ inline bool compFeatureArgSplit()
 #elif defined(TARGET_ARM64)
 #define REGMASK_BITS              64
 #define CSE_CONST_SHARED_LOW_BITS 12
+
+#elif defined(TARGET_LLVM)
+#define REGMASK_BITS 32
+#define CSE_CONST_SHARED_LOW_BITS 16
 
 #elif defined(TARGET_LOONGARCH64)
 #define REGMASK_BITS              64
@@ -179,7 +188,7 @@ enum _regMask_enum : uint64_t
 #include "register.h"
 };
 
-#elif defined(TARGET_X86)
+#elif defined(TARGET_X86) || defined(TARGET_LLVM)
 
 enum _regNumber_enum : unsigned
 {
@@ -598,6 +607,8 @@ static uint32_t BitScanForward(const regMaskTP& mask)
 #include "targetarm.h"
 #elif defined(TARGET_ARM64)
 #include "targetarm64.h"
+#elif defined(TARGET_LLVM)
+#include "targetllvm.h"
 #elif defined(TARGET_LOONGARCH64)
 #include "targetloongarch64.h"
 #elif defined(TARGET_RISCV64)
@@ -628,6 +639,12 @@ static uint32_t BitScanForward(const regMaskTP& mask)
 #define CALL_INST_SIZE          (5)
 
 #endif // TARGET_XARCH
+
+#if !defined(TARGET_LLVM) // has no registers
+static_assert(REG_FIRST == 0);
+static_assert(REG_INT_FIRST < REG_INT_LAST);
+static_assert(REG_FP_FIRST  < REG_FP_LAST);
+#endif
 
 // Opportunistic tail call feature converts non-tail prefixed calls into
 // tail calls where possible. It requires fast tail calling mechanism for
@@ -753,8 +770,11 @@ inline unsigned theFixedRetBuffArgNum(CorInfoCallConvExtension callConv)
 
 #if HAS_FIXED_REGISTER_SET
 static_assert(REG_FIRST == 0);
+// TODO-LLVM: If we turn off HAS_FIXED_REGISTER_SET for LLVM, we can remove this
+#if !defined(TARGET_LLVM)
 static_assert(REG_INT_FIRST < REG_INT_LAST);
 static_assert(REG_FP_FIRST < REG_FP_LAST);
+#endif // !defined(TARGET_LLVM)
 
 #if CPU_HAS_BYTE_REGS
 inline bool isByteReg(regNumber reg)
@@ -776,8 +796,12 @@ inline regMaskTP genRegMaskFloat(regNumber reg ARM_ARG(var_types type = TYP_DOUB
  */
 inline bool genIsValidReg(regNumber reg)
 {
+#if defined(TARGET_LLVM) // infinite "registers"
+    return true;
+#else
     /* It's safest to perform an unsigned comparison in case reg is negative */
     return ((unsigned)reg < (unsigned)REG_COUNT);
+#endif
 }
 
 /*****************************************************************************
@@ -927,7 +951,7 @@ extern const regMaskSmall regMasks[REG_COUNT];
 inline SingleTypeRegSet genSingleTypeFloatMask(regNumber reg ARM_ARG(var_types type /* = TYP_DOUBLE */))
 {
 #if defined(TARGET_AMD64) || defined(TARGET_ARM64) || defined(TARGET_X86) || defined(TARGET_LOONGARCH64) ||            \
-    defined(TARGET_RISCV64)
+    defined(TARGET_RISCV64) || defined(TARGET_LLVM)
     assert(genIsValidFloatReg(reg));
     assert((unsigned)reg < ArrLen(regMasks));
     return regMasks[reg];
@@ -1128,11 +1152,12 @@ inline regNumber regNextOfType(regNumber reg, var_types type)
 
 // If the WINDOWS_AMD64_ABI is defined make sure that TARGET_AMD64 is also defined.
 #if defined(WINDOWS_AMD64_ABI)
-#if !defined(TARGET_AMD64)
+#if !defined(TARGET_AMD64) && !defined(TARGET_LLVM)
 #error When WINDOWS_AMD64_ABI is defined you must define TARGET_AMD64 defined as well.
 #endif
 #endif
 
+#if !defined(TARGET_LLVM)
 // RBM_ALLINT is not known at compile time on TARGET_AMD64 since it's dependent on APX support.
 // Check should still be functional minus eGPR registers
 /*****************************************************************************/
@@ -1155,6 +1180,7 @@ static_assert((RBM_ALLINT & RBM_FPBASE) == RBM_NONE);
 static_assert((RBM_INT_CALLEE_SAVED & RBM_FPBASE) == RBM_NONE);
 #endif
 /*****************************************************************************/
+#endif // !TARGET_LLVM
 #endif // HAS_FIXED_REGISTER_SET
 
 #ifdef TARGET_64BIT

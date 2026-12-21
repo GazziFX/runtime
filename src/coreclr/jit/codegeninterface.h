@@ -17,6 +17,9 @@
 // accessed from members of Compiler.
 //
 
+#ifdef TARGET_LLVM
+#include "llvmcodegeninterface.h" // NAOT-LLVM: stand-ins for the code generator that LLVM replaces.
+#else
 #ifndef _CODEGEN_INTERFACE_H_
 #define _CODEGEN_INTERFACE_H_
 
@@ -921,3 +924,4 @@ private:
 #endif // !defined(TARGET_LOONGARCH64) && !defined(TARGET_RISCV64)
 
 #endif // _CODEGEN_INTERFACE_H_
+#endif // TARGET_LLVM

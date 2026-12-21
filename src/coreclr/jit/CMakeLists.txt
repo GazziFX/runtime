@@ -29,12 +29,12 @@ endif()
 
 function(create_standalone_jit)
 
-  set(oneValueArgs TARGET OS ARCH)
+  set(oneValueArgs TARGET OS ARCH CMAKE_CXX_STANDARD)
   cmake_parse_arguments(TARGETDETAILS "" "${oneValueArgs}" "" ${ARGN})
 
   if(TARGETDETAILS_OS STREQUAL "unix_osx" OR TARGETDETAILS_OS STREQUAL "unix_anyos")
     set(JIT_ARCH_LINK_LIBRARIES gcinfo_unix_${TARGETDETAILS_ARCH})
-  else()
+  elseif(NOT TARGETDETAILS_ARCH MATCHES "^llvm(32|64)$") # NAOT-LLVM: The LLVM JIT supplies its own shadow-stack GC information.
     set(JIT_ARCH_LINK_LIBRARIES gcinfo_${TARGETDETAILS_OS}_${TARGETDETAILS_ARCH})
   endif()
 
@@ -56,6 +56,10 @@ function(create_standalone_jit)
   elseif(TARGETDETAILS_ARCH STREQUAL "s390x")
     set(JIT_ARCH_SOURCES ${JIT_S390X_SOURCES})
     set(JIT_ARCH_HEADERS ${JIT_S390X_HEADERS})
+  elseif(TARGETDETAILS_ARCH MATCHES "^llvm(32|64)$")
+    # NAOT-LLVM: Both pointer widths share a single backend independently of the output platform.
+    set(JIT_ARCH_SOURCES ${JIT_LLVM_SOURCES})
+    set(JIT_ARCH_HEADERS ${JIT_LLVM_HEADERS})
   elseif(TARGETDETAILS_ARCH STREQUAL "ppc64le")
     set(JIT_ARCH_SOURCES ${JIT_POWERPC64_SOURCES})
     set(JIT_ARCH_HEADERS ${JIT_POWERPC64_HEADERS})
@@ -73,6 +77,10 @@ function(create_standalone_jit)
   endif()
 
   add_jit(${TARGETDETAILS_TARGET})
+
+  if(DEFINED TARGETDETAILS_CMAKE_CXX_STANDARD)
+    set_target_properties(${TARGETDETAILS_TARGET} PROPERTIES CXX_STANDARD ${TARGETDETAILS_CMAKE_CXX_STANDARD})
+  endif()
 
   set_target_definitions_to_custom_os_and_arch(${ARGN})
   set_target_properties(${TARGETDETAILS_TARGET} PROPERTIES IGNORE_FEATURE_STATICALLY_LINKED TRUE)
@@ -760,6 +768,15 @@ else()
   target_compile_definitions(clrjit_universal_arm_${ARCH_HOST_NAME} PRIVATE CONFIGURABLE_ARM_ABI)
   create_standalone_jit(TARGET clrjit_win_x86_${ARCH_HOST_NAME} OS win ARCH x86)
 endif (CLR_CMAKE_TARGET_ARCH_RISCV64)
+
+if (CLR_CMAKE_TARGET_ARCH_I386 AND CLR_CMAKE_TARGET_UNIX)
+  create_standalone_jit(TARGET clrjit_unix_x86_${ARCH_HOST_NAME} OS unix ARCH x86)
+endif (CLR_CMAKE_TARGET_ARCH_I386 AND CLR_CMAKE_TARGET_UNIX)
+
+# NAOT-LLVM: Configure these JITs last so their LLVM dependencies stay out of other builds.
+if (CLR_CMAKE_BUILD_LLVM_JIT)
+    include(llvm.cmake)
+endif (CLR_CMAKE_BUILD_LLVM_JIT)
 
 if (CLR_CMAKE_TARGET_UNIX)
     if (NOT ARCH_TARGET_NAME STREQUAL s390x AND NOT ARCH_TARGET_NAME STREQUAL armv6 AND NOT ARCH_TARGET_NAME STREQUAL ppc64le AND NOT CLR_CMAKE_TARGET_ARCH_WASMARCH)

@@ -13,4 +13,21 @@
 RETAIL_CONFIG_VALUE(StressLogLevel)
 RETAIL_CONFIG_VALUE(TotalStressLogSize)
 RETAIL_CONFIG_VALUE(gcServer)
+
+#if !defined(TARGET_LLVM) || !defined(TARGET_WASM)
+// NAOT-LLVM: native LLVM targets report only the mapped shadow stack slots, so the setting has no effect on them.
 RETAIL_CONFIG_VALUE(gcConservative)         // Enables conservative stack reporting
+#else
+// TODO-LLVM: WASM scans its shadow stack conservatively; remove once the WASM shadow stack is scanned precisely. See issue #82.
+RETAIL_CONFIG_VALUE_WITH_DEFAULT(gcConservative, 1) // WASM must use conservative stack reporting for now
+#endif
+
+#ifdef HOST_WASM
+RETAIL_CONFIG_VALUE(WasmGcRootStats)          // NAOT-LLVM: report statistics of the conservative shadow stack scan at exit
+#endif
+
+DEBUG_CONFIG_VALUE(GcStressThrottleMode)    // gcstm_TriggerAlways / gcstm_TriggerOnFirstHit / gcstm_TriggerRandom
+DEBUG_CONFIG_VALUE(GcStressFreqCallsite)    // Number of times to force GC out of GcStressFreqDenom (for GCSTM_RANDOM)
+DEBUG_CONFIG_VALUE(GcStressFreqLoop)        // Number of times to force GC out of GcStressFreqDenom (for GCSTM_RANDOM)
+DEBUG_CONFIG_VALUE(GcStressFreqDenom)       // Denominator defining frequencies above, 10,000 used when left unspecified (for GCSTM_RANDOM)
+DEBUG_CONFIG_VALUE(GcStressSeed)            // Specify Seed for random generator (for GCSTM_RANDOM)

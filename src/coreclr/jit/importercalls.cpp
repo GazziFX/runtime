@@ -234,6 +234,10 @@ void Compiler::impTryOptimizeAwaitAwaiter(GenTreeCall*            call,
     call->gtArgs.PushBack(this, NewCallArg::Primitive(offset));
 }
 
+#ifdef TARGET_LLVM
+#include "llvm.h"
+#endif // TARGET_LLVM
+
 //------------------------------------------------------------------------
 // impImportCall: import a call-inspiring opcode
 //
@@ -601,7 +605,9 @@ var_types Compiler::impImportCall(OPCODE                  opcode,
                 call = gtNewCallNode(CT_USER_FUNC, callInfo->hMethod, callRetTyp, di);
                 call->gtFlags |= GTF_CALL_VIRT_VTABLE;
 
+#if !defined(TARGET_LLVM)
                 if (opts.OptimizationEnabled())
+#endif
                 {
                     // Mark this method to expand the virtual call target early in fgMorphCall
                     call->AsCall()->SetExpandedEarly();
@@ -1220,6 +1226,9 @@ DEVIRT:
             {
                 // Keep track of the raw IL offset of the call
                 INDEBUG(call->AsCall()->gtRawILOffset = rawILOffset);
+#ifdef TARGET_LLVM
+                call->AsCall()->gtCallILOffset = rawILOffset; // NAOT-LLVM: for the line of the call.
+#endif // TARGET_LLVM
 
                 // Is it an inline candidate?
                 impMarkInlineCandidate(call, exactContextHnd, callInfo, compInlineContext);
@@ -1447,6 +1456,9 @@ DONE:
 
         // Keep track of the raw IL offset of the call
         INDEBUG(call->AsCall()->gtRawILOffset = rawILOffset);
+#ifdef TARGET_LLVM
+        call->AsCall()->gtCallILOffset = rawILOffset; // NAOT-LLVM: for the line of the call.
+#endif // TARGET_LLVM
 
         // Is it an inline candidate?
         impMarkInlineCandidate(call, exactContextHnd, callInfo, compInlineContext);
@@ -1633,6 +1645,10 @@ DONE_CALL:
                 call       = impFixupCallStructReturn(call->AsCall(), retTypeClass);
                 callRetTyp = call->TypeGet();
             }
+
+#ifdef TARGET_LLVM
+            origCall->gtCorInfoType = sig->retType;
+#endif // TARGET_LLVM
 
             // TODO: consider handling fatcalli cases this way too...?
             if (isInlineCandidate || isGuardedDevirtualizationCandidate)
@@ -3119,7 +3135,14 @@ GenTree* Compiler::impInitializeArrayIntrinsic(CORINFO_SIG_INFO* sig)
         return nullptr;
     }
 
+#ifdef TARGET_LLVM
+    // NAOT-LLVM: a big-endian target needs the data in its byte order, which depends on the element size.
+    // TODO-LLVM: asks ILC for swapped array data through a fork EE API; remove once the JIT-EE interface or ILC
+    // provides array data in the target byte order. See issue #395.
+    void* initData = m_llvm->GetArrayInitializationData(fieldToken, size.Value(), elemSize.Value());
+#else
     void* initData = info.compCompHnd->getArrayInitializationData(fieldToken, size.Value());
+#endif // TARGET_LLVM
     if (!initData)
     {
         return nullptr;
@@ -3230,7 +3253,14 @@ GenTree* Compiler::impCreateSpanIntrinsic(CORINFO_SIG_INFO* sig)
         return nullptr;
     }
 
+#ifdef TARGET_LLVM
+    // NAOT-LLVM: a big-endian target needs the data in its byte order, which depends on the element size.
+    // TODO-LLVM: asks ILC for swapped array data through a fork EE API; remove once the JIT-EE interface or ILC
+    // provides array data in the target byte order. See issue #395.
+    void* data = m_llvm->GetArrayInitializationData(fieldToken, totalFieldSize, targetElemSize);
+#else
     void* data = info.compCompHnd->getArrayInitializationData(fieldToken, totalFieldSize);
+#endif // TARGET_LLVM
     if (!data)
     {
         return nullptr;
@@ -3246,6 +3276,15 @@ GenTree* Compiler::impCreateSpanIntrinsic(CORINFO_SIG_INFO* sig)
     GenTree*  lengthValue = gtNewIconNode(count, TYP_INT);
     FieldSeq* fldSeq =
         GetFieldSeqStore()->Create(fieldToken, (ssize_t)data, FieldSeq::FieldKind::SimpleStaticKnownAddress);
+#ifdef TARGET_LLVM
+    // TODO-LLVM: no load folding from swapped array data; remove once the JIT-EE interface or ILC provides array data
+    // in the target byte order. See issue #395.
+    // NAOT-LLVM: a big-endian target gets a swapped copy of the data, so the field's content cannot be used to fold loads.
+    if ((JitConfig.JitBigEndian() != 0) && (targetElemSize > 1))
+    {
+        fldSeq = nullptr;
+    }
+#endif // TARGET_LLVM
     GenTree* pointerValue = gtNewIconHandleNode((size_t)data, GTF_ICON_STATIC_HDL, fldSeq);
 
     // Construct ReadOnlySpan<T> to return.
@@ -4487,7 +4526,7 @@ GenTree* Compiler::impIntrinsic(CORINFO_CLASS_HANDLE    clsHnd,
                 break;
             }
 
-#if defined(TARGET_ARM64) || defined(TARGET_RISCV64) || defined(TARGET_XARCH)
+#if defined(TARGET_ARM64) || defined(TARGET_RISCV64) || defined(TARGET_XARCH) || defined(TARGET_LLVM)
             case NI_System_Threading_Interlocked_Or:
             case NI_System_Threading_Interlocked_And:
             {
@@ -4521,14 +4560,14 @@ GenTree* Compiler::impIntrinsic(CORINFO_CLASS_HANDLE    clsHnd,
                 }
                 break;
             }
-#endif // defined(TARGET_ARM64) || defined(TARGET_RISCV64)
+#endif // defined(TARGET_ARM64) || defined(TARGET_RISCV64) || defined(TARGET_LLVM)
 
-#if defined(TARGET_XARCH) || defined(TARGET_ARM64) || defined(TARGET_RISCV64)
+#if defined(TARGET_XARCH) || defined(TARGET_ARM64) || defined(TARGET_RISCV64) || defined(TARGET_LLVM)
             // TODO-ARM-CQ: reenable treating InterlockedCmpXchg32 operation as intrinsic
             case NI_System_Threading_Interlocked_CompareExchange:
             {
                 var_types retType = JITtype2varType(sig->retType);
-
+#ifndef TARGET_LLVM
                 if (genTypeSize(retType) > TARGET_POINTER_SIZE)
                 {
                     break;
@@ -4539,6 +4578,7 @@ GenTree* Compiler::impIntrinsic(CORINFO_CLASS_HANDLE    clsHnd,
                     break;
                 }
 #endif // !defined(TARGET_XARCH) && !defined(TARGET_ARM64)
+#endif // !TARGET_LLVM
 
                 if ((retType == TYP_REF) &&
                     (impStackTop(1).val->IsIntegralConst(0) || impStackTop(1).val->IsIconHandle(GTF_ICON_OBJ_HDL)))
@@ -4575,6 +4615,7 @@ GenTree* Compiler::impIntrinsic(CORINFO_CLASS_HANDLE    clsHnd,
             {
                 var_types retType = JITtype2varType(sig->retType);
 
+#ifndef TARGET_LLVM
                 if (genTypeSize(retType) > TARGET_POINTER_SIZE)
                 {
                     break;
@@ -4585,6 +4626,7 @@ GenTree* Compiler::impIntrinsic(CORINFO_CLASS_HANDLE    clsHnd,
                     break;
                 }
 #endif // !defined(TARGET_XARCH) && !defined(TARGET_ARM64)
+#endif // !TARGET_LLVM
 
                 if ((retType == TYP_REF) &&
                     (impStackTop().val->IsIntegralConst(0) || impStackTop().val->IsIconHandle(GTF_ICON_OBJ_HDL)))
@@ -4618,7 +4660,7 @@ GenTree* Compiler::impIntrinsic(CORINFO_CLASS_HANDLE    clsHnd,
                                           callType, op1, op2);
                 break;
             }
-#endif // defined(TARGET_XARCH) || defined(TARGET_ARM64) || defined(TARGET_RISCV64)
+#endif // defined(TARGET_XARCH) || defined(TARGET_ARM64) || defined(TARGET_RISCV64) || defined(TARGET_LLVM)
 
             case NI_System_Threading_Interlocked_MemoryBarrier:
             {
@@ -5507,7 +5549,7 @@ GenTree* Compiler::impIntrinsic(CORINFO_CLASS_HANDLE    clsHnd,
 
                     case CorInfoType::CORINFO_TYPE_INT:
                     case CorInfoType::CORINFO_TYPE_UINT:
-#ifdef TARGET_64BIT
+#if defined(TARGET_64BIT) || defined(TARGET_LLVM) // NAOT-LLVM: LLVM legalizes llvm.bswap.i64 on 32-bit targets.
                     case CorInfoType::CORINFO_TYPE_LONG:
                     case CorInfoType::CORINFO_TYPE_ULONG:
 #endif // TARGET_64BIT
@@ -5847,7 +5889,7 @@ GenTree* Compiler::impIntrinsic(CORINFO_CLASS_HANDLE    clsHnd,
             }
             else
             {
-#if defined(FEATURE_HW_INTRINSICS)
+#if defined(FEATURE_HW_INTRINSICS) && !defined(TARGET_LLVM) // NAOT-LLVM: Math.Min/Max map to LLVM intrinsics.
                 GenTree* op2 = impImplicitR4orR8Cast(impPopStack().val, callType);
                 GenTree* op1 = impImplicitR4orR8Cast(impPopStack().val, callType);
 
@@ -6977,8 +7019,11 @@ GenTree* Compiler::impPrimitiveNamedIntrinsic(NamedIntrinsic        intrinsic,
             }
 #elif defined(TARGET_WASMARCH)
             impPopStack();
-            result = new (this, GT_INTRINSIC) GenTreeIntrinsic(retType, op1, NI_PRIMITIVE_LeadingZeroCount,
-                                                               nullptr R2RARG(CORINFO_CONST_LOOKUP{IAT_VALUE}));
+            // NAOT-LLVM: use the type of the operand, the cast below converts to "retType" (value numbering assumes
+            // that the result type of the intrinsic only depends on its operand).
+            result = new (this, GT_INTRINSIC)
+                GenTreeIntrinsic(genActualType(baseType), op1, NI_PRIMITIVE_LeadingZeroCount,
+                                 nullptr R2RARG(CORINFO_CONST_LOOKUP{IAT_VALUE}));
 #elif defined(FEATURE_HW_INTRINSICS)
 #if defined(TARGET_XARCH)
             if (compOpportunisticallyDependsOn(InstructionSet_AVX2))
@@ -7074,7 +7119,14 @@ GenTree* Compiler::impPrimitiveNamedIntrinsic(NamedIntrinsic        intrinsic,
                 break;
             }
 
-#if !defined(TARGET_64BIT)
+#if defined(TARGET_LLVM)
+            // NAOT-LLVM: Native LLVM can legalize ctlz for either operand width, including on 32-bit targets.
+            result = m_llvm->TryImportLog2(op1, JitType2PreciseVarType(baseJitType), retType);
+            if (result != nullptr)
+            {
+                impPopStack();
+            }
+#elif !defined(TARGET_64BIT)
             if (varTypeIsLong(baseType))
             {
                 // TODO-CQ: Adding long decomposition support is more complex
@@ -7231,8 +7283,11 @@ GenTree* Compiler::impPrimitiveNamedIntrinsic(NamedIntrinsic        intrinsic,
             }
 #elif defined(TARGET_WASMARCH)
             impPopStack();
+            // NAOT-LLVM: use the type of the operand, the cast below converts to "retType" (value numbering assumes
+            // that the result type of the intrinsic only depends on its operand).
             result = new (this, GT_INTRINSIC)
-                GenTreeIntrinsic(retType, op1, NI_PRIMITIVE_PopCount, nullptr R2RARG(CORINFO_CONST_LOOKUP{IAT_VALUE}));
+                GenTreeIntrinsic(genActualType(baseType), op1, NI_PRIMITIVE_PopCount,
+                                 nullptr R2RARG(CORINFO_CONST_LOOKUP{IAT_VALUE}));
 #elif defined(FEATURE_HW_INTRINSICS)
 #if defined(TARGET_XARCH)
             // Pop the value from the stack
@@ -7294,6 +7349,7 @@ GenTree* Compiler::impPrimitiveNamedIntrinsic(NamedIntrinsic        intrinsic,
                     result       = gtNewIconNode(BitOperations::TrailingZeroCount(cns), baseType);
                 }
 
+                // NAOT-LLVM: let the cast below convert the constant to "retType" (e. g. ulong -> int).
                 break;
             }
 
@@ -7317,8 +7373,11 @@ GenTree* Compiler::impPrimitiveNamedIntrinsic(NamedIntrinsic        intrinsic,
             }
 #elif defined(TARGET_WASMARCH)
             impPopStack();
-            result = new (this, GT_INTRINSIC) GenTreeIntrinsic(retType, op1, NI_PRIMITIVE_TrailingZeroCount,
-                                                               nullptr R2RARG(CORINFO_CONST_LOOKUP{IAT_VALUE}));
+            // NAOT-LLVM: use the type of the operand, the cast below converts to "retType" (value numbering assumes
+            // that the result type of the intrinsic only depends on its operand).
+            result = new (this, GT_INTRINSIC)
+                GenTreeIntrinsic(genActualType(baseType), op1, NI_PRIMITIVE_TrailingZeroCount,
+                                 nullptr R2RARG(CORINFO_CONST_LOOKUP{IAT_VALUE}));
 #elif defined(FEATURE_HW_INTRINSICS)
 #if defined(TARGET_XARCH)
             if (compOpportunisticallyDependsOn(InstructionSet_AVX2))
@@ -7511,7 +7570,8 @@ void Compiler::impPopCallArgs(CORINFO_SIG_INFO* sig, GenTreeCall* call)
         }
         else
         {
-            arg = NewCallArg::Primitive(argNode, jitSigType);
+            // TODO-LLVM: we differ from upstream in that we use the CorInfoType overload, and upstream the var_types.
+            arg = NewCallArg::Primitive(argNode, strip(params[i - 1].CorType));
 
             if (i == 1 && (sig->callConv & CORINFO_CALLCONV_EXPLICITTHIS))
             {
@@ -7772,9 +7832,14 @@ void Compiler::impCheckForPInvokeCall(
 
     // If we can't get the unmanaged calling convention or the calling convention is unsupported in the JIT,
     // return here without inlining the native call.
+#ifdef TARGET_LLVM
+    // NAOT-LLVM: native LLVM targets lower x86 fastcall and its register arguments directly.
+    if (m_llvm->IsUnsupportedPInvokeCallConv(unmanagedCallConv))
+#else
     if (unmanagedCallConv == CorInfoCallConvExtension::Managed ||
         unmanagedCallConv == CorInfoCallConvExtension::Fastcall ||
         unmanagedCallConv == CorInfoCallConvExtension::FastcallMemberFunction)
+#endif
     {
         return;
     }
@@ -9335,6 +9400,14 @@ void Compiler::impMarkInlineCandidate(GenTree*               callNode,
 
     GenTreeCall* call = callNode->AsCall();
 
+#ifdef TARGET_LLVM
+    // NAOT-LLVM: some calls are kept for codegen to lower to an LLVM intrinsic.
+    if (m_llvm->KeepIntrinsicCall(call))
+    {
+        return;
+    }
+#endif
+
     // Call might not have an inline candidate info yet (will be set by impMarkInlineCandidateHelper)
     // so we assume there is always a least one candidate:
     //
@@ -9781,6 +9854,18 @@ bool Compiler::IsTargetIntrinsic(NamedIntrinsic intrinsicName)
         default:
             return false;
     }
+#elif defined(TARGET_LLVM)
+    switch (intrinsicName)
+    {
+        case NI_System_Math_MultiplyAddEstimate:
+        case NI_System_Math_ReciprocalEstimate:
+        case NI_System_Math_ReciprocalSqrtEstimate:
+            return true;
+        default:
+            break;
+    }
+
+    return m_llvm->IsLlvmIntrinsic(intrinsicName);
 #elif defined(TARGET_RISCV64)
     switch (intrinsicName)
     {
@@ -9836,8 +9921,8 @@ bool Compiler::IsTargetIntrinsic(NamedIntrinsic intrinsicName)
             return false;
     }
 
-#elif defined(TARGET_WASMARCH)
-
+// TODO-LLVM: Support the same intrinsics as upstream.
+#elif defined(TARGET_WASMARCH) && !defined(TARGET_LLVM)
     // TODO-WASM-CQ: we can likely support more intrinsics here
     switch (intrinsicName)
     {
@@ -11062,7 +11147,7 @@ bool Compiler::impTailCallRetTypeCompatible(bool                     allowWideni
         return true;
     }
 
-#if defined(TARGET_64BIT) && !defined(TARGET_WASMARCH)
+#if defined(TARGET_64BIT) && !defined(TARGET_LLVM) // NAOT-LLVM: LLVM targets do not support explicit tail calls.
     // Jit64 compat:
     if (callerRetType == TYP_VOID)
     {
@@ -11092,7 +11177,7 @@ bool Compiler::impTailCallRetTypeCompatible(bool                     allowWideni
     {
         return (varTypeIsIntegral(calleeRetType) || isCalleeRetTypMBEnreg) && (callerRetTypeSize == calleeRetTypeSize);
     }
-#endif // defined(TARGET_64BIT) && !defined(TARGET_WASMARCH)
+#endif // TARGET_64BIT && !TARGET_LLVM
 
     return false;
 }
@@ -12195,7 +12280,7 @@ NamedIntrinsic Compiler::lookupNamedIntrinsic(CORINFO_METHOD_HANDLE method)
         {
             namespaceName += 1;
 
-#if defined(TARGET_XARCH) || defined(TARGET_ARM64) || defined(TARGET_LOONGARCH64) || defined(TARGET_RISCV64)
+#if defined(TARGET_XARCH) || defined(TARGET_ARM64) || defined(TARGET_LOONGARCH64) || defined(TARGET_RISCV64) || defined(TARGET_LLVM)
             if (strcmp(namespaceName, "Buffers.Binary") == 0)
             {
                 if (strcmp(className, "BinaryPrimitives") == 0)

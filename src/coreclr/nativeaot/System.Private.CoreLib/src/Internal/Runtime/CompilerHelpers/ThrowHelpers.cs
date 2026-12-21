@@ -41,6 +41,21 @@ namespace Internal.Runtime.CompilerHelpers
 
         [DoesNotReturn]
         [DebuggerHidden]
+        public static void ThrowDataMisalignedException()
+        {
+            throw new DataMisalignedException();
+        }
+
+        // NAOT-LLVM: called by code that calls an unresolved WebAssembly import.
+        [DoesNotReturn]
+        [DebuggerHidden]
+        internal static void ThrowEntryPointNotFoundException()
+        {
+            throw new EntryPointNotFoundException();
+        }
+
+        [DoesNotReturn]
+        [DebuggerHidden]
         internal static void ThrowBadImageFormatException(ExceptionStringID id)
         {
             throw TypeLoaderExceptionHelper.CreateBadImageFormatException(id);

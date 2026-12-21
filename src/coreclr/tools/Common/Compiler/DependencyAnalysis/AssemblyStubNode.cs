@@ -10,7 +10,11 @@ namespace ILCompiler.DependencyAnalysis
     // TODO-Wasm: Some instances of AssemblyStubNode will need to implement INodeWithTypeSignature
     // if they need to be callable from Wasm, though it may not make sense for the base
     // class to implement INodeWithTypeSignature.
+#if READYTORUN
     public abstract class AssemblyStubNode : ObjectNode, ISymbolDefinitionNode, IPCodeSymbolNode
+#else
+    public abstract class AssemblyStubNode : ObjectNode, ISymbolDefinitionNode, IPCodeSymbolNode, Llvm.ILlvmIrFunctionNode // NAOT-LLVM
+#endif
     {
         public AssemblyStubNode()
         {
@@ -38,6 +42,18 @@ namespace ILCompiler.DependencyAnalysis
             int alignment = IsVisibleFromManagedCode ?
                 factory.Target.MinimumFunctionAlignment :
                 factory.Target.MinimumCodeAlignment;
+
+#if !READYTORUN
+            // NAOT-LLVM: stubs of the LLVM targets are emitted as LLVM IR by the object writer, which calls "EmitLlvmIr". Here, we only
+            // compute their dependencies. The WASM targets are special in that their stubs are encoded into object data like on others.
+            if (factory.Target.IsLlvmCodegen && factory.Target.Architecture is not (TargetArchitecture.Wasm32 or TargetArchitecture.Wasm64))
+            {
+                Llvm.LlvmIrEmitter llvmEmitter = new Llvm.LlvmIrEmitter(factory, relocsOnly);
+                EmitCode(factory, ref llvmEmitter, relocsOnly);
+                llvmEmitter.Builder.AddSymbol(this);
+                return llvmEmitter.Builder.ToObjectData();
+            }
+#endif
 
             switch (factory.Target.Architecture)
             {
@@ -83,11 +99,20 @@ namespace ILCompiler.DependencyAnalysis
                     riscv64Emitter.Builder.AddSymbol(this);
                     return riscv64Emitter.Builder.ToObjectData();
 
+#if READYTORUN
                 case TargetArchitecture.Wasm32:
                 case TargetArchitecture.Wasm64:
                     Wasm.WasmEmitter wasmEmitter = new Wasm.WasmEmitter(factory, relocsOnly);
                     EmitCode(factory, ref wasmEmitter, relocsOnly);
                     return wasmEmitter.Encode(this);
+#else
+                case TargetArchitecture.Wasm32:
+                case TargetArchitecture.Wasm64:
+                    Wasm.LlvmWasmEmitter llvmWasmEmitter = new Wasm.LlvmWasmEmitter(factory, relocsOnly);
+                    EmitCode(factory, ref llvmWasmEmitter, relocsOnly);
+                    llvmWasmEmitter.Builder.AddSymbol(this);
+                    return llvmWasmEmitter.Builder.ToObjectData();
+#endif
 
                 default:
                     throw new NotImplementedException();
@@ -100,6 +125,16 @@ namespace ILCompiler.DependencyAnalysis
         protected abstract void EmitCode(NodeFactory factory, ref ARM64.ARM64Emitter instructionEncoder, bool relocsOnly);
         protected abstract void EmitCode(NodeFactory factory, ref LoongArch64.LoongArch64Emitter instructionEncoder, bool relocsOnly);
         protected abstract void EmitCode(NodeFactory factory, ref RiscV64.RiscV64Emitter instructionEncoder, bool relocsOnly);
+#if READYTORUN
         protected abstract void EmitCode(NodeFactory factory, ref Wasm.WasmEmitter instructionEncoder, bool relocsOnly);
+#else
+        protected abstract void EmitCode(NodeFactory factory, ref Wasm.LlvmWasmEmitter instructionEncoder, bool relocsOnly);
+
+        // NAOT-LLVM: emits the stub into an LLVM IR function (see "Llvm.ILlvmIrFunctionNode").
+        public void EmitLlvmIr(NodeFactory factory, ref Llvm.LlvmIrEmitter instructionEncoder) =>
+            EmitCode(factory, ref instructionEncoder, relocsOnly: false);
+
+        protected abstract void EmitCode(NodeFactory factory, ref Llvm.LlvmIrEmitter instructionEncoder, bool relocsOnly);
+#endif
     }
 }

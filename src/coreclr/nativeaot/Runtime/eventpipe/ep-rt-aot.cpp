@@ -30,6 +30,11 @@
 #include "eventtracebase.h"
 #include "thread.inl"
 
+#ifdef TARGET_LLVM
+// NAOT-LLVM: unwind the shadow stack without requiring a native code manager.
+#include "Llvm/EventPipeStack.inl"
+#endif
+
 // Uses _rt_aot_lock_internal_t that has CrstStatic as a field
 // This is initialized at the beginning and EventPipe library requires the lock handle to be maintained by the runtime
 ep_rt_lock_handle_t _ep_rt_aot_config_lock_handle;
@@ -54,6 +59,9 @@ ep_rt_aot_walk_managed_stack_for_thread (
     EP_ASSERT (thread != NULL);
     EP_ASSERT (stack_contents != NULL);
 
+#ifdef TARGET_LLVM
+    return WalkLlvmStack(thread, stack_contents);
+#else
     StackFrameIterator frameIterator(thread, thread->GetTransitionFrameForSampling());
 
     while (frameIterator.IsValid())
@@ -73,6 +81,7 @@ ep_rt_aot_walk_managed_stack_for_thread (
     }
 
     return true;
+#endif
 }
 
 bool

@@ -31,6 +31,8 @@ XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
 #include "layout.h"
 #include "debuginfo.h"
 
+extern var_types JITtype2varType(CorInfoType type);
+
 // Debugging GenTree is much easier if we add a magic virtual function to make the debugger able to figure out what type
 // it's got. This is enabled by default in DEBUG. To enable it in RET builds (temporarily!), you need to change the
 // build to define DEBUGGABLE_GENTREE=1, as well as pass /OPT:NOICF to the linker (or else all the vtables get merged,
@@ -4446,6 +4448,10 @@ enum GenTreeCallFlags : unsigned int
     GTF_CALL_M_CAST_OBJ_NONNULL        = 0x04000000, // if we expand this specific cast we don't need to check the input object for null
                                                      // NOTE: if needed, this flag can be removed, and we can introduce new _NONNUL cast helpers
     GTF_CALL_M_R2R_INTERFACE_LDVIRTFTN  = 0x08000000, // call via ldvirtftn to a non-generic R2R interface method
+#ifdef TARGET_LLVM
+    // NAOT-LLVM: Only codegen can validate the final LLVM signature and shadow frame for musttail.
+    GTF_CALL_M_LLVM_TAILCALL           = 0x10000000,
+#endif
 };
 
 inline constexpr GenTreeCallFlags operator ~(GenTreeCallFlags a)
@@ -4833,6 +4839,11 @@ struct NewCallArg
     // The type of well known arg
     enum WellKnownArg WellKnownArg = ::WellKnownArg::None;
 
+#ifdef TARGET_LLVM
+    // Only used to differentiate pointer types (CORINFO_TYPE_PTR) from ints
+    CorInfoType SignatureCorInfoType = CORINFO_TYPE_UNDEF;
+#endif
+
     NewCallArg WellKnown(::WellKnownArg type) const
     {
         NewCallArg copy   = *this;
@@ -4861,6 +4872,16 @@ struct NewCallArg
         return arg;
     }
 
+    static NewCallArg Primitive(GenTree* node, CorInfoType corInfoType)
+    {
+        assert(corInfoType != CORINFO_TYPE_UNDEF);
+        NewCallArg arg = Primitive(node, JITtype2varType(corInfoType));
+#ifdef TARGET_LLVM
+        arg.SignatureCorInfoType = corInfoType;
+#endif
+        return arg;
+    }
+
 #ifdef DEBUG
     void ValidateTypes();
 #else
@@ -4883,6 +4904,10 @@ class CallArg
     ClassLayout* m_signatureLayout;
     // The type of the argument in the signature.
     var_types m_signatureType : 5;
+#ifdef TARGET_LLVM
+    // The CorInfoType of argument in the signature.
+    CorInfoType m_signatureCorInfoType : 8;
+#endif
     // The type of well-known argument this is.
     WellKnownArg m_wellKnownArg : 5;
     // True when we force this argument's evaluation into a temp LclVar.
@@ -4900,6 +4925,9 @@ private:
         , m_lateNext(nullptr)
         , m_signatureLayout(nullptr)
         , m_signatureType(TYP_UNDEF)
+#ifdef TARGET_LLVM
+        , m_signatureCorInfoType(CORINFO_TYPE_UNDEF)
+#endif
         , m_wellKnownArg(WellKnownArg::None)
         , m_needTmp(false)
         , m_needPlace(false)
@@ -4916,6 +4944,9 @@ public:
         m_earlyNode       = arg.Node;
         m_wellKnownArg    = arg.WellKnownArg;
         m_signatureType   = arg.SignatureType;
+#ifdef TARGET_LLVM
+        m_signatureCorInfoType = arg.SignatureCorInfoType;
+#endif
         m_signatureLayout = arg.SignatureLayout;
     }
 
@@ -4938,6 +4969,9 @@ public:
     ClassLayout* GetSignatureLayout() { return m_signatureLayout; }
     CORINFO_CLASS_HANDLE GetSignatureClassHandle() { return m_signatureLayout == nullptr ? NO_CLASS_HANDLE : m_signatureLayout->GetClassHandle(); }
     var_types GetSignatureType() { return m_signatureType; }
+#ifdef TARGET_LLVM
+    CorInfoType GetSignatureCorInfoType() { return m_signatureCorInfoType; }
+#endif
     WellKnownArg GetWellKnownArg() { return m_wellKnownArg; }
     // clang-format on
 
@@ -5017,6 +5051,9 @@ public:
     CallArg* InsertAfterThisOrFirst(Compiler* comp, const NewCallArg& arg);
     void     PushLateBack(CallArg* arg);
     void     Remove(CallArg* arg);
+#ifdef TARGET_LLVM
+    void     MoveLateToEarly();
+#endif
     void     RemoveUnsafe(CallArg* arg);
 
     template <typename CopyNodeFunc>
@@ -5864,6 +5901,9 @@ struct GenTreeCall final : public GenTree
     uint8_t gtInlineInfoCount; // number of inline candidates for the given call
 
     CORINFO_CLASS_HANDLE gtRetClsHnd; // The return type handle of the call if it is a struct; always available
+#if defined(TARGET_LLVM)
+    CorInfoType gtCorInfoType = CORINFO_TYPE_UNDEF; // the precise return type used to construct the signature
+#endif                                              // defined(TARGET_LLVM)
     union
     {
         void*                gtStubCallStubAddr;   // GTF_CALL_VIRT_STUB - these are never inlined
@@ -5905,6 +5945,10 @@ struct GenTreeCall final : public GenTree
     // IL offset of the call wrt its parent method.
     IL_OFFSET gtRawILOffset;
 #endif // defined(DEBUG)
+
+#ifdef TARGET_LLVM
+    IL_OFFSET gtCallILOffset; // NAOT-LLVM: the IL offset of the call, for its line in the DWARF line table.
+#endif // TARGET_LLVM
 
     class InlineContext* gtInlineContext;
 
@@ -8240,7 +8284,10 @@ public:
     void SetLayout(ClassLayout* newLayout)
     {
         assert(newLayout != nullptr);
+        // TARGET_LLVM does not initialize m_layout before calling SetLayout when rewriting locals.
+#ifndef TARGET_LLVM
         assert(newLayout->GetSize() == m_layout->GetSize());
+#endif
         m_layout = newLayout;
     }
 
@@ -10461,12 +10508,12 @@ inline GenTreeFlags GenTree::GetRegSpillFlagByIdx(int regIndex) const
         return AsCall()->GetRegSpillFlagByIdx(regIndex);
     }
 
-#if !defined(TARGET_64BIT)
+#if !defined(TARGET_64BIT) && !defined(TARGET_LLVM)
     if (OperIsMultiRegOp())
     {
         return AsMultiRegOp()->GetRegSpillFlagByIdx(regIndex);
     }
-#endif // !defined(TARGET_64BIT)
+#endif // !defined(TARGET_64BIT) && !defined(TARGET_LLVM)
 #endif // FEATURE_MULTIREG_RET
 
 #ifdef FEATURE_HW_INTRINSICS

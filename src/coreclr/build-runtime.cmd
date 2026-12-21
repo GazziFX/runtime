@@ -40,6 +40,7 @@ set "__RootBinDir=%__RepoRootDir%\artifacts"
 
 set __BuildAll=
 
+set __TargetArchWasm=0
 set __TargetArchX64=0
 set __TargetArchX86=0
 set __TargetArchArm=0
@@ -177,6 +178,9 @@ if NOT '%ERRORLEVEL%' == '0' goto ExitWithError
 if defined VCINSTALLDIR (
     set "__VCToolsRoot=%VCINSTALLDIR%Auxiliary\Build"
 )
+
+REM Common cmake configuration in eng/native uses this.
+set __ExtraCmakeArgs="-DRUNTIME_FLAVOR=CoreCLR"
 
 if defined __BuildAll goto BuildAll
 
@@ -332,6 +336,25 @@ for /f "delims=" %%a in ("-%__RequestedBuildComponents%-") do (
     if not "!string:-jit-=!"=="!string!" (
         set __CMakeTarget=!__CMakeTarget! jit
     )
+    if not "!string:-llvmjit-=!"=="!string!" (
+        set __CMakeTarget=!__CMakeTarget! llvmjit
+        set __ExtraCmakeArgs=!__ExtraCmakeArgs! "-DCLR_CMAKE_BUILD_LLVM_JIT=1"
+
+        if "%__BuildType%"=="Release" (
+            if defined LLVM_CMAKE_CONFIG_RELEASE (
+                set LLVM_CMAKE_CONFIG=%LLVM_CMAKE_CONFIG_RELEASE%
+            )
+        ) else (
+            if defined LLVM_CMAKE_CONFIG_DEBUG (
+                set LLVM_CMAKE_CONFIG=%LLVM_CMAKE_CONFIG_DEBUG%
+            )
+        )
+
+        if not defined LLVM_CMAKE_CONFIG (
+            echo %__ErrMsgPrefix%%__MsgPrefix%Error: The LLVM_CMAKE_CONFIG environment variable pointing to llvm-build-dir/lib/cmake/llvm must be set.
+            goto ExitWithError
+        )
+    )
     if not "!string:-wasmjit-=!"=="!string!" (
         set __CMakeTarget=!__CMakeTarget! wasmjit
     )
@@ -408,9 +431,21 @@ if %__BuildNative% EQU 1 (
     if defined __SkipConfigure goto SkipConfigure
 
     echo %__MsgPrefix%Regenerating the Visual Studio solution
-
     if %__Ninja% EQU 1 (
-        set __ExtraCmakeArgs="-DCMAKE_BUILD_TYPE=!__BuildType!"
+        set __ExtraCmakeArgs=!__ExtraCmakeArgs! "-DCMAKE_BUILD_TYPE=!__BuildType!"
+    )
+    if "%__TargetArch%" == "wasm" (
+        REM For the Wasm build, we use the Emscripten toolchain, which is Unix-like in its handling of debug info.
+        if "!__BuildType!" NEQ "release" (
+            set __ExtraCmakeArgs=!__ExtraCmakeArgs! "-DCLR_CMAKE_KEEP_NATIVE_SYMBOLS=1"
+        )
+    )
+    if "%__TargetOS%" == "browser" (
+        REM NativeAOT-LLVM: cmake scripts expect this. It would be more logical to normalize to Browser in CMake,
+        REM but upstream doesn't and so we prefer not to as well.
+        set __CMakeTargetOS=emscripten
+    ) else (
+        set __CMakeTargetOS="%__TargetOS%"
     )
 
     set __ExtraCmakeArgs=!__ExtraCmakeArgs! "-DCLR_CMAKE_TARGET_ARCH=%__TargetArch%" "-DCLR_CMAKE_TARGET_OS=%__TargetOS%"

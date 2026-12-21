@@ -1,0 +1,29 @@
+<Project>
+  <!-- Records what this build of CoreLib is, next to it in the output directory (aotsdk/llvm), for the SDK scripts
+       of the embedded platforms (eng/embedded/build-embedded-sdk.sh): the managed libraries of a little-endian and a
+       big-endian build land in the same place, and neither the file names nor the offsets (which do not encode the
+       byte order) tell them apart.
+         byteorder   little, or big when the libraries are built with IsBigEndian
+         asmoffsets  the SHA-256 of the AsmOffsets.cs that CoreLib was compiled with, which belongs to one build of
+                     the runtime -->
+  <PropertyGroup Condition="'$(NativeAotLlvmCompactObjectHeaders)' == 'ON'">
+    <DefineConstants>$(DefineConstants);FEATURE_COMPACT_OBJECT_HEADERS</DefineConstants>
+  </PropertyGroup>
+  <Target Name="WriteNativeAotLlvmFlavor" AfterTargets="CopyFilesToOutputDirectory">
+    <GetFileHash Files="$(NativeAotLlvmAsmOffsets)" Algorithm="SHA256">
+      <Output TaskParameter="Items" ItemName="_NativeAotLlvmOffsetsHash" />
+    </GetFileHash>
+    <PropertyGroup>
+      <_NativeAotLlvmByteOrder Condition="'$(IsBigEndian)' == 'true'">big</_NativeAotLlvmByteOrder>
+      <_NativeAotLlvmByteOrder Condition="'$(IsBigEndian)' != 'true'">little</_NativeAotLlvmByteOrder>
+      <_NativeAotLlvmOffsetsSha256>@(_NativeAotLlvmOffsetsHash->'%(FileHash)')</_NativeAotLlvmOffsetsSha256>
+      <_NativeAotLlvmFlavorFile>$([MSBuild]::NormalizePath('$(OutDir)', '.nativeaot-flavor'))</_NativeAotLlvmFlavorFile>
+    </PropertyGroup>
+    <ItemGroup>
+      <_NativeAotLlvmFlavorLine Include="compact=ON" Condition="'$(NativeAotLlvmCompactObjectHeaders)' == 'ON'" />
+      <_NativeAotLlvmFlavorLine Include="byteorder=$(_NativeAotLlvmByteOrder)" />
+      <_NativeAotLlvmFlavorLine Include="asmoffsets=$(_NativeAotLlvmOffsetsSha256.ToLowerInvariant())" />
+    </ItemGroup>
+    <WriteLinesToFile File="$(_NativeAotLlvmFlavorFile)" Lines="@(_NativeAotLlvmFlavorLine)" Overwrite="true" WriteOnlyWhenDifferent="true" />
+  </Target>
+</Project>

@@ -29,9 +29,22 @@
     <!-- Determine _targetArchitecture from RuntimeIdentifier -->
     <_targetArchitecture>$(RuntimeIdentifier.SubString($([MSBuild]::Add($(RuntimeIdentifier.LastIndexOf('-')), 1))))</_targetArchitecture>
 
+    <!-- TODO-LLVM: the LLVM compiler and runtime packages are resolved by hand, since the SDK only knows the default ILCompiler pack;
+         remove once the SDK resolves ILCompiler packs for browser-wasm, wasi-wasm and native LLVM targets. See issue #409. -->
+    <!-- NAOT-LLVM: native LLVM targets use the same private SDK layout as WebAssembly. -->
+    <_llvmPackageLayout Condition="'$(_targetArchitecture)' == 'wasm' or '$(NativeCodeGen)' == 'llvm'">true</_llvmPackageLayout>
+    <PublishAotUsingRuntimePack Condition="'$(_llvmPackageLayout)' == 'true'">false</PublishAotUsingRuntimePack>
     <_hostPackageName>runtime.$(_hostOS)-$(_hostArchitecture).Microsoft.DotNet.ILCompiler</_hostPackageName>
     <_hostPackageName Condition="'$(_targetsNonPortableSdkRid)' == 'true'">runtime.$(RuntimeIdentifier).Microsoft.DotNet.ILCompiler</_hostPackageName>
     <_hostPackageName Condition="'$(IlcHostRuntimeIdentifier)' != ''">runtime.$(IlcHostRuntimeIdentifier).Microsoft.DotNet.ILCompiler</_hostPackageName>
+    <_hostPackageName Condition="'$(_llvmPackageLayout)' == 'true'">$(_hostPackageName).LLVM</_hostPackageName>
+    <!-- TODO-LLVM: package names are built by hand; remove once the SDK resolves the LLVM packs. See issue #409. -->
+    <!-- NAOT-LLVM: upstream no longer defines the target package name; we still resolve our target package by it. -->
+    <_targetPackageName>runtime.$(_originalTargetOS)-$(_targetArchitecture).Microsoft.DotNet.ILCompiler</_targetPackageName>
+    <_targetPackageName Condition="'$(_targetsNonPortableSdkRid)' == 'true'">runtime.$(RuntimeIdentifier).Microsoft.DotNet.ILCompiler</_targetPackageName>
+    <!-- The package flavor changes, but the SDK and compiler must still see the ordinary RID. -->
+    <_targetPackageName Condition="'$(_targetArchitecture)' == 'wasm' and '$(WasmEnableThreads)' == 'true'">runtime.multithread.$(RuntimeIdentifier).Microsoft.DotNet.ILCompiler</_targetPackageName>
+    <_targetPackageName Condition="'$(_llvmPackageLayout)' == 'true'">$(_targetPackageName).LLVM</_targetPackageName>
 
     <!-- Treat linux-musl and linux-bionic etc. as linux -->
     <_targetOS>$(_originalTargetOS)</_targetOS>
@@ -79,8 +92,10 @@
              Text="Delete explicit 'Microsoft.DotNet.ILCompiler' package reference in your project file to avoid versioning problems." />
   </Target>
 
+
   <!-- Locate the runtime package according to the current target runtime -->
-  <Target Name="ImportRuntimeIlcPackageTarget" Condition="'$(BuildingFrameworkLibrary)' != 'true' and '$(PublishAot)' == 'true'" DependsOnTargets="$(ImportRuntimeIlcPackageTargetDependsOn)">
+  <!-- Upstream version which we can't use with the current SDK for LLVM/Wasm -->
+  <Target Name="ImportRuntimeIlcPackageTarget" Condition="'$(BuildingFrameworkLibrary)' != 'true' and '$(PublishAot)' == 'true'" DependsOnTargets="$(ImportRuntimeIlcPackageTargetDependsOn)" BeforeTargets="Publish">
     <Error Condition="'@(ResolvedILCompilerPack)' == ''" Text="The ResolvedILCompilerPack ItemGroup is required for target ImportRuntimeIlcPackageTarget" />
 
     <PropertyGroup>
@@ -90,6 +105,27 @@
     </PropertyGroup>
 
   </Target>
+
+  <!-- TODO-LLVM: replaces SDK package resolution for the LLVM layout; remove once the SDK resolves the LLVM packs. See issue #409. -->
+  <!-- NAOT-LLVM: the replacements below only serve the LLVM package layout, other targets keep the SDK resolution. -->
+  <PropertyGroup Condition="'$(_llvmPackageLayout)' == 'true'">
+    <!-- EmitLegacyAssetsFileItems tells the SDK to generate PackageDefinitions -->
+    <EmitLegacyAssetsFileItems>true</EmitLegacyAssetsFileItems>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(_llvmPackageLayout)' == 'true'">
+    <!-- prevent error: Self-contained applications are required to use the application host. Either set SelfContained to false or set UseAppHost to true. Normally set in SDK -->
+    <_RuntimeIdentifierUsesAppHost>false</_RuntimeIdentifierUsesAppHost>
+  </PropertyGroup>
+
+  <!-- NativeAOT-LLVM: override ImportRuntimeIlcPackageTarget to not depend on the SDK-provided ResolvedILCompilerPack item -->
+  <!-- TODO-LLVM: Remove once we upgrade to the .NET 10 SDK. See issue #409. -->
+  <PropertyGroup>
+    <OverrideImportRuntimeIlcPackageTarget Condition="'$(OverrideImportRuntimeIlcPackageTarget)' == ''">true</OverrideImportRuntimeIlcPackageTarget>
+  </PropertyGroup>
+  <Import Project="$(MSBuildThisFileDirectory)\OverrideImportRuntimeIlcPackageTarget.targets" Condition="'$(OverrideImportRuntimeIlcPackageTarget)' == 'true' and '$(_llvmPackageLayout)' == 'true'" />
+
+  <Target Name="GenerateILCompilerExplicitPackageReferenceWarning" Condition="'$(_llvmPackageLayout)' == 'true'" />
 
   <Import Project="$(MSBuildThisFileDirectory)\Microsoft.NETCore.Native.targets" />
 

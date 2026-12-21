@@ -255,11 +255,15 @@ class Thread;
 // so that the GC can walk managed frames.
 struct PInvokeTransitionFrame
 {
-    Thread*     m_pThread;  // unused by stack crawler, this is so GetThread is only called once per method
-                            // can be an invalid pointer in universal transition cases (which never need to call GetThread)
-    uintptr_t   m_ShadowSP;
+#ifndef TARGET_LLVM
+    Thread*     m_pThread; // Cached so that GetThread is only called once per method
+    uint32_t    m_Flags; // PInvokeTransitionFrameFlags.
+    TgtPTR_Void m_RIP; // PInvokeTransitionFrameFlags.
+#endif // TARGET_LLVM
 };
+#ifndef TARGET_LLVM // NAOT-LLVM: managed frames are tracked on the shadow stack.
 static_assert(sizeof(PInvokeTransitionFrame) == 2 * sizeof(uintptr_t), "SizeOfPInvokeTransitionFrame assumes this");
+#endif
 #else // FEATURE_PORTABLE_HELPERS
 struct PInvokeTransitionFrame
 {

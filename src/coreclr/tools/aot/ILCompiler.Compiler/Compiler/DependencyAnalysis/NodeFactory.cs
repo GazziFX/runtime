@@ -1748,6 +1748,8 @@ namespace ILCompiler.DependencyAnalysis
                 graph.AddRoot(TlsRoot, "Inlined threadstatics are used if present");
             }
 
+            // NAOT-LLVM: include shadow stack unwind metadata for both native and WebAssembly targets.
+            AddLlvmSpecificSections(ReadyToRunHeader);
             ReadyToRunHeader.Add(ReadyToRunSectionType.GCStaticRegion, GCStaticsRegion);
             ReadyToRunHeader.Add(ReadyToRunSectionType.ThreadStaticRegion, ThreadStaticsRegion);
             ReadyToRunHeader.Add(ReadyToRunSectionType.EagerCctor, EagerCctorTable);

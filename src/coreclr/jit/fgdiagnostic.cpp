@@ -1645,6 +1645,8 @@ bool Compiler::fgDumpFlowGraph(Phases phase, PhasePosition pos)
                         case EH_HANDLER_FAULT_WAS_FINALLY:
                             handlerType = "fault-was-finally";
                             break;
+                        default:
+                            unreached();
                     }
                     sprintf_s(name, sizeof(name), "EH#%u %s", XTnum, handlerType);
                     rgnGraph.Insert(name, RegionGraph::RegionType::EH, ehDsc->ebdHndBeg, ehDsc->ebdHndLast);
@@ -2498,6 +2500,14 @@ void Compiler::fgDumpTrees(BasicBlock* firstBlock, BasicBlock* lastBlock)
 //
 void Compiler::fgDumpBlockMemorySsaIn(BasicBlock* block)
 {
+#ifdef TARGET_LLVM
+    // TODO-LLVM: LIR memory liveness is NYI upstream. Delete when that is fixed. See issue #401.
+    if (block->IsLIR())
+    {
+        return;
+    }
+#endif // TARGET_LLVM
+
     for (MemoryKind memoryKind : allMemoryKinds())
     {
         if (byrefStatesMatchGcHeapStates)
@@ -4711,6 +4721,67 @@ public:
         }
     }
 
+#ifdef TARGET_LLVM
+    // NAOT-LLVM: the LLVM backend builds SSA on LIR. The phis of a LIR block are its first nodes: the PHI_ARGs,
+    // the PHIs and the STORE_LCL_VARs that define them. Check those like "CheckPhis" and visit every node.
+    void VisitLIR(BasicBlock* block)
+    {
+        GenTree* nonPhiNode = nullptr;
+        for (GenTree* node : LIR::AsRange(block))
+        {
+            if (!node->IsPhiNode())
+            {
+                if (nonPhiNode == nullptr)
+                {
+                    nonPhiNode = node;
+                }
+            }
+            else if (nonPhiNode != nullptr)
+            {
+                SetHasErrors();
+                JITDUMP("[error] " FMT_BB " phi node [%06u] appears after non-phi node [%06u]\n", block->bbNum,
+                        m_compiler->dspTreeID(node), m_compiler->dspTreeID(nonPhiNode));
+            }
+            else if (node->IsPhiDefn() && !m_compiler->bbIsHandlerBeg(block))
+            {
+                CheckLIRPhiArgs(block, node->AsLclVar());
+            }
+
+            PreOrderVisit(&node, nullptr);
+        }
+    }
+
+    void CheckLIRPhiArgs(BasicBlock* block, GenTreeLclVar* phiDefNode)
+    {
+        BitVecTraits bitVecTraits(m_compiler->fgBBNumMax + 1, m_compiler);
+        BitVec       phiPreds(BitVecOps::MakeEmpty(&bitVecTraits));
+
+        for (GenTreePhi::Use& use : phiDefNode->Data()->AsPhi()->Uses())
+        {
+            GenTreePhiArg* const phiArgNode = use.GetNode()->AsPhiArg();
+            if (phiArgNode->GetLclNum() != phiDefNode->GetLclNum())
+            {
+                SetHasErrors();
+                JITDUMP("[error] Wrong local V%02u in PhiArg [%06u] -- expected V%02u\n", phiArgNode->GetLclNum(),
+                        m_compiler->dspTreeID(phiArgNode), phiDefNode->GetLclNum());
+            }
+
+            BasicBlock* const phiArgBlock = phiArgNode->gtPredBB;
+            if (phiArgBlock != nullptr)
+            {
+                if (BitVecOps::IsMember(&bitVecTraits, phiPreds, phiArgBlock->bbNum))
+                {
+                    SetHasErrors();
+                    JITDUMP("[error] " FMT_BB " [%06u]: multiple PhiArgs for predBlock " FMT_BB "\n", block->bbNum,
+                            m_compiler->dspTreeID(phiDefNode), phiArgBlock->bbNum);
+                }
+
+                BitVecOps::AddElemD(&bitVecTraits, phiPreds, phiArgBlock->bbNum);
+            }
+        }
+    }
+#endif // TARGET_LLVM
+
     void DoChecks()
     {
         for (unsigned lclNum = 0; lclNum < m_compiler->lvaCount; lclNum++)
@@ -4857,6 +4928,14 @@ void Compiler::fgDebugCheckSsa()
     {
         BasicBlock* block = m_dfsTree->GetPostOrder(i);
         scv.SetBlock(block);
+
+#ifdef TARGET_LLVM
+        if (block->IsLIR())
+        {
+            scv.VisitLIR(block); // NAOT-LLVM: SSA built on LIR.
+            continue;
+        }
+#endif // TARGET_LLVM
 
         for (Statement* const stmt : block->Statements())
         {

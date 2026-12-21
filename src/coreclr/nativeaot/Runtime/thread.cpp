@@ -27,9 +27,16 @@
 #include "stressLog.h"
 #include "RhConfig.h"
 #include "GcEnum.h"
+#if defined(TARGET_LLVM) && !defined(TARGET_WASM) && !defined(DACCESS_COMPILE)
+// NAOT-LLVM: native LLVM methods describe GC slots in their shadow frame metadata.
+#include "Llvm/ShadowStackGc.inl"
+#endif
 #include "NativeContext.h"
 #include "minipal/time.h"
 #include "minipal/thread.h"
+#ifdef HOST_WASM
+#include "Llvm/GcRootStats.h"
+#endif
 
 #ifndef DACCESS_COMPILE
 
@@ -108,7 +115,7 @@ void Thread::WaitForGC(PInvokeTransitionFrame* pTransitionFrame)
         GCHeapUtilities::GetGCHeap()->WaitUntilGCComplete();
 
         // must be in cooperative mode when checking the trap flag
-        VolatileStoreWithoutBarrier(&m_pTransitionFrame, (PInvokeTransitionFrame*)nullptr);
+        EnterCooperativeModeForTrapCheck();
     }
     while (ThreadStore::IsTrapThreadsRequested());
 
@@ -179,7 +186,7 @@ void Thread::DisablePreemptiveMode()
     ASSERT(ThreadStore::GetCurrentThread() == this);
 
     // must be in cooperative mode when checking the trap flag
-    VolatileStoreWithoutBarrier(&m_pTransitionFrame, (PInvokeTransitionFrame*)nullptr);
+    EnterCooperativeModeForTrapCheck();
 
     if (ThreadStore::IsTrapThreadsRequested() && (this != ThreadStore::GetSuspendingThread()))
     {
@@ -205,6 +212,60 @@ void Thread::SetDeferredTransitionFrameForNativeHelperThread()
     }
 }
 #endif // !DACCESS_COMPILE
+
+//
+
+#if defined(FEATURE_GC_STRESS) & !defined(DACCESS_COMPILE)
+void Thread::SetRandomSeed(uint32_t seed)
+{
+    ASSERT(!IsStateSet(TSF_IsRandSeedSet));
+    m_uRand = seed;
+    SetState(TSF_IsRandSeedSet);
+}
+
+// Generates pseudo random numbers in the range [0, 2^31)
+// using only multiplication and addition
+uint32_t Thread::NextRand()
+{
+    // Uses Carta's algorithm for Park-Miller's PRNG:
+    // x_{k+1} = 16807 * x_{k} mod (2^31-1)
+
+    uint32_t hi,lo;
+
+    // (high word of seed) * 16807 - at most 31 bits
+    hi = 16807 * (m_uRand >> 16);
+    // (low word of seed) * 16807 - at most 31 bits
+    lo = 16807 * (m_uRand & 0xFFFF);
+
+    // Proof that below operations (multiplication and addition only)
+    // are equivalent to the original formula:
+    //    x_{k+1} = 16807 * x_{k} mod (2^31-1)
+    // We denote hi2 as the low 15 bits in hi,
+    //       and hi1 as the remaining 16 bits in hi:
+    // (hi                 * 2^16 + lo) mod (2^31-1) =
+    // ((hi1 * 2^15 + hi2) * 2^16 + lo) mod (2^31-1) =
+    // ( hi1 * 2^31 + hi2 * 2^16  + lo) mod (2^31-1) =
+    // ( hi1 * (2^31-1) + hi1 + hi2 * 2^16 + lo) mod (2^31-1) =
+    // ( hi2 * 2^16 + hi1 + lo ) mod (2^31-1)
+
+    // lo + (hi2 * 2^16)
+    lo += (hi & 0x7FFF) << 16;
+    // lo + (hi2 * 2^16) + hi1
+    lo += (hi >> 15);
+    // modulo (2^31-1)
+    if (lo > 0x7fffFFFF)
+        lo -= 0x7fffFFFF;
+
+    m_uRand = lo;
+
+    return m_uRand;
+}
+
+bool Thread::IsRandInited()
+{
+    return IsStateSet(TSF_IsRandSeedSet);
+}
+#endif // FEATURE_GC_STRESS & !DACCESS_COMPILE
 
 PTR_ExInfo Thread::GetCurExInfo()
 {
@@ -265,6 +326,10 @@ void Thread::Construct()
 #endif // FEATURE_MULTITHREADING
 
     ASSERT(m_pGCFrameRegistrations == NULL);
+
+#ifdef TARGET_LLVM
+    InitializeShadowStack();
+#endif // TARGET_LLVM
 
 #ifdef FEATURE_SUSPEND_REDIRECTION
     ASSERT(m_redirectionContextBuffer == NULL);
@@ -336,6 +401,18 @@ void Thread::Destroy()
     StressLog::ThreadDetach(ptsl);
 #endif // STRESS_LOG
 
+#ifdef TARGET_LLVM
+    if (m_pShadowStackBottom != nullptr)
+    {
+#ifdef TARGET_WASM
+        delete[] m_pShadowStackBottom;
+#else
+        // NAOT-LLVM: the native mapping also owns a guard page.
+        DestroyShadowStack();
+#endif
+    }
+#endif // TARGET_LLVM
+
 #ifdef FEATURE_SUSPEND_REDIRECTION
     if (m_redirectionContextBuffer != NULL)
     {
@@ -346,12 +423,49 @@ void Thread::Destroy()
     ASSERT(m_pGCFrameRegistrations == NULL);
 }
 
+#ifdef TARGET_LLVM
+void Thread::GcScanRootsWorker_Wasm(ScanFunc * pfnEnumCallback, ScanContext * pvCallbackData)
+{
+    PTR_OBJECTREF pShadowStackBottom = (PTR_OBJECTREF)GetShadowStackBottom();
+    PTR_OBJECTREF pShadowStackTop = (PTR_OBJECTREF)GetShadowStackTop(GetTransitionFrame());
+#ifdef TARGET_WASM
+    // NAOT-LLVM: DOTNET_WasmGcRootStats=1 classifies the scanned words, to measure what conservative scanning costs.
+#ifdef HOST_WASM
+    if (g_pRhConfig->GetWasmGcRootStats())
+    {
+        WasmGcRootStats_RecordRange(pShadowStackBottom, pShadowStackTop, pvCallbackData);
+    }
+#endif // HOST_WASM
+    EnumGcRefsInRegionConservatively(pShadowStackBottom, pShadowStackTop, pfnEnumCallback, pvCallbackData);
+#else
+    // NAOT-LLVM: skip scalar slots when precise virtual unwind metadata is present.
+    EnumLlvmShadowStack(pShadowStackBottom, pShadowStackTop, pfnEnumCallback, pvCallbackData);
+#endif
+
+    // TODO-LLVM-Upstream: unify this method with the general "GcScanRootsWorker" below.
+    for (GCFrameRegistration* pCurGCFrame = m_pGCFrameRegistrations; pCurGCFrame != NULL; pCurGCFrame = pCurGCFrame->m_pNext)
+    {
+        ASSERT(pCurGCFrame->m_pThread == this);
+
+        for (uint32_t i = 0; i < pCurGCFrame->m_numObjRefs; i++)
+        {
+            EnumGcRef(dac_cast<PTR_OBJECTREF>(pCurGCFrame->m_pObjRefs + i),
+                pCurGCFrame->m_MaybeInterior ? GCRK_Byref : GCRK_Object, pfnEnumCallback, pvCallbackData);
+        }
+    }
+}
+#endif
+
 void Thread::GcScanRoots(ScanFunc * pfnEnumCallback, ScanContext * pvCallbackData)
 {
     this->CrossThreadUnhijack();
 
+#ifdef TARGET_LLVM
+    GcScanRootsWorker_Wasm(pfnEnumCallback, pvCallbackData);
+#else
     StackFrameIterator frameIterator(this, GetTransitionFrame());
     GcScanRootsWorker(pfnEnumCallback, pvCallbackData, frameIterator);
+#endif // TARGET_LLVM
 }
 
 #endif // !DACCESS_COMPILE
@@ -391,6 +505,7 @@ bool Thread::GcScanRoots(GcScanRootsCallbackFunc * pfnEnumCallback, void * token
 }
 #endif //DACCESS_COMPILE
 
+#ifndef TARGET_LLVM
 void Thread::GcScanRootsWorker(ScanFunc * pfnEnumCallback, ScanContext * pvCallbackData, StackFrameIterator & frameIterator)
 {
     PTR_OBJECTREF    pHijackedReturnValue = NULL;
@@ -515,6 +630,7 @@ void Thread::GcScanRootsWorker(ScanFunc * pfnEnumCallback, ScanContext * pvCallb
         }
     }
 }
+#endif // TARGET_LLVM
 
 #ifndef DACCESS_COMPILE
 
@@ -886,7 +1002,11 @@ void Thread::ClearState(ThreadStateFlags flags)
 // Standard calling convention variant and actual implementation for RhpWaitForGC
 EXTERN_C NOINLINE void FASTCALL RhpWaitForGC2(PInvokeTransitionFrame * pFrame)
 {
-    Thread * pThread = pFrame->m_pThread;
+#ifdef TARGET_LLVM
+    Thread* pThread = ThreadStore::GetCurrentThread();
+#else
+    Thread* pThread = pFrame->m_pThread;
+#endif
     if (pThread->IsDoNotTriggerGcSet())
         return;
 
@@ -896,12 +1016,12 @@ EXTERN_C NOINLINE void FASTCALL RhpWaitForGC2(PInvokeTransitionFrame * pFrame)
 // Standard calling convention variant and actual implementation for RhpGcPoll
 EXTERN_C NOINLINE void FASTCALL RhpGcPoll2(PInvokeTransitionFrame* pFrame)
 {
-#ifndef FEATURE_PORTABLE_HELPERS
+#ifndef TARGET_LLVM
     ASSERT(!Thread::IsHijackTarget(pFrame->m_RIP));
-#endif // !FEATURE_PORTABLE_HELPERS
 
     Thread* pThread = ThreadStore::GetCurrentThread();
     pFrame->m_pThread = pThread;
+#endif // !TARGET_LLVM
 
     RhpWaitForGC2(pFrame);
 }
@@ -1103,6 +1223,10 @@ void Thread::ReversePInvokeAttachOrTrapThread(ReversePInvokeFrame * pFrame)
 {
     if (!IsStateSet(TSF_Attached))
     {
+#ifdef TARGET_WASI
+        // NAOT-LLVM: a WASI host that did not call "_initialize" has not run the constructors that register the callback.
+        WasiRuntimeEntryHook(g_RuntimeInitializationCallback != NULL);
+#endif
         if (g_RuntimeInitializationCallback != NULL && g_RuntimeInitializingThread != this)
         {
             EnsureRuntimeInitialized();
@@ -1125,7 +1249,7 @@ void Thread::ReversePInvokeAttachOrTrapThread(ReversePInvokeFrame * pFrame)
     pFrame->m_savedPInvokeTransitionFrame = m_pTransitionFrame;
 
     // must be in cooperative mode when checking the trap flag
-    VolatileStoreWithoutBarrier(&m_pTransitionFrame, (PInvokeTransitionFrame*)nullptr);
+    EnterCooperativeModeForTrapCheck();
 
     // now check if we need to trap the thread
     if (ThreadStore::IsTrapThreadsRequested())
@@ -1278,6 +1402,7 @@ FCIMPL0(FC_BOOL_RET, Thread_CheckAndClearPendingInterrupt)
 FCIMPLEND
 #endif // TARGET_WINDOWS
 
+#ifndef TARGET_LLVM
 // Standard calling convention variant and actual implementation for RhpReversePInvokeAttachOrTrapThread
 EXTERN_C NOINLINE void FASTCALL RhpReversePInvokeAttachOrTrapThread2(ReversePInvokeFrame* pFrame)
 {
@@ -1315,10 +1440,6 @@ FCIMPL1(void, RhpPInvoke, PInvokeTransitionFrame* pFrame)
 }
 FCIMPLEND
 
-#endif // FEATURE_PORTABLE_HELPERS && !HOST_WASMARCH
-
-#ifndef HOST_WASMARCH
-
 FCIMPL1(void, RhpPInvokeReturn, PInvokeTransitionFrame* pFrame)
 {
     //reenter cooperative mode
@@ -1326,7 +1447,8 @@ FCIMPL1(void, RhpPInvokeReturn, PInvokeTransitionFrame* pFrame)
 }
 FCIMPLEND
 
-#endif // !HOST_WASMARCH
+#endif //FEATURE_PORTABLE_HELPERS
+#endif // !TARGET_LLVM
 
 #endif // !DACCESS_COMPILE
 

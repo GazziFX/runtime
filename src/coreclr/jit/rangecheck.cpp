@@ -679,7 +679,9 @@ Range RangeCheck::GetRangeFromAssertionsWorker(
     if (comp->vnStore->IsVNConstant(num))
     {
         int cns;
-        if (comp->vnStore->IsVNIntegralConstant(num, &cns))
+        // NAOT-LLVM: the value of a relocatable handle is not its address. Handles are TYP_INT on 32-bit targets, so
+        // do not fold, e. g., the fat function pointer tag check of a constant function pointer from it.
+        if (comp->vnStore->IsVNIntegralConstant(num, &cns) && !(comp->opts.compReloc && comp->vnStore->IsVNHandle(num)))
         {
             return Range(Limit(Limit::keConstant, cns));
         }
@@ -2551,7 +2553,9 @@ Range RangeCheck::ComputeRange(BasicBlock* block, GenTree* expr, bool monIncreas
         // We want to handle constants first since it can avoid other more expensive work
 
         int cns;
-        if (m_compiler->vnStore->IsVNIntegralConstant(vn, &cns))
+        // NAOT-LLVM: the value of a relocatable handle is not its address (see GetRangeFromAssertionsWorker).
+        if (m_compiler->vnStore->IsVNIntegralConstant(vn, &cns) &&
+            !(m_compiler->opts.compReloc && m_compiler->vnStore->IsVNHandle(vn)))
         {
             range = Range(Limit(Limit::keConstant, cns));
         }

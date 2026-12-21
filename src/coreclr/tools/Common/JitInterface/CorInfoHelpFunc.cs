@@ -101,6 +101,7 @@ namespace Internal.JitInterface
         CORINFO_HELP_OVERFLOW,          // throw an overflow exception
         CORINFO_HELP_THROWDIVZERO,      // throw a divide by zero exception
         CORINFO_HELP_THROWNULLREF,      // throw a null reference exception
+        CORINFO_HELP_THROWMISALIGN,     // throw a data misaligned exception
 
         CORINFO_HELP_VERIFICATION,      // Throw a VerificationException
         CORINFO_HELP_FAIL_FAST,         // Kill the process avoiding any exceptions or stack and data dependencies (use for GuardStack unsafe buffer checks)
@@ -295,6 +296,15 @@ namespace Internal.JitInterface
         CORINFO_HELP_ALLOC_CONTINUATION_CLASS,
 
         CORINFO_HELP_WASM_PROF_SAMPLEPOINT,     // WASM only: cooperative EventPipe CPU-sampling samplepoint
+        CORINFO_HELP_LLVM_EH_CATCH,
+        CORINFO_HELP_LLVM_EH_POP_UNWOUND_VIRTUAL_FRAMES,
+        CORINFO_HELP_LLVM_EH_PUSH_VIRTUAL_UNWIND_FRAME,
+        CORINFO_HELP_LLVM_EH_REVERSE_PINVOKE_ENTER_AND_PUSH_VIRTUAL_UNWIND_FRAME,
+        CORINFO_HELP_LLVM_EH_POP_VIRTUAL_UNWIND_FRAME,
+        CORINFO_HELP_LLVM_EH_REVERSE_PINVOKE_EXIT_AND_POP_VIRTUAL_UNWIND_FRAME,
+        CORINFO_HELP_LLVM_EH_UNHANDLED_EXCEPTION,
+        CORINFO_HELP_LLVM_RESOLVE_INTERFACE_CALL_TARGET,
+        CORINFO_HELP_LLVM_STRESS_GC,
 
         CORINFO_HELP_COUNT,
     }

@@ -84,9 +84,9 @@ inline void Thread::SetDeferredTransitionFrame(PInvokeTransitionFrame* pTransiti
 {
     ASSERT(ThreadStore::GetCurrentThread() == this);
     ASSERT(Thread::IsCurrentThreadInCooperativeMode());
-#ifndef FEATURE_PORTABLE_HELPERS
+#ifndef TARGET_LLVM
     ASSERT(!Thread::IsHijackTarget(pTransitionFrame->m_RIP));
-#endif // !FEATURE_PORTABLE_HELPERS
+#endif // !TARGET_LLVM
     m_pDeferredTransitionFrame = pTransitionFrame;
 }
 
@@ -173,7 +173,25 @@ inline bool Thread::IsCurrentThreadInCooperativeMode()
 // define a specialized version locally so that we do not need to depend on entire gcenv.h
 inline void VolatileStoreWithoutBarrier(PInvokeTransitionFrame** frameRef, PInvokeTransitionFrame* val)
 {
+#ifdef FEATURE_WASM_MANAGED_THREADS
+    // NAOT-LLVM: a process-wide barrier counts a thread in preemptive mode as fenced, so the switch to preemptive
+    // mode releases the thread's earlier accesses (see wasm/ProcessWideBarrier.cpp).
+    __atomic_store_n(frameRef, val, __ATOMIC_RELEASE);
+#else
     *(PInvokeTransitionFrame* volatile*)frameRef = val;
+#endif
+}
+
+// NAOT-LLVM: enters cooperative mode before the caller checks the trap flag. Every path that does that
+// check goes through here, so the store is ordered before the check the same way on each of them.
+FORCEINLINE void Thread::EnterCooperativeModeForTrapCheck()
+{
+    VolatileStoreWithoutBarrier(&m_pTransitionFrame, (PInvokeTransitionFrame*)nullptr);
+#if defined(FEATURE_LLVM_MANAGED_THREADS) && !defined(HOST_WINDOWS)
+    // NAOT-LLVM: Windows orders this store against the trap flag read with
+    // FlushProcessWriteBuffers on the suspending thread. WASM must fence here.
+    PalMemoryBarrier();
+#endif
 }
 
 FORCEINLINE void Thread::InlineReversePInvokeReturn(ReversePInvokeFrame* pFrame)
@@ -185,7 +203,9 @@ FORCEINLINE void Thread::InlineReversePInvokeReturn(ReversePInvokeFrame* pFrame)
 FORCEINLINE void Thread::InlinePInvoke(PInvokeTransitionFrame* pFrame)
 {
     ASSERT(!IsDoNotTriggerGcSet() || ThreadStore::IsTrapThreadsRequested());
+#ifndef TARGET_LLVM
     pFrame->m_pThread = this;
+#endif
     // set our mode to preemptive
     VolatileStoreWithoutBarrier(&m_pTransitionFrame, pFrame);
 }
@@ -195,7 +215,7 @@ EXTERN_C void FASTCALL RhpWaitForGC2(PInvokeTransitionFrame* pFrame);
 FORCEINLINE void Thread::InlinePInvokeReturn(PInvokeTransitionFrame* pFrame)
 {
     // must be in cooperative mode when checking the trap flag
-    VolatileStoreWithoutBarrier(&m_pTransitionFrame, (PInvokeTransitionFrame*)nullptr);
+    EnterCooperativeModeForTrapCheck();
     if (ThreadStore::IsTrapThreadsRequested())
     {
         RhpWaitForGC2(pFrame);
@@ -207,6 +227,7 @@ FORCEINLINE bool Thread::InlineTryFastReversePInvoke(ReversePInvokeFrame* pFrame
     // remember the current transition frame, so it will be restored when we return from reverse pinvoke
     pFrame->m_savedPInvokeTransitionFrame = m_pTransitionFrame;
 
+#ifndef TARGET_LLVM
     // If the thread is already in cooperative mode, this is a bad transition that will be a fail fast unless we are in
     // a do not trigger mode.  The exception to the rule allows us to have [UnmanagedCallersOnly] methods that are called via
     // the "restricted GC callouts" as well as from native, which is necessary because the methods are CCW vtable
@@ -226,13 +247,14 @@ FORCEINLINE bool Thread::InlineTryFastReversePInvoke(ReversePInvokeFrame* pFrame
 
     if (IsCurrentThreadInCooperativeMode())
         return false; // bad transition
+#endif // !TARGET_LLVM
 
     // this is an ordinary transition to managed code
     // GC threads should not do that
     ASSERT(!IsGCSpecial());
 
     // must be in cooperative mode when checking the trap flag
-    VolatileStoreWithoutBarrier(&m_pTransitionFrame, (PInvokeTransitionFrame*)nullptr);
+    EnterCooperativeModeForTrapCheck();
 
     // now check if we need to trap the thread
     if (ThreadStore::IsTrapThreadsRequested())

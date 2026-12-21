@@ -48,6 +48,7 @@ XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
  *
  ******************************************************************************
  */
+#ifndef TARGET_LLVM
 
 #include "jitpch.h"
 #ifdef _MSC_VER
@@ -2313,3 +2314,4 @@ const char* CodeGen::siStackVarName(size_t offs, size_t size, unsigned reg, unsi
 /*****************************************************************************/
 #endif // defined(DEBUG)
 #endif // LATE_DISASM
+#endif // TARGET_LLVM

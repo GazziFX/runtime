@@ -1,0 +1,11 @@
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+
+  <!-- The SDK's implicit ILCompiler package may overwrite our .props. Select the LLVM
+       targets after all package props are loaded and let the SDK import them once. -->
+  <PropertyGroup Condition="'$(PublishAot)' == 'true' and '$(NativeCodeGen)' == 'llvm'">
+    <ILCompilerTargetsPath>$(MSBuildThisFileDirectory)Microsoft.DotNet.ILCompiler.SingleEntry.targets</ILCompilerTargetsPath>
+  </PropertyGroup>
+  <Import Project="$(MSBuildThisFileDirectory)Microsoft.DotNet.ILCompiler.SingleEntry.targets"
+          Condition="'$(PublishAot)' != 'true' or '$(NativeCodeGen)' != 'llvm'" />
+
+</Project>

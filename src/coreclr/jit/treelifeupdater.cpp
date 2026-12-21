@@ -42,6 +42,7 @@ void TreeLifeUpdater<ForCodeGen>::UpdateLifeScalar(GenTree* tree, unsigned lclNu
         bool previouslyLive =
             ForCodeGen && VarSetOps::IsMember(m_compiler, m_compiler->compCurLife, varDsc->lvVarIndex);
         UpdateLifeBit(m_compiler->compCurLife, varDsc, isBorn, isDying);
+#ifndef TARGET_LLVM // NAOT-LLVM: native register tracking is not used by LLVM.
         if (ForCodeGen)
         {
             if (isBorn && varDsc->lvIsRegCandidate() && reg != REG_NA)
@@ -65,8 +66,9 @@ void TreeLifeUpdater<ForCodeGen>::UpdateLifeScalar(GenTree* tree, unsigned lclNu
                                                                                               isDying);
             }
         }
+#endif
     }
-#if HAS_FIXED_REGISTER_SET
+#if HAS_FIXED_REGISTER_SET && !defined(TARGET_LLVM)
     if (ForCodeGen && ((flags & GTF_SPILL) != 0))
     {
         m_compiler->codeGen->genSpillVar(tree, lclNum, flags);
@@ -153,6 +155,7 @@ void TreeLifeUpdater<ForCodeGen>::UpdateLifeVar(GenTree* tree, GenTreeLclVarComm
                 const bool isDying = lclVarTree->IsLastUse(i);
                 UpdateLifeBit(m_compiler->compCurLife, fldVarDsc, isBorn, isDying);
 
+#ifndef TARGET_LLVM // NAOT-LLVM: native register tracking is not used by LLVM.
                 if (!ForCodeGen)
                 {
                     continue;
@@ -193,6 +196,7 @@ void TreeLifeUpdater<ForCodeGen>::UpdateLifeVar(GenTree* tree, GenTreeLclVarComm
                     m_compiler->codeGen->getVariableLiveKeeper()->siStartOrCloseVariableLiveRange(fldVarDsc, fldLclNum,
                                                                                                   !isDying, isDying);
                 }
+#endif
             }
         }
     }

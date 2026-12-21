@@ -434,6 +434,11 @@ namespace System.Threading
                         // If we already own the lock, try incrementing recursion level.
                         else if ((oldBits & SBLK_MASK_LOCK_THREADID) == currentThreadID)
                         {
+// TODO-LLVM: JSPI suspension of the main thread is hooked into the shared wait code; remove once the shared sources have a platform hook for suspendable browser waits. See issue #414.
+#if TARGET_BROWSER
+                            // NAOT-LLVM: The lock may be held by a suspended wait of the same thread (WasmJspi.Browser.cs).
+                            WasmJspi.ThrowIfLockIsReentered();
+#endif
                             // try incrementing recursion level, check for overflow
                             int newBits = oldBits + SBLK_LOCK_RECLEVEL_INC;
                             if ((newBits & SBLK_MASK_LOCK_RECLEVEL) != 0)

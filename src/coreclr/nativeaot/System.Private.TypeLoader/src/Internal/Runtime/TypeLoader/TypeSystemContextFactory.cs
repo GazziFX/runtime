@@ -49,8 +49,16 @@ namespace Internal.Runtime.TypeLoader
 #error Unknown architecture
 #endif
             TargetOS.Windows,
-            TargetAbi.Unknown));
+            TargetAbi.Unknown,
+            llvmCodegen: IsLlvmCodegen));
         }
+
+        // NAOT-LLVM: must match the code generator used by the compiler for the layouts to agree.
+#if TARGET_LLVM
+        private const bool IsLlvmCodegen = true;
+#else
+        private const bool IsLlvmCodegen = false;
+#endif
 
         public static void Recycle(TypeSystemContext context)
         {

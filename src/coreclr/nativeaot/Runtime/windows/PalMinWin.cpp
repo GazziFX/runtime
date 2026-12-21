@@ -633,6 +633,7 @@ void PopulateControlSegmentRegisters(CONTEXT* pContext)
 }
 #endif //defined(TARGET_X86) || defined(TARGET_AMD64)
 
+#ifdef FEATURE_HIJACK // NAOT-LLVM: the LLVM runtime does not hijack threads.
 // These declarations are for a new special user-mode APC feature introduced in Windows. These are not yet available in Windows
 // SDK headers, so some names below are prefixed with "CLONE_" to avoid conflicts in the future. Once the prefixed declarations
 // become available in the Windows SDK headers, the prefixed declarations below can be removed in favor of the SDK ones.
@@ -830,6 +831,7 @@ void PalHijack(Thread* pThreadToHijack)
 
     ResumeThread(hThread);
 }
+#endif // FEATURE_HIJACK
 
 #define SET_THREAD_DESCRIPTION_UNINITIALIZED (pfnSetThreadDescription)-1
 typedef HRESULT(WINAPI *pfnSetThreadDescription)(HANDLE hThread, PCWSTR lpThreadDescription);

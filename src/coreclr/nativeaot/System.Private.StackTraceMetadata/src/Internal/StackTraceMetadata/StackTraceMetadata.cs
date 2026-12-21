@@ -17,6 +17,7 @@ using Internal.TypeSystem;
 
 using CorElementType = System.Reflection.CorElementType;
 using Debug = System.Diagnostics.Debug;
+using Unsafe = System.Runtime.CompilerServices.Unsafe;
 using ReflectionExecution = Internal.Reflection.Execution.ReflectionExecution;
 using SigParser = System.Reflection.SigParser;
 
@@ -27,7 +28,7 @@ namespace Internal.StackTraceMetadata
     /// compiler-generated metadata blob to enhance quality of exception call stacks
     /// in situations where symbol information is not available.
     /// </summary>
-    internal static class StackTraceMetadata
+    internal static partial class StackTraceMetadata
     {
         /// <summary>
         /// Module address-keyed map of per-module method name resolvers.
@@ -84,7 +85,8 @@ namespace Internal.StackTraceMetadata
             isStackTraceHidden = false;
 
             // We haven't found information in the stack trace metadata tables, but maybe reflection will have this
-            if (methodStartAddress != IntPtr.Zero && ReflectionExecution.TryGetMethodMetadataFromAddress(methodStartAddress, isFunctionPointer: false,
+            methodStartAddress = ReflectionExecution.ConvertStackTraceIpToFunctionPointer(methodStartAddress);
+            if (ReflectionExecution.TryGetMethodMetadataFromAddress(methodStartAddress, isFunctionPointer: true,
                 out MetadataReader reader,
                 out TypeDefinitionHandle typeHandle,
                 out MethodHandle methodHandle))
@@ -202,7 +204,8 @@ namespace Internal.StackTraceMetadata
             }
 
             // We haven't found information in the stack trace metadata tables, but maybe reflection will have this
-            if (methodStartAddress != IntPtr.Zero && ReflectionExecution.TryGetMethodMetadataFromAddress(methodStartAddress, isFunctionPointer: false,
+            methodStartAddress = ReflectionExecution.ConvertStackTraceIpToFunctionPointer(methodStartAddress);
+            if (ReflectionExecution.TryGetMethodMetadataFromAddress(methodStartAddress, isFunctionPointer: true,
                 out MetadataReader reader,
                 out TypeDefinitionHandle typeHandle,
                 out MethodHandle methodHandle))
@@ -350,6 +353,11 @@ namespace Internal.StackTraceMetadata
         /// </summary>
         private sealed class StackTraceMetadataCallbacksImpl : StackTraceMetadataCallbacks
         {
+            public override IntPtr TryConvertFunctionPointerToStackTraceIp(IntPtr functionPointer)
+            {
+                return ConvertFunctionPointerToStackTraceIp(functionPointer);
+            }
+
             public override DiagnosticMethodInfo TryGetDiagnosticMethodInfoFromStartAddress(nint methodStartAddress)
             {
                 return GetDiagnosticMethodInfoFromStartAddressIfAvailable(methodStartAddress);
@@ -359,6 +367,12 @@ namespace Internal.StackTraceMetadata
             {
                 return GetDiagnosticMethodInfoFromFunctionPointerIfAvailable(functionPointer);
             }
+#if TARGET_LLVM
+            public override IntPtr ConvertStackTraceIpToMethodStartAddress(IntPtr stackTraceIp, out int offset)
+            {
+                return StackTraceMetadata.ConvertStackTraceIpToMethodStartAddress(stackTraceIp, out offset);
+            }
+#endif
 
             public override string TryGetMethodStackFrameInfo(IntPtr methodStartAddress, int offset, bool needsFileInfo, out string owningType, out string genericArgs, out string methodSignature, out bool isStackTraceHidden, out string fileName, out int lineNumber)
             {
@@ -381,7 +395,7 @@ namespace Internal.StackTraceMetadata
         /// <summary>
         /// Method name resolver for a single binary module
         /// </summary>
-        private sealed class PerModuleMethodNameResolver
+        private sealed partial class PerModuleMethodNameResolver
         {
             /// <summary>
             /// Start address of the module in question.
@@ -497,12 +511,7 @@ namespace Internal.StackTraceMetadata
                         currentMethodInst = new Handle(HandleType.ConstantStringArray, (int)NativePrimitiveDecoder.DecodeUnsigned(ref pCurrent)).ToConstantStringArrayHandle(Reader);
                     }
 
-#if TARGET_WASMARCH
-                    void* pMethod = (void*)(nuint)NativePrimitiveDecoder.ReadUInt32(ref pCurrent);
-#else
-                    void* pMethod = ReadRelPtr32(pCurrent);
-                    pCurrent += sizeof(int);
-#endif
+                    pCurrent += ReadMethodIp(pCurrent, out void* pMethod);
 
                     Debug.Assert((nint)pMethod > handle.OsModuleBase);
                     int methodRva = (int)((nint)pMethod - handle.OsModuleBase);
@@ -525,10 +534,6 @@ namespace Internal.StackTraceMetadata
                         GenericArguments = currentMethodInst,
                     };
 
-#if !TARGET_WASMARCH
-                    static void* ReadRelPtr32(byte* address)
-                        => address + *(int*)address;
-#endif
                 }
 
                 Debug.Assert(current == _stacktraceDatas.Length);
@@ -573,8 +578,9 @@ namespace Internal.StackTraceMetadata
 
             public struct StackTraceData : IComparable<StackTraceData>
             {
-#if TARGET_WASMARCH
-                private const int IsHiddenFlag = unchecked((int)0x80000000);
+#if TARGET_LLVM
+                // Both WASM function indices and precise virtual unwind info addresses are not aligned.
+                private const int IsHiddenFlag = 1 << 31;
 #else
                 private const int IsHiddenFlag = 0x2;
 #endif

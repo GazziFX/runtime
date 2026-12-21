@@ -102,6 +102,12 @@ namespace Internal.IL
             _compilation = compilation;
             _factory = (ILScanNodeFactory)compilation.NodeFactory;
 
+            if (_factory.Target.IsLlvmCodegen)
+            {
+                // ThrowNullReferenceException is needed by the explicit null checks we generate with LLVM.
+                _unconditionalDependencies.Add(GetHelperEntrypoint(ReadyToRunHelper.ThrowNullRef), "Explicit null checks");
+            }
+
             _ilBytes = methodIL.GetILBytes();
 
             _canonMethodIL = methodIL;
@@ -329,6 +335,25 @@ namespace Internal.IL
             {
                 _dependencies.Add(_compilation.ComputeConstantLookup(ReadyToRunHelperId.TypeHandleForCasting, type), "IsInst/CastClass");
             }
+        }
+
+        private bool InTryRegion()
+        {
+            for (int i = 0; i < _exceptionRegions.Length ; i++)
+            {
+                ILExceptionRegion region = _exceptionRegions[i].ILRegion;
+                if (IsOffsetContained(_currentOffset - 1, region.TryOffset, region.TryLength))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static bool IsOffsetContained(int offset, int start, int length)
+        {
+            return start <= offset && offset < start + length;
         }
 
         private IMethodNode GetMethodEntrypoint(MethodDesc method)
@@ -653,6 +678,7 @@ namespace Internal.IL
                 // the vtable of this virtual method, so let's make sure it's marked in the scanner's
                 // dependency graph.
                 _dependencies.Add(_factory.VTable(method.OwningType), reason);
+
                 return;
             }
 
@@ -699,6 +725,11 @@ namespace Internal.IL
                         _dependencies.Add(_factory.ConstructedTypeSymbol(method.Instantiation[0]), reason);
                     }
                     return;
+                }
+
+                if (_factory.Target.IsLlvmCodegen && IsInterlockedMethod(method))
+                {
+                    _dependencies.Add(GetHelperEntrypoint(ReadyToRunHelper.ThrowMisalign), "Alignment check for an atomic");
                 }
 
                 if (opcode != ILOpcode.ldftn)
@@ -1684,7 +1715,9 @@ namespace Internal.IL
                     break;
                 case ILOpcode.div:
                 case ILOpcode.div_un:
-                    if (_compilation.TypeSystemContext.Target.Architecture is TargetArchitecture.ARM or TargetArchitecture.X86)
+                    // NAOT-LLVM: LLVM lowers integer division to target instructions or native compiler runtime calls.
+                    if (!_compilation.TypeSystemContext.Target.IsLlvmCodegen &&
+                        _compilation.TypeSystemContext.Target.Architecture is TargetArchitecture.ARM or TargetArchitecture.X86)
                     {
                         _dependencies.Add(GetHelperEntrypoint(ReadyToRunHelper.ULDiv), "_uldiv");
                         _dependencies.Add(GetHelperEntrypoint(ReadyToRunHelper.LDiv), "_ldiv");
@@ -1695,8 +1728,13 @@ namespace Internal.IL
                             _dependencies.Add(GetHelperEntrypoint(ReadyToRunHelper.Div), "_div");
                         }
                     }
-                    else if (_compilation.TypeSystemContext.Target.Architecture == TargetArchitecture.ARM64)
+                    if (_compilation.TypeSystemContext.Target.Architecture == TargetArchitecture.ARM64 ||
+                        _compilation.TypeSystemContext.Target.IsLlvmCodegen)
                     {
+                        if (opcode == ILOpcode.div)
+                        {
+                            _dependencies.Add(GetHelperEntrypoint(ReadyToRunHelper.Overflow), "_divovf");
+                        }
                         _dependencies.Add(GetHelperEntrypoint(ReadyToRunHelper.ThrowDivZero), "_divbyzero");
                         if (opcode == ILOpcode.div)
                         {
@@ -1706,7 +1744,9 @@ namespace Internal.IL
                     break;
                 case ILOpcode.rem:
                 case ILOpcode.rem_un:
-                    if (_compilation.TypeSystemContext.Target.Architecture is TargetArchitecture.ARM or TargetArchitecture.X86)
+                    // NAOT-LLVM: LLVM's remainder lowering also needs no managed Math helper.
+                    if (!_compilation.TypeSystemContext.Target.IsLlvmCodegen &&
+                        _compilation.TypeSystemContext.Target.Architecture is TargetArchitecture.ARM or TargetArchitecture.X86)
                     {
                         _dependencies.Add(GetHelperEntrypoint(ReadyToRunHelper.ULMod), "_ulmod");
                         _dependencies.Add(GetHelperEntrypoint(ReadyToRunHelper.LMod), "_lmod");
@@ -1716,8 +1756,13 @@ namespace Internal.IL
                             _dependencies.Add(GetHelperEntrypoint(ReadyToRunHelper.Mod), "_mod");
                         }
                     }
-                    else if (_compilation.TypeSystemContext.Target.Architecture == TargetArchitecture.ARM64)
+                    if (_compilation.TypeSystemContext.Target.Architecture == TargetArchitecture.ARM64 ||
+                        _compilation.TypeSystemContext.Target.IsLlvmCodegen)
                     {
+                        if (opcode == ILOpcode.rem)
+                        {
+                            _dependencies.Add(GetHelperEntrypoint(ReadyToRunHelper.Overflow), "_removf");
+                        }
                         _dependencies.Add(GetHelperEntrypoint(ReadyToRunHelper.ThrowDivZero), "_divbyzero");
                         if (opcode == ILOpcode.rem)
                         {
@@ -1911,6 +1956,13 @@ namespace Internal.IL
             }
 
             return false;
+        }
+
+        private static bool IsInterlockedMethod(MethodDesc method)
+        {
+            Debug.Assert(method.IsIntrinsic);
+            return method.OwningType is MetadataType metadataType &&
+                metadataType.Name == "Interlocked"u8 && metadataType.Namespace == "System.Threading"u8;
         }
 
         private static bool IsAsyncHelpersAwait(MethodDesc method)

@@ -19,12 +19,12 @@ using Internal.JitInterface;
 
 namespace ILCompiler
 {
-    public sealed class RyuJitCompilation : Compilation
+    public class RyuJitCompilation : Compilation
     {
         internal readonly RyuJitCompilationOptions _compilationOptions;
         private readonly ProfileDataManager _profileDataManager;
         private readonly FileLayoutOptimizer _fileLayoutOptimizer;
-        private readonly MethodImportationErrorProvider _methodImportationErrorProvider;
+        protected readonly MethodImportationErrorProvider _methodImportationErrorProvider;
         private readonly ReadOnlyFieldPolicy _readOnlyFieldPolicy;
         private readonly int _parallelism;
 
@@ -38,7 +38,7 @@ namespace ILCompiler
 
         public InstructionSetSupport InstructionSetSupport { get; }
 
-        internal RyuJitCompilation(
+        public RyuJitCompilation(
             DependencyAnalyzerBase<NodeFactory> dependencyGraph,
             NodeFactory nodeFactory,
             IEnumerable<ICompilationRootProvider> roots,
@@ -257,6 +257,13 @@ namespace ILCompiler
                 corInfo.CompileMethod(methodCodeNodeNeedingCode, throwingIL);
             }
         }
+
+        public virtual int PadOffset(TypeDesc type, int atOffset) => throw new NotImplementedException();
+        public virtual ISymbolNode GetExternalMethodCell(MethodDesc method, out bool isHostImport) => throw new NotImplementedException();
+        public virtual CorInfoLlvmEHModel GetLlvmExceptionHandlingModel() => throw new NotImplementedException();
+
+        // Whether the code generator writes native (DWARF) debug information. The debug info provider can still be needed without it, for the stack trace line numbers.
+        public virtual bool EmitsNativeDebugInfo => true;
     }
 
     [Flags]

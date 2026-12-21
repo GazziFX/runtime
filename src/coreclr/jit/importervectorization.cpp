@@ -401,6 +401,17 @@ GenTree* Compiler::impUtf16StringComparison(StringComparisonKind kind, CORINFO_S
     const bool isStatic  = methodFlags & CORINFO_FLG_STATIC;
     const int  argsCount = sig->numArgs + (isStatic ? 0 : 1);
 
+#ifdef TARGET_LLVM
+    // TODO-LLVM: skips the unrolling on big-endian targets; remove once the JIT supports a target byte order that
+    // differs from the host. See issue #394.
+    // NAOT-LLVM: the unrolled compares build their constants from host-order characters.
+    if (JitConfig.JitBigEndian() != 0)
+    {
+        JITDUMP("impUtf16StringComparison: big-endian target - bail out.\n")
+        return nullptr;
+    }
+#endif // TARGET_LLVM
+
     // This optimization spawns several temps so make sure we have a room
     if (lvaHaveManyLocals(0.75))
     {
@@ -563,6 +574,17 @@ GenTree* Compiler::impUtf16SpanComparison(StringComparisonKind kind, CORINFO_SIG
 {
     const bool isStatic  = methodFlags & CORINFO_FLG_STATIC;
     const int  argsCount = sig->numArgs + (isStatic ? 0 : 1);
+
+#ifdef TARGET_LLVM
+    // TODO-LLVM: skips the unrolling on big-endian targets; remove once the JIT supports a target byte order that
+    // differs from the host. See issue #394.
+    // NAOT-LLVM: the unrolled compares build their constants from host-order characters.
+    if (JitConfig.JitBigEndian() != 0)
+    {
+        JITDUMP("impUtf16SpanComparison: big-endian target - bail out.\n")
+        return nullptr;
+    }
+#endif // TARGET_LLVM
 
     // This optimization spawns several temps so make sure we have a room
     if (lvaHaveManyLocals(0.75))

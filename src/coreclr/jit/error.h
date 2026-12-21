@@ -191,6 +191,8 @@ extern void notYetImplemented(const char* msg, const char* file, unsigned line);
 #define NYI_X86(msg)    do { } while (0)
 #define NYI_ARM(msg)    do { } while (0)
 #define NYI_ARM64(msg)  do { } while (0)
+#define NYI_WASM32(msg)  do { } while (0)
+#define NYI_WASM64(msg) do { } while (0)
 #define NYI_LOONGARCH64(msg) do { } while (0)
 #define NYI_RISCV64(msg) do { } while (0)
 #define NYI_WASM(msg) do { } while (0)
@@ -201,6 +203,8 @@ extern void notYetImplemented(const char* msg, const char* file, unsigned line);
 #define NYI_X86(msg)    NYIRAW("NYI_X86: " msg)
 #define NYI_ARM(msg)    do { } while (0)
 #define NYI_ARM64(msg)  do { } while (0)
+#define NYI_WASM32(msg)  do { } while (0)
+#define NYI_WASM64(msg) do { } while (0)
 #define NYI_LOONGARCH64(msg) do { } while (0)
 #define NYI_RISCV64(msg) do { } while (0)
 #define NYI_WASM(msg) do { } while (0)
@@ -211,6 +215,8 @@ extern void notYetImplemented(const char* msg, const char* file, unsigned line);
 #define NYI_X86(msg)    do { } while (0)
 #define NYI_ARM(msg)    NYIRAW("NYI_ARM: " msg)
 #define NYI_ARM64(msg)  do { } while (0)
+#define NYI_WASM32(msg)  do { } while (0)
+#define NYI_WASM64(msg) do { } while (0)
 #define NYI_LOONGARCH64(msg) do { } while (0)
 #define NYI_RISCV64(msg) do { } while (0)
 #define NYI_WASM(msg) do { } while (0)
@@ -221,6 +227,31 @@ extern void notYetImplemented(const char* msg, const char* file, unsigned line);
 #define NYI_X86(msg)    do { } while (0)
 #define NYI_ARM(msg)    do { } while (0)
 #define NYI_ARM64(msg)  NYIRAW("NYI_ARM64: " msg)
+#define NYI_WASM32(msg)  do { } while (0)
+#define NYI_WASM64(msg) do { } while (0)
+#define NYI_LOONGARCH64(msg) do { } while (0)
+#define NYI_RISCV64(msg) do { } while (0)
+
+#elif defined(TARGET_LLVM64) // NAOT-LLVM: Report the JIT model in unsupported-operation diagnostics.
+
+#define NYI_AMD64(msg)  do { } while (0)
+#define NYI_X86(msg)    do { } while (0)
+#define NYI_ARM(msg)    do { } while (0)
+#define NYI_ARM64(msg)  do { } while (0)
+#define NYI_WASM32(msg)  do { } while (0)
+#define NYI_WASM64(msg) NYIRAW("NYI_LLVM64: " msg)
+#define NYI_LOONGARCH64(msg) do { } while (0)
+#define NYI_RISCV64(msg) do { } while (0)
+#define NYI_WASM(msg) do { } while (0) // NAOT-LLVM: matches the 32 bit LLVM target.
+
+#elif defined(TARGET_LLVM32) // NAOT-LLVM: Report the JIT model in unsupported-operation diagnostics.
+
+#define NYI_AMD64(msg)  do { } while (0)
+#define NYI_X86(msg)    do { } while (0)
+#define NYI_ARM(msg)    do { } while (0)
+#define NYI_ARM64(msg)  do { } while (0)
+#define NYI_WASM32(msg) NYIRAW("NYI_LLVM32: " msg)
+#define NYI_WASM64(msg) do { } while (0)
 #define NYI_LOONGARCH64(msg) do { } while (0)
 #define NYI_RISCV64(msg) do { } while (0)
 #define NYI_WASM(msg) do { } while (0)
@@ -230,6 +261,8 @@ extern void notYetImplemented(const char* msg, const char* file, unsigned line);
 #define NYI_X86(msg)    do { } while (0)
 #define NYI_ARM(msg)    do { } while (0)
 #define NYI_ARM64(msg)  do { } while (0)
+#define NYI_WASM32(msg) do { } while (0)
+#define NYI_WASM64(msg) do { } while (0)
 #define NYI_LOONGARCH64(msg) NYIRAW("NYI_LOONGARCH64: " msg)
 #define NYI_RISCV64(msg) do { } while (0)
 #define NYI_WASM(msg) do { } while (0)
@@ -255,7 +288,7 @@ extern void notYetImplemented(const char* msg, const char* file, unsigned line);
 
 #else
 
-#error "Unknown platform, not x86, ARM, LOONGARCH64, AMD64, or RISCV64?"
+#error "Unknown platform, not x86, ARM, WASM32, WASM64, LOONGARCH64, AMD64, or RISCV64?"
 
 #endif
 

@@ -170,17 +170,36 @@ extern "C" {
 }
 static const uint32_t INVALIDGCVALUE = 0xcccccccd;
 
+#ifdef TARGET_LLVM
+#include "Llvm/WriteBarrier.inl" // NAOT-LLVM
+#endif
+
 FORCEINLINE void InlineWriteBarrier(void * dst, void * ref)
 {
     ASSERT(((uint8_t*)dst >= g_lowest_address) && ((uint8_t*)dst < g_highest_address))
+
+#ifdef TARGET_LLVM
+    LlvmWriteWatchBarrier(dst); // NAOT-LLVM
+#endif
 
     if (((uint8_t*)ref >= g_ephemeral_low) && ((uint8_t*)ref < g_ephemeral_high))
     {
         // volatile is used here to prevent fetch of g_card_table from being reordered
         // with g_lowest/highest_address check above. See comment in code:gc_heap::grow_brick_card_tables.
-        uint8_t* pCardByte = (uint8_t *)VolatileLoadWithoutBarrier(&g_card_table) + ((size_t)dst >> LOG2_CLUMP_SIZE);
+        size_t cardByte = (size_t)dst >> LOG2_CLUMP_SIZE;
+#if BIGENDIAN
+        // TODO-LLVM: swaps the card byte within its word; remove once the GC and MethodTable layout support big-endian
+        // targets. See issue #396.
+        // NAOT-LLVM: the GC reads the card table as uint32_t words with the first card in bit 0, so a
+        // big-endian target keeps the card bytes of each word in reverse order.
+        cardByte ^= sizeof(uint32_t) - 1;
+#endif
+        uint8_t* pCardByte = (uint8_t *)VolatileLoadWithoutBarrier(&g_card_table) + cardByte;
         if (*pCardByte != 0xFF)
             *pCardByte = 0xFF;
+#if defined(TARGET_LLVM) && !defined(TARGET_WASM)
+        LlvmCardBundleBarrier(dst); // NAOT-LLVM
+#endif
     }
 }
 
@@ -281,6 +300,9 @@ FORCEINLINE void InlinedBulkWriteBarrier(void* pMemStart, size_t cbMemSize)
 #ifdef FEATURE_USE_SOFTWARE_WRITE_WATCH_FOR_GC_HEAP
     if (g_sw_ww_enabled_for_gc_heap)
     {
+#ifdef FEATURE_WASM_MANAGED_THREADS
+        LlvmWriteWatchFence(); // NAOT-LLVM
+#endif
         SoftwareWriteWatchSetDirtyRegion(pMemStart, cbMemSize);
     }
 #endif // FEATURE_USE_SOFTWARE_WRITE_WATCH_FOR_GC_HEAP
@@ -296,6 +318,14 @@ FORCEINLINE void InlinedBulkWriteBarrier(void* pMemStart, size_t cbMemSize)
     size_t endAddress = startAddress + cbMemSize;
     size_t startingClump = startAddress >> LOG2_CLUMP_SIZE;
     size_t endingClump = (endAddress + CLUMP_SIZE - 1) >> LOG2_CLUMP_SIZE;
+#if BIGENDIAN
+    // TODO-LLVM: marks whole card words; remove once the GC and MethodTable layout support big-endian targets. See
+    // issue #396.
+    // NAOT-LLVM: the card bytes of each uint32_t word are in reverse order (see InlineWriteBarrier), so mark
+    // whole words.
+    startingClump &= ~(sizeof(uint32_t) - 1);
+    endingClump = (endingClump + sizeof(uint32_t) - 1) & ~(sizeof(uint32_t) - 1);
+#endif
 
     // calculate the number of clumps to mark (round_up(end) - start)
     size_t clumpCount = endingClump - startingClump;

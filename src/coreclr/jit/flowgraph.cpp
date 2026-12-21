@@ -3,6 +3,10 @@
 
 #include "jitpch.h"
 
+#ifdef TARGET_LLVM
+#include "llvm.h"
+#endif // TARGET_LLVM
+
 #ifdef _MSC_VER
 #pragma hdrstop
 #endif
@@ -336,6 +340,13 @@ BasicBlock* Compiler::fgCreateGCPoll(GCPollType pollType, BasicBlock* block)
         //
         // Here we introduce the read really late after all major optimizations are done, and the location
         // is formally unknown, so noone could optimize the load, thus no special flags are needed.
+#ifdef TARGET_LLVM
+        // NAOT-LLVM: LLVM optimizes the code after us and could hoist the load out of a loop.
+        if (JitConfig.JitGcPollLoops() != 0)
+        {
+            value->gtFlags |= GTF_IND_VOLATILE;
+        }
+#endif // TARGET_LLVM
 
         // Compare for equal to zero
         GenTree* trapRelop = gtNewOperNode(GT_EQ, TYP_INT, value, gtNewIconNode(0, TYP_INT));
@@ -867,6 +878,7 @@ void Compiler::fgSetPreferredInitCctor()
 //
 GenTreeCall* Compiler::fgGetSharedCCtor(CORINFO_CLASS_HANDLE cls)
 {
+#if !defined(TARGET_LLVM)
 #if defined(TARGET_WASMARCH)
     // CoreCLR Wasm does not support dynamically created helpers.
     if (!IsNativeAot())
@@ -874,6 +886,7 @@ GenTreeCall* Compiler::fgGetSharedCCtor(CORINFO_CLASS_HANDLE cls)
         return fgGetStaticsCCtorHelper(cls, CORINFO_HELP_INITCLASS);
     }
 #endif
+#endif // !TARGET_LLVM
 
 #ifdef FEATURE_READYTORUN
     if (IsAot())
@@ -1879,6 +1892,7 @@ void Compiler::fgAddReversePInvokeEnterExit()
     LclVarDsc* varDsc = lvaGetDesc(lvaReversePInvokeFrameVar);
     lvaSetStruct(lvaReversePInvokeFrameVar, typGetBlkLayout(eeGetEEInfo()->sizeOfReversePInvokeFrame), false);
 
+#ifndef TARGET_LLVM // WASM RPI helpers have special ABI and are inserted in lowering.
     // Add enter pinvoke exit callout at the start of prolog
 
     GenTree* pInvokeFrameVar = gtNewLclVarAddrNode(lvaReversePInvokeFrameVar);
@@ -1941,6 +1955,7 @@ void Compiler::fgAddReversePInvokeEnterExit()
         printf("\n");
     }
 #endif
+#endif // !TARGET_LLVM
 }
 
 //------------------------------------------------------------------------
@@ -2531,6 +2546,10 @@ PhaseStatus Compiler::fgAddInternal()
 
     // Merge return points if required or beneficial
     MergedReturns merger(this);
+
+#ifdef TARGET_LLVM
+    m_llvm->AddUnhandledExceptionHandler();
+#endif // TARGET_LLVM
 
     // Add the synchronized method enter/exit calls and try/finally protection. Note
     // that this must happen before the one BBJ_RETURN block is created below, so the
@@ -3767,6 +3786,7 @@ void Compiler::fgCreateThrowHelperBlock(AddCodeDsc* add)
     newBlk->SetFlags(BBF_IMPORTED | BBF_DONT_REMOVE);
 }
 
+#ifndef TARGET_LLVM
 //------------------------------------------------------------------------
 // fgCreateThrowHelperBlockCode: create the code for throw helper blocks
 //
@@ -3848,6 +3868,7 @@ void Compiler::fgCreateThrowHelperBlockCode(AddCodeDsc* add)
         m_pLowering->LowerRange(block, blockRange);
     }
 }
+#endif
 
 //------------------------------------------------------------------------
 // fgGetExcptnTarget: finds the block to jump to that will throw a given kind of exception

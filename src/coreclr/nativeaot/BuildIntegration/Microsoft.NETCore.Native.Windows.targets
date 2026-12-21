@@ -32,7 +32,19 @@ The .NET Foundation licenses this file to you under the MIT license.
     <LinkerSubsystem Condition="'$(OutputType)' == 'Exe' and '$(LinkerSubsystem)' == ''">CONSOLE</LinkerSubsystem>
     <EventPipeName>eventpipe-disabled</EventPipeName>
     <EventPipeName Condition="'$(EventSourceSupport)' == 'true'">eventpipe-enabled</EventPipeName>
+    <!-- NAOT-LLVM: the EventPipe bridge must use the runtime's Thread and MethodTable layouts. -->
+    <EventPipeName Condition="'$(EventSourceSupport)' == 'true' and '$(_IlcNativeLlvm)' == 'true'">eventpipe-enabled.Llvm</EventPipeName>
     <IlcDefaultStackSize Condition="'$(IlcDefaultStackSize)' == ''">1572864</IlcDefaultStackSize>
+  </PropertyGroup>
+
+  <!-- NAOT-LLVM: link the LLVM flavor of the runtime libraries; there is no RyuJIT-specific managed code section to merge. -->
+  <PropertyGroup Condition="'$(_IlcNativeLlvm)' == 'true'">
+    <FullRuntimeName>Runtime.Llvm</FullRuntimeName>
+    <FullRuntimeName Condition="'$(ServerGarbageCollection)' == 'true' or '$(IlcLinkServerGC)' == 'true'">Runtime.Llvm.ServerGC</FullRuntimeName>
+    <BootstrapperName>bootstrapper.Llvm</BootstrapperName>
+    <BootstrapperName Condition="'$(NativeLib)' != '' or '$(CustomNativeMain)' == 'true'">bootstrapperdll.Llvm</BootstrapperName>
+    <StandaloneGCSupportName>standalonegc-disabled.Llvm</StandaloneGCSupportName>
+    <IlcMergeSections Condition="'$(IlcMergeSections)' == ''">false</IlcMergeSections>
   </PropertyGroup>
 
   <!-- Ensure that runtime-specific paths have already been set -->
@@ -43,7 +55,10 @@ The .NET Foundation licenses this file to you under the MIT license.
       <NativeLibrary Include="$(IlcSdkPath)$(BootstrapperName)$(ObjectSuffix)" />
       <NativeLibrary Include="$(IlcSdkPath)$(FullRuntimeName)$(LibrarySuffix)" />
       <NativeLibrary Include="$(IlcSdkPath)$(EventPipeName)$(LibrarySuffix)" />
-      <NativeLibrary Condition="('$(_targetArchitecture)' == 'x64' or '$(_targetArchitecture)' == 'arm64')" Include="$(IlcSdkPath)$(VxSortSupportName)$(LibrarySuffix)" />
+      <NativeLibrary Condition="('$(_targetArchitecture)' == 'x64' or '$(_targetArchitecture)' == 'arm64') and '$(_IlcNativeLlvm)' != 'true'" Include="$(IlcSdkPath)$(VxSortSupportName)$(LibrarySuffix)" />
+      <NativeLibrary Condition="'$(_IlcNativeLlvm)' == 'true' and '$(IlcLlvmExceptionHandlingModel)' == 'emulated'" Include="$(IlcSdkPath)EmulatedExceptionHandling$(LibrarySuffix)" />
+      <!-- NAOT-LLVM: SEH uses a separate exception transport from the emulated model. -->
+      <NativeLibrary Condition="'$(_IlcNativeLlvm)' == 'true' and '$(IlcLlvmExceptionHandlingModel)' == 'native'" Include="$(IlcSdkPath)NativeExceptionHandling$(LibrarySuffix)" />
       <NativeLibrary Condition="'$(IlcMultiModule)' == 'true'" Include="$(SharedLibrary)" />
       <NativeLibrary Include="$(IlcSdkPath)$(StandaloneGCSupportName)$(LibrarySuffix)" />
       <NativeLibrary Include="$(IlcSdkPath)aotminipal$(LibFileExt)" />
@@ -91,7 +106,8 @@ The .NET Foundation licenses this file to you under the MIT license.
     </ItemGroup>
 
     <ItemGroup>
-      <LinkerArg Condition="$(IlcMultiModule) != 'true' and $(EnableSourceLink) == 'true' and $(NativeDebugSymbols) == 'true'" Include="/SOURCELINK:&quot;$(NativeIntermediateOutputPath)%(ManagedBinary.Filename).sourcelink&quot;" />
+      <!-- NAOT-LLVM: lld-link has no source link support. -->
+      <LinkerArg Condition="$(IlcMultiModule) != 'true' and $(EnableSourceLink) == 'true' and $(NativeDebugSymbols) == 'true' and '$(_IlcNativeLlvmLto)' != 'true'" Include="/SOURCELINK:&quot;$(NativeIntermediateOutputPath)%(ManagedBinary.Filename).sourcelink&quot;" />
       <LinkerArg Condition="'$(NativeLib)' == 'Shared'" Include="/DLL" />
       <LinkerArg Include="@(NativeLibrary->'&quot;%(Identity)&quot;')" />
       <LinkerArg Include="@(SdkNativeLibrary->'&quot;%(Identity)&quot;')" />
@@ -123,7 +139,10 @@ The .NET Foundation licenses this file to you under the MIT license.
 
     <ItemGroup Condition="'$(Configuration)' != 'Debug'">
       <LinkerArg Include="/OPT:REF" Shim="true" />
-      <LinkerArg Include="/OPT:ICF" Shim="true" />
+      <!-- NAOT-LLVM: link-time optimization puts each function in a section of its own, which the linker could then fold into
+           another one, so that two methods have one address (lld-link folds by default). That is what "IlcFoldIdenticalMethodBodies" asks for. -->
+      <LinkerArg Include="/OPT:ICF" Shim="true" Condition="'$(_IlcNativeLlvmLto)' != 'true' or '$(IlcFoldIdenticalMethodBodies)' == 'true'" />
+      <LinkerArg Include="/OPT:NOICF" Shim="true" Condition="'$(_IlcNativeLlvmLto)' == 'true' and '$(IlcFoldIdenticalMethodBodies)' != 'true'" />
     </ItemGroup>
 
     <PropertyGroup Condition="'$(IlcUseEnvironmentalTools)' != 'true'">

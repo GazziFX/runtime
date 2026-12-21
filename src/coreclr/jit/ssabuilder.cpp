@@ -42,6 +42,8 @@ PhaseStatus Compiler::fgSsaBuild()
 //
 void Compiler::fgResetForSsa(bool deepClean)
 {
+    m_blockToEHPreds = nullptr;
+
     JITDUMP("Removing %s\n", deepClean ? "all SSA artifacts" : "PHI functions");
 
     if (deepClean)
@@ -107,6 +109,19 @@ void Compiler::fgResetForSsa(bool deepClean)
                     tree->ClearVN();
                 }
             }
+
+#if defined(TARGET_LLVM)
+            if (blk->IsLIR())
+            {
+                for (GenTree* tree : LIR::AsRange(blk))
+                {
+                    if (tree->IsLocal() || tree->OperIs(GT_LCL_ADDR))
+                    {
+                        tree->AsLclVarCommon()->SetSsaNum(SsaConfig::RESERVED_SSA_NUM);
+                    }
+                }
+            }
+#endif
         }
     }
 }
@@ -269,6 +284,17 @@ void SsaBuilder::AddNewPhiArg(Compiler*   comp,
     // will be first in linear order as well.
     phi->gtUses = new (comp, CMK_ASTNode) GenTreePhi::Use(phiArg, phi->gtUses);
 
+#if defined(TARGET_LLVM)
+    if (block->IsLIR())
+    {
+        // TODO: multiple phis in one block
+        LIR::Range& lirRange  = LIR::AsRange(block);
+        GenTree*    firstNode = lirRange.FirstNode();
+        lirRange.InsertBefore(firstNode, phiArg);
+        comp->lvaGetDesc(lclNum)->GetPerSsaData(ssaNum)->AddPhiUse(block); // NAOT-LLVM: count the use, like below.
+        return;
+    }
+#endif
     GenTree* head = stmt->GetTreeList();
     assert(head->OperIs(GT_PHI, GT_PHI_ARG));
     stmt->SetTreeList(phiArg);
@@ -377,6 +403,13 @@ void SsaBuilder::InsertPhiFunctions()
                 }
 
                 // Check if we've already inserted a phi node.
+#ifdef TARGET_LLVM
+                if (bbInDomFront->IsLIR())
+                {
+                    InsertPhiLIR(bbInDomFront, lclNum);
+                }
+                else
+#endif // TARGET_LLVM
                 if (GetPhiNode(bbInDomFront, lclNum) == nullptr)
                 {
                     // We have a variable i that is defined in block j and live at l, and l belongs to dom frontier of
@@ -565,8 +598,14 @@ void SsaBuilder::RenamePushLocalMemoryDef(GenTree* defNode, BasicBlock* block)
 //
 void SsaBuilder::RenamePushMemoryDef(GenTree* defNode, BasicBlock* block)
 {
-    assert(!defNode->OperIsAnyLocal());
+#ifdef TARGET_LLVM
+    if (!HasMemorySsa(block))
+    {
+        return;
+    }
+#endif // TARGET_LLVM
 
+    // Figure out if "defNode" may make a new GC heap state (if we care for this block).
     if (((block->bbMemoryHavoc & memoryKindSet(GcHeap)) != 0) || !m_compiler->ehBlockHasExnFlowDsc(block))
     {
         return;
@@ -673,6 +712,13 @@ void SsaBuilder::AddDefToEHSuccessorPhis(BasicBlock* block, unsigned lclNum, uns
 #ifdef DEBUG
         bool phiFound = false;
 #endif
+#ifdef TARGET_LLVM
+        if (succ->IsLIR())
+        {
+            INDEBUG(phiFound =) AddDefToEHSuccessorPhiLIR(block, succ, lclNum, ssaNum);
+        }
+        else
+#endif // TARGET_LLVM
         // A prefix of blocks statements will be SSA definitions.  Search those for "lclNum".
         for (Statement* const stmt : succ->Statements())
         {
@@ -785,6 +831,14 @@ void SsaBuilder::AddMemoryDefToEHSuccessorPhis(MemoryKind memoryKind, BasicBlock
 //
 void SsaBuilder::BlockRenameVariables(BasicBlock* block)
 {
+#ifdef TARGET_LLVM
+    if (block->IsLIR())
+    {
+        BlockRenameVariablesLIR(block);
+        return;
+    }
+#endif // TARGET_LLVM
+
     // First handle the incoming memory states.
     for (MemoryKind memoryKind : allMemoryKinds())
     {
@@ -884,6 +938,13 @@ void SsaBuilder::BlockRenameVariables(BasicBlock* block)
 void SsaBuilder::AddPhiArgsToSuccessors(BasicBlock* block)
 {
     block->VisitAllSuccs(m_compiler, [this, block](BasicBlock* succ) {
+#ifdef TARGET_LLVM
+        if (block->IsLIR())
+        {
+            AddPhiArgsToSuccessorLIR(block, succ);
+        }
+        else
+#endif // TARGET_LLVM
         // Walk the statements for phi nodes.
         for (Statement* const stmt : succ->Statements())
         {
@@ -905,6 +966,13 @@ void SsaBuilder::AddPhiArgsToSuccessors(BasicBlock* block)
         // Now handle memory.
         for (MemoryKind memoryKind : allMemoryKinds())
         {
+#ifdef TARGET_LLVM
+            if (!HasMemorySsa(block))
+            {
+                break;
+            }
+#endif // TARGET_LLVM
+
             BasicBlock::MemoryPhiArg*& succMemoryPhi = succ->bbMemorySsaPhiFunc[memoryKind];
             if (succMemoryPhi != nullptr)
             {
@@ -915,9 +983,11 @@ void SsaBuilder::AddPhiArgsToSuccessors(BasicBlock* block)
                     // between GcHeap and ByrefExposed.
                     assert(memoryKind > ByrefExposed);
                     assert(block->bbMemorySsaNumOut[memoryKind] == block->bbMemorySsaNumOut[ByrefExposed]);
+#if !defined(TARGET_LLVM)
                     assert((succ->bbMemorySsaPhiFunc[ByrefExposed] == succMemoryPhi) ||
                            (succ->bbMemorySsaPhiFunc[ByrefExposed]->m_nextArg ==
                             (succMemoryPhi == BasicBlock::EmptyMemoryPhiDef ? nullptr : succMemoryPhi)));
+#endif // TARGET_LLVM
                     succMemoryPhi = succ->bbMemorySsaPhiFunc[ByrefExposed];
 
                     continue;
@@ -1054,6 +1124,13 @@ void SsaBuilder::AddPhiArgsToNewlyEnteredHandler(BasicBlock* predEnterBlock,
     // Now handle memory.
     for (MemoryKind memoryKind : allMemoryKinds())
     {
+#ifdef TARGET_LLVM
+        if (!HasMemorySsa(handlerStart))
+        {
+            break;
+        }
+#endif // TARGET_LLVM
+
         BasicBlock::MemoryPhiArg*& handlerMemoryPhi = handlerStart->bbMemorySsaPhiFunc[memoryKind];
         if (handlerMemoryPhi != nullptr)
         {
@@ -1222,7 +1299,16 @@ void SsaBuilder::Build()
     JITDUMP("*************** In SsaBuilder::Build()\n");
 
     // Compute liveness on the graph.
-    m_compiler->fgSsaLiveness();
+#ifdef TARGET_LLVM
+    if (m_compiler->fgNodeThreading == NodeThreading::LIR)
+    {
+        m_compiler->fgSsaLivenessLIR();
+    }
+    else
+#endif // TARGET_LLVM
+    {
+        m_compiler->fgSsaLiveness();
+    }
     EndPhase(PHASE_BUILD_SSA_LIVENESS);
 
     m_compiler->optRemoveRedundantZeroInits();
@@ -1231,7 +1317,11 @@ void SsaBuilder::Build()
     // Mark all variables that will be tracked by SSA
     for (unsigned lclNum = 0; lclNum < m_compiler->lvaCount; lclNum++)
     {
-        m_compiler->lvaTable[lclNum].lvInSsa = m_compiler->lvaGetDesc(lclNum)->lvTracked;
+        m_compiler->lvaTable[lclNum].lvInSsa = m_compiler->lvaGetDesc(lclNum)->lvTracked
+#ifdef TARGET_LLVM
+                                                && !m_compiler->lvaGetDesc(lclNum)->lvHasLocalAddr
+#endif
+        ;
     }
 
     // Insert phi functions.

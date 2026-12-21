@@ -103,4 +103,16 @@
     <Compile Include="..\ILCompiler.ReadyToRun\Compiler\PettisHansenSort\PettisHansen.cs" Link="Compiler\PettisHansenSort\PettisHansen.cs" />
     <Compile Include="..\ILCompiler.ReadyToRun\Compiler\FileLayoutOptimizer.cs" Link="Compiler\FileLayoutOptimizer.cs" />
   </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="JitInterface\CorInfoImpl.Llvm.cs" />
+    <!-- NAOT-LLVM: Share the C ABI classifier between JIT calls and compiler-generated stubs. -->
+    <Compile Include="JitInterface\LlvmNativeAbi.cs" />
+    <Compile Include="JitInterface\LlvmStructClassifiers.cs" />
+    <Compile Include="JitInterface\CorInfoImpl.Llvm.DebugInfo.cs" />
+    <Compile Include="..\..\Common\JitInterface\JitEEApi.Shared.cspp">
+      <Link>JitInterface\JitEEApi.Shared.cspp</Link>
+    </Compile>
+  </ItemGroup>
+
 </Project>

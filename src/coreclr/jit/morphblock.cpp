@@ -760,7 +760,8 @@ void MorphCopyBlockHelper::MorphStructCases()
         requiresCopyBlock = true;
     }
 
-#if defined(TARGET_ARM)
+    // NAOT-LLVM: Field-wise copies lose the unaligned prefix on strict-alignment targets.
+#if defined(TARGET_ARM) || defined(TARGET_LLVM)
     if (m_store->OperIsIndir() && m_store->AsIndir()->IsUnaligned())
     {
         JITDUMP(" store is unaligned");

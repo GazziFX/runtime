@@ -112,6 +112,10 @@ public:
     // can be split out over register and stack, giving
     // multiple register segments and a struct segment.
     unsigned NumSegments = 0;
+#if TARGET_LLVM
+    bool IsPointer = false;
+    var_types ArgType = TYP_UNDEF;
+#endif
 
     ABIPassingInformation()
     {
@@ -331,16 +335,38 @@ public:
                                    WellKnownArg wellKnownParam);
 };
 
+#if defined(TARGET_LLVM)
+// NAOT-LLVM: the classifier of the LLVM targets (WebAssembly and native), see "targetllvm.cpp".
+class LlvmClassifier
+{
+    const ClassifierInfo& m_info;
+    unsigned              m_stackArgSize = 0;
+
+public:
+    LlvmClassifier(const ClassifierInfo& info);
+
+    unsigned StackSize()
+    {
+        return m_stackArgSize;
+    }
+
+    ABIPassingInformation Classify(Compiler*    comp,
+                                   var_types    type,
+                                   ClassLayout* structLayout,
+                                   WellKnownArg wellKnownParam);
+};
+#else // !TARGET_LLVM
 class WasmClassifier
 {
     unsigned m_localIndex = 0;
+    unsigned m_stackArgSize = 0;
 
 public:
     WasmClassifier(const ClassifierInfo& info);
 
     unsigned StackSize()
     {
-        return 0;
+        return m_stackArgSize;
     }
 
     static var_types ToJitType(CorInfoWasmType wasmType);
@@ -350,6 +376,7 @@ public:
                                    ClassLayout* structLayout,
                                    WellKnownArg wellKnownParam);
 };
+#endif // !TARGET_LLVM
 
 #if defined(TARGET_X86)
 typedef X86Classifier PlatformClassifier;
@@ -365,6 +392,8 @@ typedef Arm32Classifier PlatformClassifier;
 typedef RiscV64Classifier PlatformClassifier;
 #elif defined(TARGET_LOONGARCH64)
 typedef LoongArch64Classifier PlatformClassifier;
+#elif defined(TARGET_LLVM)
+typedef LlvmClassifier PlatformClassifier;
 #elif defined(TARGET_WASMARCH)
 typedef WasmClassifier PlatformClassifier;
 #endif

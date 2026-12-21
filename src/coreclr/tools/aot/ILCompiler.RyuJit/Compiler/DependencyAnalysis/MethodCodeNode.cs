@@ -5,7 +5,6 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Text;
-
 using Internal.IL;
 using Internal.Text;
 using Internal.TypeSystem;
@@ -15,8 +14,23 @@ using ILCompiler.DependencyAnalysisFramework;
 
 namespace ILCompiler.DependencyAnalysis
 {
+    public interface IMethodCodeNode : IMethodNode, ISymbolDefinitionNode
+    {
+        void InitializeFuncletKinds(FuncletKind[] funcletKinds);
+        void SetCode(ObjectNode.ObjectData data);
+        void InitializeFrameInfos(FrameInfo[] frameInfos);
+        void InitializeDebugEHClauseInfos(DebugEHClauseInfo[] debugEhClauseInfos);
+        void InitializeGCInfo(byte[] gcInfo);
+        void InitializeEHInfo(ObjectNode.ObjectData ehInfo);
+        void InitializeDebugInfo(MethodDebugInformation debugInfo);
+        void InitializeLocalTypes(TypeDesc[] localTypes);
+        void InitializeDebugLocInfos(DebugLocInfo[] debugLocInfos);
+        void InitializeDebugVarInfos(DebugVarInfo[] debugVarInfos);
+        void InitializeNonRelocationDependencies(DependencyNodeCore<NodeFactory>.DependencyList additionalDependencies);
+    }
+
     [DebuggerTypeProxy(typeof(MethodCodeNodeDebugView))]
-    public class MethodCodeNode : ObjectNode, IMethodBodyNode, INodeWithCodeInfo, INodeWithDebugInfo, INodeWithFunclets, ISpecialUnboxThunkNode, IMethodCodeNodeWithTypeSignature
+    public class MethodCodeNode : ObjectNode, IMethodCodeNode, IMethodBodyNode, INodeWithCodeInfo, INodeWithDebugInfo, INodeWithFunclets, ISpecialUnboxThunkNode, IMethodCodeNodeWithTypeSignature
     {
         private MethodDesc _method;
         private ObjectData _methodCode;

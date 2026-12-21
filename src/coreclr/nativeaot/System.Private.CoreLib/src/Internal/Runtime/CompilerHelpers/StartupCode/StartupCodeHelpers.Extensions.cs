@@ -14,6 +14,20 @@ namespace Internal.Runtime.CompilerHelpers
 {
     internal partial class StartupCodeHelpers
     {
+#if TARGET_LLVM
+        // NAOT-LLVM: native and WASM targets share the dispatch pool for low-memory exceptions.
+        static partial void InitializeMainThreadExceptionDispatch()
+        {
+            System.Runtime.EH.InitializeThread();
+            RuntimeExceptionHelpers.InitializeThread();
+
+            // The first-chance exception callback runs the static constructor of "AppContext" if it has not run
+            // yet, which allocates. Run it now so that the first exception does not have to.
+            // Reading a switch (the result is irrelevant) touches its statics.
+            AppContext.TryGetSwitch("System.Runtime.NativeAotLlvm.EagerInit", out _);
+        }
+#endif
+
         /// <summary>
         /// Return the registered logical modules; optionally copy them into an array.
         /// </summary>
@@ -32,6 +46,14 @@ namespace Internal.Runtime.CompilerHelpers
 
         internal static unsafe void InitializeCommandLineArgs(int argc, sbyte** argv)
         {
+// TODO-LLVM: JSPI suspension of the main thread is hooked into the shared wait code; remove once the shared sources have a platform hook for suspendable browser waits. See issue #414.
+#if TARGET_BROWSER
+            // NAOT-LLVM: The waits of Main can suspend the "main" export (WasmJspi.Browser.cs).
+            if (WasmJspi.IsSupported)
+            {
+                WasmJspi.OnMainStarting();
+            }
+#endif
             string[] args = new string[argc];
             for (int i = 0; i < argc; ++i)
             {
@@ -74,6 +96,14 @@ namespace Internal.Runtime.CompilerHelpers
                 ReachabilityInstrumentationSupport.Shutdown();
             }
 
+// TODO-LLVM: JSPI suspension of the main thread is hooked into the shared wait code; remove once the shared sources have a platform hook for suspendable browser waits. See issue #414.
+#if TARGET_BROWSER
+            // NAOT-LLVM: See InitializeCommandLineArgs.
+            if (WasmJspi.IsSupported)
+            {
+                WasmJspi.OnMainEnded();
+            }
+#endif
             return exitCode;
         }
 

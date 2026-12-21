@@ -303,6 +303,8 @@ if (CLR_CMAKE_TARGET_ARCH_ARM64 OR CLR_CMAKE_TARGET_ARCH_AMD64)
   )
 endif (CLR_CMAKE_TARGET_ARCH_ARM64 OR CLR_CMAKE_TARGET_ARCH_AMD64)
 
+# NAOT-LLVM: native LLVM uses its own managed stack.
+include(Llvm/sources.cmake)
 if(NOT FEATURE_PORTABLE_HELPERS)
   list(APPEND RUNTIME_SOURCES_ARCH_ASM
     ${RUNTIME_DIR}/${ARCH_SOURCES_DIR}/AllocFast.${ASM_SUFFIX}
@@ -344,6 +346,15 @@ endif()
 
 if (NOT CLR_CMAKE_TARGET_ARCH_WASMARCH)
   add_definitions(-DFEATURE_HIJACK)
+else()
+  # NAOT-LLVM: managed code is compiled by the LLVM backend (see also "Llvm/CMakeLists.txt").
+  add_definitions(-DTARGET_LLVM)
+endif()
+
+# NAOT-LLVM: big-endian targets (such as "armeb") take the BIGENDIAN paths of the GC and the write barriers.
+# Derived from the compiler like minipal does; s390x already defines it for its host build.
+if(CMAKE_C_BYTE_ORDER STREQUAL "BIG_ENDIAN")
+  add_definitions(-DBIGENDIAN)
 endif()
 
 add_definitions(-DFEATURE_CONSERVATIVE_GC)
@@ -603,3 +614,8 @@ add_custom_command(
   COMMAND ${CMAKE_CXX_COMPILER} ${COMPILER_LANGUAGE} ${DEFINITIONS} ${PREPROCESSOR_FLAGS}
           -I"${ARCH_SOURCES_DIR}" "${ASM_OFFSETS_CSPP}" >"${CMAKE_CURRENT_BINARY_DIR}/AsmOffsets.cs"
 )
+
+# NAOT-LLVM: build the managed shadow stack runtime only for the LLVM backend.
+if(CLR_CMAKE_BUILD_LLVM_RUNTIME)
+  add_subdirectory(Llvm)
+endif()

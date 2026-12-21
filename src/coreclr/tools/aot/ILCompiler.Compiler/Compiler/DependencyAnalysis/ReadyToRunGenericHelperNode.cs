@@ -212,7 +212,7 @@ namespace ILCompiler.DependencyAnalysis
         }
 #nullable restore
 
-        private static IMethodNode GetBadSlotHelper(NodeFactory factory)
+        public static IMethodNode GetBadSlotHelper(NodeFactory factory)
         {
             return factory.MethodEntrypoint(factory.TypeSystemContext.GetHelperEntryPoint("ThrowHelpers"u8, "ThrowUnavailableType"u8));
         }

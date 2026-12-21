@@ -1,6 +1,10 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+    <!-- NAOT-LLVM: the LLVM flavor is built next to the default one and does not share its intermediate files. -->
+    <OutputPath Condition="'$(NativeAotLlvm)' == 'true'">$(OutputPath)llvm\</OutputPath>
+    <IntermediateOutputPath Condition="'$(NativeAotLlvm)' == 'true'">$(IntermediateOutputPath)llvm\</IntermediateOutputPath>
+    <DocumentationFile Condition="'$(NativeAotLlvm)' == 'true'">$(OutputPath)$(MSBuildProjectName).xml</DocumentationFile>
     <GenerateTargetFrameworkAttribute>false</GenerateTargetFrameworkAttribute>
     <TargetFramework>$(NetCoreAppToolCurrent)</TargetFramework>
   </PropertyGroup>
@@ -33,17 +37,28 @@
     <Compile Include="..\..\Runtime.Base\src\System\Runtime\DispatchResolve.cs">
       <Link>Runtime.Base\src\System\Runtime\DispatchResolve.cs</Link>
     </Compile>
-    <Compile Include="..\..\Runtime.Base\src\System\Runtime\__Finalizer.cs">
+    <!-- NAOT-LLVM: Match the finalizer selected by System.Private.CoreLib. -->
+    <Compile Include="..\..\Runtime.Base\src\System\Runtime\__Finalizer.cs" Condition="'$(TargetsSingleThreadedWasm)' != 'true'">
       <Link>Runtime.Base\src\System\Runtime\__Finalizer.cs</Link>
+    </Compile>
+    <Compile Include="..\..\Runtime.Base\src\System\Runtime\__Finalizer.SingleThreaded.cs" Condition="'$(TargetsSingleThreadedWasm)' == 'true'">
+      <Link>Runtime.Base\src\System\Runtime\__Finalizer.SingleThreaded.cs</Link>
     </Compile>
     <Compile Include="..\..\Runtime.Base\src\System\Runtime\MethodTable.Runtime.cs">
       <Link>Runtime.Base\src\System\Runtime\MethodTable.Runtime.cs</Link>
     </Compile>
-    <Compile Include="..\..\Runtime.Base\src\System\Runtime\ExceptionHandling.cs">
+    <!-- NAOT-LLVM: native LLVM shares the WebAssembly virtual unwind dispatcher and its runtime calls. -->
+    <Compile Include="..\..\Runtime.Base\src\System\Runtime\ExceptionHandling.cs" Condition="'$(TargetsLlvm)' != 'true'">
       <Link>Runtime.Base\src\System\Runtime\ExceptionHandling.cs</Link>
+    </Compile>
+    <Compile Include="..\..\Runtime.Base\src\System\Runtime\ExceptionHandling.Llvm.cs" Condition="'$(TargetsLlvm)' == 'true'">
+      <Link>Runtime.Base\src\System\Runtime\ExceptionHandling.Llvm.cs</Link>
     </Compile>
     <Compile Include="..\..\Runtime.Base\src\System\Runtime\InternalCalls.cs">
       <Link>Runtime.Base\src\System\Runtime\InternalCalls.cs</Link>
+    </Compile>
+    <Compile Include="..\..\Runtime.Base\src\System\Runtime\InternalCalls.Llvm.cs" Condition="'$(TargetsLlvm)' == 'true'">
+      <Link>Runtime.Base\src\System\Runtime\InternalCalls.Llvm.cs</Link>
     </Compile>
     <Compile Include="..\..\Runtime.Base\src\System\Runtime\RuntimeExports.cs">
       <Link>Runtime.Base\src\System\Runtime\RuntimeExports.cs</Link>
@@ -58,19 +73,16 @@
       <Link>Common\Interop\Windows\Interop.BOOL.cs</Link>
     </Compile>
   </ItemGroup>
-  <ItemGroup Condition="'$(InPlaceRuntime)' == 'true'">
-    <Compile Include="$(IntermediatesDir)\nativeaot\Runtime\AsmOffsets.cs" />
-    <ProjectReference Include="$(CoreClrProjectRoot)runtime.proj"
-                      Condition="'$(ClrRuntimeBuildSubsets)' != ''"
-                      ReferenceOutputAssembly="false"
-                      Private="false"
-                      SkipGetTargetFrameworkProperties="true"
-                      AdditionalProperties="$(ClrRuntimeBuildSubsets);$(TargetCxxLibraryProperties);Configuration=$(CoreCLRConfiguration)" />
+  <!-- NAOT-LLVM: virtual unwinding uses a feature switch and per-thread dispatch state. -->
+  <ItemGroup Condition="'$(InPlaceRuntime)' == 'true' and '$(TargetsLlvm)' == 'true'">
+    <Compile Include="..\..\System.Private.CoreLib\src\Internal\Runtime\Augments\RuntimeAugments.Llvm.cs" />
+    <Compile Include="Internal\Runtime\ThreadStatics.cs" />
+    <Compile Include="System\Threading\ThreadEntryPoint.Llvm.cs" />
+    <Compile Include="$(LibrariesProjectRoot)\System.Private.CoreLib\src\System\Diagnostics\CodeAnalysis\FeatureSwitchDefinitionAttribute.cs" />
+    <Compile Include="$(LibrariesProjectRoot)\System.Private.CoreLib\src\System\ThreadStaticAttribute.cs" />
   </ItemGroup>
-
-  <ItemGroup Condition="'$(IsGraphBuild)' == 'true'">
-    <ProjectReferenceTargets Include="GetTargetPath" Targets="Build" />
-  </ItemGroup>
+  <!-- NAOT-LLVM: Use the same runtime layout in both CoreLib projects. -->
+  <Import Project="..\..\NativeAotAsmOffsets.targets" Condition="'$(InPlaceRuntime)' == 'true'" />
   <ItemGroup>
     <Compile Include="$(CompilerCommonPath)\Internal\NativeFormat\NativeFormatReader.Primitives.cs">
       <Link>Internal\NativeFormat\NativeFormatReader.Primitives.cs</Link>
@@ -219,6 +231,8 @@
     <Compile Include="..\..\System.Private.CoreLib\src\System\Runtime\CompilerServices\AnalysisCharacteristicAttribute.cs" />
     <Compile Include="Internal\Runtime\Dispatch.cs" />
     <Compile Include="Internal\Runtime\MethodTable.Runtime.cs" />
+    <!-- NAOT-LLVM: for the ABI tests. -->
+    <Compile Include="System\Llvm\AbiTypes.cs" />
     <Compile Include="System\Runtime\CompilerServices\CastCache.cs" />
     <Compile Include="System\Runtime\CompilerServices\ClassConstructorRunner.cs" />
     <Compile Include="System\Runtime\CompilerServices\InlineArrayAttribute.cs" />

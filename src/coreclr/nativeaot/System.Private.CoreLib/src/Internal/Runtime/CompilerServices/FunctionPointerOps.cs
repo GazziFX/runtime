@@ -11,7 +11,7 @@ namespace Internal.Runtime.CompilerServices
 {
     public static class FunctionPointerOps
     {
-#if TARGET_WASMARCH
+#if TARGET_WASM && !TARGET_64BIT // NAOT-LLVM: keep in sync with "FatFunctionPointerNode" (wasm64 uses bit 1).
         private const int FatFunctionPointerOffset = 1 << 31;
 #else
         private const int FatFunctionPointerOffset = 2;

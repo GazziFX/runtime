@@ -118,7 +118,9 @@ typedef struct _EXCEPTION_RECORD EXCEPTION_RECORD, *PEXCEPTION_RECORD;
 typedef char TCHAR;
 #else
 // Avoid including tchar.h on Windows.
+#ifndef _T // NAOT-LLVM: may already be defined (as the same) by an SDK header in the LLVM runtime build.
 #define _T(s) L ## s
+#endif
 #endif // TARGET_UNIX
 
 #ifndef DACCESS_COMPILE

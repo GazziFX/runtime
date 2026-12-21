@@ -220,7 +220,10 @@ CDAC_GLOBAL_STRING(OperatingSystem, Windows)
 #error TARGET_{OS} define is not recognized by the cDAC. Update this switch and the enum values in IRuntimeInfo.cs
 #endif
 
-#if defined(TARGET_X86)
+#if defined(TARGET_LLVM)
+// NAOT-LLVM: describe the native processor even though the runtime uses an architecture-neutral frame layout.
+CDAC_GLOBAL_STRING(Architecture, LLVM_RUNTIME_ARCH)
+#elif defined(TARGET_X86)
 CDAC_GLOBAL_STRING(Architecture, x86)
 #elif defined(TARGET_AMD64)
 CDAC_GLOBAL_STRING(Architecture, x64)

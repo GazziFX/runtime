@@ -2578,6 +2578,7 @@ inline bool treeIsNonExceptGCSafePoint(GenTree* tree, Compiler* comp)
 //    IMPORTANT: A tree temporary that is the result of a LCL_VAR may still be live across a safepoint even if the local
 //    is dead at that safepoint from a liveness perspective. fgWasmSpillRefs handles these cases by checking the list of
 //    candidates generated from this pass and giving a temporary a gc-visible home if necessary.
+#ifndef TARGET_LLVM // NAOT-LLVM: native register tracking is not used by LLVM.
 PhaseStatus Compiler::fgWasmFindGCRefCandidates()
 {
 #define DISP_SAFEPOINT(msg, block, tree, liveInto)                                                                     \
@@ -3398,6 +3399,7 @@ void Compiler::fgDumpWasmControlFlowDot()
 //    Codegen will set the control variable in all BBJ_EHCATCHRET blocks. To do this we give each
 //    continuation block a method-wide unique index that is dense for the try that will ultimately
 //    branch to the continuation.
+#endif
 //
 //    Later, during Wasm codegen, we will replace the `if (except)` conditional branch with
 //    a Wasm `try_table` that branches to the dispatch block on exception. Thus after invoking
@@ -3878,6 +3880,7 @@ void Compiler::fgWasmEhTransformTry(ArrayStack<BasicBlock*>* catchRetBlocks,
 //   fgWasmVirtualIP phase inserts its per-block Virtual IP store ahead of the
 //   samplepoint, giving the cooperative stack walk a correct Virtual IP.
 //
+#ifndef TARGET_LLVM // NAOT-LLVM: native register tracking is not used by LLVM.
 PhaseStatus Compiler::fgWasmProfInstrument()
 {
     // Codegen only supports single-threaded wasm today; the shared runtime skip
@@ -4837,3 +4840,4 @@ PhaseStatus Compiler::fgWasmVirtualIP()
 
     return updatesAdded == 0 ? PhaseStatus::MODIFIED_NOTHING : PhaseStatus::MODIFIED_EVERYTHING;
 }
+#endif

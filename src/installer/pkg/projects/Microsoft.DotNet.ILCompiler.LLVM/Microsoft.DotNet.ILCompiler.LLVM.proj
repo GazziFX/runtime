@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.Build.NoTargets">
+  <PropertyGroup>
+    <PackageDescription>NativeAOT LLVM build integration</PackageDescription>
+    <NoWarn>$(NoWarn);NU5129</NoWarn>
+    <IncludeBuildOutput>false</IncludeBuildOutput>
+    <TargetsForTfmSpecificContentInPackage>$(TargetsForTfmSpecificContentInPackage);AddLlvmBuildFiles</TargetsForTfmSpecificContentInPackage>
+  </PropertyGroup>
+  <Target Name="AddLlvmBuildFiles">
+    <ItemGroup>
+      <TfmSpecificPackageFile Include="$(CoreCLRBuildIntegrationDir)*" Exclude="$(CoreCLRBuildIntegrationDir)*.pdb" PackagePath="build/" />
+      <TfmSpecificPackageFile Include="$(CoreCLRILCompilerDir)netstandard\*" PackagePath="tools/netstandard/" />
+    </ItemGroup>
+  </Target>
+</Project>

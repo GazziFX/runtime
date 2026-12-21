@@ -1172,6 +1172,8 @@ inline bool isRegParamType(var_types type)
 {
 #if defined(TARGET_X86)
     return (type <= TYP_INT || type == TYP_REF || type == TYP_BYREF);
+#elif defined(TARGET_LLVM)
+    return false;
 #else  // !TARGET_X86
     return true;
 #endif // !TARGET_X86
@@ -2693,6 +2695,7 @@ inline int Compiler::lvaCachedGenericContextArgOffset()
     return lvaCachedGenericContextArgOffs;
 }
 
+#ifndef TARGET_LLVM
 //------------------------------------------------------------------------
 // lvaFrameAddress: Determine the stack frame offset of the given variable,
 // and how to generate an address to that stack frame.
@@ -2908,6 +2911,7 @@ inline
 
     return varOffset;
 }
+#endif
 
 inline bool Compiler::lvaIsParameter(unsigned varNum)
 {

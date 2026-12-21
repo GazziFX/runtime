@@ -164,6 +164,9 @@ namespace Internal.TypeSystem
                         return MethodSignatureFlags.UnmanagedCallingConventionStdCall;
                     case PInvokeAttributes.CallingConventionThisCall:
                         return MethodSignatureFlags.UnmanagedCallingConventionThisCall;
+                    // NAOT-LLVM: Match DllImport FastCall to the same convention as calli.
+                    case PInvokeAttributes.CallingConventionFastCall:
+                        return MethodSignatureFlags.UnmanagedCallingConventionFastCall;
                     case PInvokeAttributes.CallingConventionWinApi: // Platform default
                     case PInvokeAttributes.None:
                         return MethodSignatureFlags.None;
@@ -186,6 +189,10 @@ namespace Internal.TypeSystem
                         break;
                     case MethodSignatureFlags.UnmanagedCallingConventionThisCall:
                         _attributes |= PInvokeAttributes.CallingConventionThisCall;
+                        break;
+                    // NAOT-LLVM: Retain fastcall when generating native signatures.
+                    case MethodSignatureFlags.UnmanagedCallingConventionFastCall:
+                        _attributes |= PInvokeAttributes.CallingConventionFastCall;
                         break;
                     default:
                         System.Diagnostics.Debug.Fail("Unexpected Unmanaged Calling Convention.");

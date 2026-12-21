@@ -20,6 +20,9 @@ XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
 #include "emit.h"
 #include "jitstd/algorithm.h"
 #include "patchpointinfo.h"
+#ifdef TARGET_LLVM
+#include "llvm.h" // NAOT-LLVM: query the target's vector storage representation.
+#endif
 
 /*****************************************************************************/
 
@@ -59,7 +62,13 @@ void Compiler::lvaInitTypeRef()
 
     if (!info.compIsStatic)
     {
-        info.compArgsCount++;
+#ifdef TARGET_LLVM
+        // NAOT-LLVM: an explicit 'this' is already counted as the first argument of the signature.
+        if (!info.compMethodInfo->args.hasExplicitThis())
+#endif // TARGET_LLVM
+        {
+            info.compArgsCount++;
+        }
     }
     else
     {
@@ -166,6 +175,7 @@ void Compiler::lvaInitTypeRef()
         info.compArgsCount++;
     }
 
+#if !defined(TARGET_LLVM) // LLVM adds the shadow stack in llvm lowering.
 #if defined(TARGET_WASMARCH)
     if (!opts.IsReversePInvoke())
     {
@@ -179,6 +189,7 @@ void Compiler::lvaInitTypeRef()
         }
     }
 #endif
+#endif // !TARGET_LLVM
 
     lvaCount = info.compLocalsCount = info.compArgsCount + info.compMethodInfo->locals.numArgs;
 
@@ -331,7 +342,7 @@ void Compiler::lvaInitTypeRef()
     // emitter when the varNum is greater that 32767 (see emitLclVarAddr::initLclVarAddr)
     lvaAllocOutgoingArgSpaceVar();
 
-#ifdef TARGET_WASMARCH
+#if defined(TARGET_WASMARCH) && !defined(TARGET_LLVM) // NAOT-LLVM: the shadow stack is added in lowering.
     lvaAllocWasmStackPtr();
 #endif
 
@@ -359,7 +370,7 @@ void Compiler::lvaInitArgs(bool hasRetBuffArg)
     //----------------------------------------------------------------------
 
     unsigned varNum = 0;
-
+#if !defined(TARGET_LLVM)
 #if defined(TARGET_WASMARCH)
     if (!opts.IsReversePInvoke())
     {
@@ -367,12 +378,23 @@ void Compiler::lvaInitArgs(bool hasRetBuffArg)
         lvaInitWasmStackPtrArg(&varNum);
     }
 #endif
+#endif // !TARGET_LLVM
 
     // Is there a "this" pointer ?
     lvaInitThisPtr(&varNum);
 
     unsigned numUserArgsToSkip = 0;
     unsigned numUserArgs       = info.compMethodInfo->args.numArgs;
+#ifdef TARGET_LLVM
+    // NAOT-LLVM: an explicit 'this' is the first argument of the signature. Pass it as 'this', like callers do (see
+    // "impPopCallArgs"), instead of as a user argument after the hidden ones.
+    if (!info.compIsStatic && info.compMethodInfo->args.hasExplicitThis())
+    {
+        assert(numUserArgs >= 1);
+        numUserArgsToSkip++;
+        numUserArgs--;
+    }
+#endif // TARGET_LLVM
 #if !defined(TARGET_ARM)
     if (TargetOS::IsWindows && callConvIsInstanceMethodCallConv(info.compCallConv))
     {
@@ -427,6 +449,7 @@ void Compiler::lvaInitArgs(bool hasRetBuffArg)
     lvaInitVarArgsHandle(&varNum);
 #endif
 
+#if !defined(TARGET_LLVM)
 #if defined(TARGET_WASMARCH)
     if (!opts.IsReversePInvoke())
     {
@@ -434,6 +457,7 @@ void Compiler::lvaInitArgs(bool hasRetBuffArg)
         lvaInitWasmPortableEntryPtr(&varNum);
     }
 #endif
+#endif // !TARGET_LLVM
 
     //----------------------------------------------------------------------
 
@@ -470,7 +494,7 @@ void Compiler::lvaInitThisPtr(unsigned* curVarNum)
 
     lvaArg0Var = info.compThisArg = *curVarNum;
 
-#if defined(TARGET_WASMARCH)
+#if defined(TARGET_WASMARCH) && !defined(TARGET_LLVM)
     noway_assert(info.compThisArg == 1);
 #else
     noway_assert(info.compThisArg == 0);
@@ -903,6 +927,9 @@ void Compiler::lvaInitVarDsc(LclVarDsc*              varDsc,
         compFloatingPointUsed = true;
     }
 
+#ifdef TARGET_LLVM
+    varDsc->lvCorInfoType = corInfoType;
+#endif // TARGET_LLVM
     // Set the lvType (before this point it is TYP_UNDEF).
     if ((varTypeIsStruct(type)))
     {
@@ -1216,7 +1243,9 @@ unsigned Compiler::compMapILvarNum(unsigned ILvarNum)
     {
         // Parameter
         varNum = compMapILargNum(ILvarNum);
+#ifndef TARGET_LLVM // Shadow parameters will not be marked "lvIsParam" by LLVM debug info generation time.
         noway_assert(lvaTable[varNum].lvIsParam);
+#endif // !TARGET_LLVM
     }
     else if (ILvarNum < info.compILlocalsCount)
     {
@@ -1485,6 +1514,13 @@ bool Compiler::StructPromotionHelper::CanPromoteStructType(CORINFO_CLASS_HANDLE 
     COMP_HANDLE compHandle = m_compiler->info.compCompHnd;
 
     unsigned structSize = compHandle->getClassSize(typeHnd);
+#if defined(TARGET_LLVM) && defined(FEATURE_HW_INTRINSICS)
+    // NAOT-LLVM: keep wide vectors intact across loop iterations.
+    if (m_compiler->m_llvm->IsWideVector(typeHnd, structSize))
+    {
+        return false;
+    }
+#endif
     if (structSize > maxSize)
     {
         return false; // struct is too large
@@ -2519,7 +2555,7 @@ bool Compiler::lvaIsImplicitByRefLocal(unsigned lclNum) const
     {
         assert(varDsc->lvIsParam);
 
-        assert(varTypeIsStruct(varDsc) || varDsc->TypeIs(TYP_I_IMPL, TYP_BYREF));
+        assert(varTypeIsStruct(varDsc) || varDsc->TypeIs(TYP_BYREF) || varDsc->TypeIs(TYP_I_IMPL));
         return true;
     }
 #endif // FEATURE_IMPLICIT_BYREFS
@@ -3716,8 +3752,6 @@ void Compiler::lvaComputePreciseRefCounts(bool isRecompute, bool setSlotNumbers)
     {
         if (block->IsLIR())
         {
-            assert(isRecompute);
-
             const weight_t weight = block->getBBWeight(this);
             for (GenTree* node : LIR::AsRange(block))
             {
@@ -3861,6 +3895,7 @@ inline void Compiler::lvaIncrementFrameSize(unsigned size)
     compLclFrameSize += size;
 }
 
+#ifndef TARGET_LLVM
 /****************************************************************************
  *
  *  Return true if absolute offsets of temps are larger than vars, or in other
@@ -4774,6 +4809,7 @@ void Compiler::lvaUpdateArgsWithInitialReg()
     }
 }
 
+#if !defined(TARGET_LLVM)
 //-----------------------------------------------------------------------------
 // lvaAssignVirtualFrameOffsetsToArgs:
 //   Assign virtual frame offsets to the incoming parameters.
@@ -4822,6 +4858,7 @@ void Compiler::lvaAssignVirtualFrameOffsetsToArgs()
         }
     }
 }
+#endif // !TARGET_LLVM
 
 //-----------------------------------------------------------------------------
 // lvaGetRelativeOffsetToCallerAllocatedSpaceForParameter:
@@ -6350,6 +6387,7 @@ int Compiler::lvaAllocateTemps(int stkOffs, bool mustDoubleAlign)
 
     return stkOffs;
 }
+#endif // !TARGET_LLVM
 
 //-------------------------------------------------------------------------------
 // lvaAllocateUnknownSizeTemp: Allocate a slot for a temp on the UnknownSizeFrame
@@ -6429,7 +6467,11 @@ void Compiler::lvaDumpFrameLocation(unsigned lclNum, int minLength)
     else
 #endif
     {
-#ifdef TARGET_ARM
+#ifdef TARGET_LLVM
+        LclVarDsc* varDsc = lvaGetDesc(lclNum);
+        offset            = varDsc->GetStackOffset();
+        baseReg           = varDsc->GetRegNum();
+#elif defined(TARGET_ARM)
         offset = lvaFrameAddress(lclNum, compLocallocUsed, &baseReg, 0, /* isFloatUsage */ false);
 #else
         bool EBPbased;
@@ -6514,8 +6556,16 @@ void Compiler::lvaDumpEntry(unsigned lclNum, FrameLayoutState curState, size_t r
             printf(" ->  ");
         }
 
+        bool isZeroRef = (varDsc->lvRefCnt(lvaRefCountState) == 0) && !varDsc->lvImplicitlyReferenced;
+#ifdef TARGET_LLVM
+        if (varDsc->GetRegNum() == REG_STK)
+        {
+            isZeroRef = false; // This could be a shadow local without physical references.
+        }
+#endif // TARGET_LLVM
+
         // The register or stack location field is 11 characters wide.
-        if ((varDsc->lvRefCnt(lvaRefCountState) == 0) && !varDsc->lvImplicitlyReferenced)
+        if (isZeroRef)
         {
             printf("zero-ref   ");
         }
@@ -6790,6 +6840,7 @@ void Compiler::lvaTableDump(FrameLayoutState curState)
         lvaDumpEntry(lclNum, curState, refCntWtdWidth);
     }
 
+#ifndef TARGET_LLVM
     //-------------------------------------------------------------------------
     // Display the code-gen temps
 
@@ -6802,6 +6853,7 @@ void Compiler::lvaTableDump(FrameLayoutState curState)
         printf(" [%2s%1s0x%02X]\n", isFramePointerUsed() ? STR_FPBASE : STR_SPBASE, (offset < 0 ? "-" : "+"),
                (offset < 0 ? -offset : offset));
     }
+#endif // !TARGET_LLVM
 
     if (curState >= TENTATIVE_FRAME_LAYOUT)
     {
@@ -6811,6 +6863,7 @@ void Compiler::lvaTableDump(FrameLayoutState curState)
 }
 #endif // DEBUG
 
+#ifndef TARGET_LLVM
 /*****************************************************************************
  *
  *  Conservatively estimate the layout of the stack frame.
@@ -7013,6 +7066,7 @@ int Compiler::lvaGetInitialSPRelativeOffset(unsigned varNum)
 
     return lvaToInitialSPRelativeOffset(varDsc->GetStackOffset(), varDsc->lvFramePointerBased);
 }
+#endif // !TARGET_LLVM
 
 // Given a local variable offset, and whether that offset is frame-pointer based, return its offset from Initial-SP.
 // This is used, for example, to figure out the offset of the frame pointer from Initial-SP.

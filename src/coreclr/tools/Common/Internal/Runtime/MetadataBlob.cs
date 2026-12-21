@@ -18,8 +18,8 @@ namespace Internal.Runtime
         ByRefTypeMap                                = 11,
         // unused                                   = 12,
         EmbeddedMetadata                            = 13,
-        // unused                                   = 14,
-        // unused                                   = 15,
+        UnboxingStubMap                             = 14,
+        UnboxingAndInstantiatingStubMap             = 15,
         StructMarshallingStubMap                    = 16,
         DelegateMarshallingStubMap                  = 17,
         GenericVirtualMethodTable                   = 18,
@@ -45,7 +45,8 @@ namespace Internal.Runtime
         GenericMethodsHashtable                     = 35,
         ExactMethodInstantiationsHashtable          = 36,
 
-        // WASM-only: pairs of (unboxing stub, target) function table indices
-        UnboxingStubMap                             = 37,
+        BlobIdLlvmPreciseVirtualUnwindInfo          = 37,
+        BlobIdLlvmThunkPools                        = 38,
+        BlobIdLlvmStackTraceCallSites               = 39,
     }
 }

@@ -28,6 +28,10 @@ XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
 
 extern ICorJitHost* g_jitHost;
 
+#ifdef TARGET_LLVM
+#include "llvm.h"
+#endif // TARGET_LLVM
+
 unsigned Compiler::jitTotalMethodCompiled = 0;
 
 #if defined(DEBUG)
@@ -346,6 +350,10 @@ Compiler::Compiler(ArenaAllocator*       arena,
         m_inlineStrategy = new (this, CMK_Inlining) InlineStrategy(this);
         compInlineResult = nullptr;
     }
+
+#ifdef TARGET_LLVM
+    m_llvm = new (getAllocator(CMK_Codegen)) Llvm(this);
+#endif // TARGET_LLVM
 
     for (int i = 0; i < TYP_COUNT; i++)
     {
@@ -750,6 +758,10 @@ var_types Compiler::getReturnTypeForStruct(CORINFO_CLASS_HANDLE     clsHnd,
 
     assert(clsHnd != NO_CLASS_HANDLE);
 
+#ifdef TARGET_LLVM
+    // NAOT-LLVM: Unmanaged returns must use the target C ABI even when managed code uses a shadow stack.
+    return m_llvm->GetReturnTypeForStruct(clsHnd, callConv, wbReturnStruct);
+#else // !TARGET_LLVM
     if (structSize == 0)
     {
         structSize = info.compCompHnd->getClassSize(clsHnd);
@@ -1064,6 +1076,7 @@ var_types Compiler::getReturnTypeForStruct(CORINFO_CLASS_HANDLE     clsHnd,
     }
 
     return useType;
+#endif // !TARGET_LLVM
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -1300,6 +1313,10 @@ void Compiler::compStartup()
     ValueNumStore::ValidateValueNumStoreStatics();
 
     compDisplayStaticSizes();
+
+#ifdef TARGET_LLVM
+    Llvm::ConfigureDiagnosticOutput();
+#endif // TARGET_LLVM
 }
 
 /*****************************************************************************
@@ -1936,16 +1953,29 @@ void Compiler::compSetProcessor()
     // Add virtual vector ISAs. These are both supported as part of the required baseline.
     instructionSetFlags.AddInstructionSet(InstructionSet_Vector64);
     instructionSetFlags.AddInstructionSet(InstructionSet_Vector128);
-#elif defined(TARGET_WASMARCH)
+#elif defined(TARGET_WASMARCH) && !defined(TARGET_LLVM) // NAOT-LLVM: no FEATURE_HW_INTRINSICS.
     // Ensure required baseline ISAs are supported in JIT code, even if not passed in by the VM.
     instructionSetFlags.AddInstructionSet(InstructionSet_WasmBase);
     instructionSetFlags.AddInstructionSet(InstructionSet_PackedSimd);
 
     // Add virtual vector ISA. Vector128 is part of the required Wasm SIMD baseline.
     instructionSetFlags.AddInstructionSet(InstructionSet_Vector128);
+#elif defined(TARGET_LLVM)
+    // NAOT-LLVM: WebAssembly SIMD is opt-in via "simd128" (PackedSimd).
+    if (instructionSetFlags.HasInstructionSet(InstructionSet_PackedSimd))
+    {
+        instructionSetFlags.AddInstructionSet(InstructionSet_Vector128);
+    }
 #endif // TARGET_ARM64
 
     assert(instructionSetFlags.Equals(EnsureInstructionSetFlagsAreValid(instructionSetFlags)));
+#ifdef TARGET_LLVM
+    // NAOT-LLVM: The native baseline supports Vector128 independently of the WebAssembly ISA table.
+    if (m_llvm->SupportsNativeVector128())
+    {
+        instructionSetFlags.AddInstructionSet(InstructionSet_Vector128);
+    }
+#endif
     opts.setSupportedISAs(instructionSetFlags);
 
 #ifdef TARGET_XARCH
@@ -1976,6 +2006,14 @@ bool Compiler::notifyInstructionSetUsage(CORINFO_InstructionSet isa,
                                          bool                   supported,
                                          bool                   preserveNegativeDependency) const
 {
+#ifdef TARGET_LLVM
+    // NAOT-LLVM: The EE maps this virtual ISA to PackedSimd, which would require WebAssembly.
+    // TODO-LLVM: remove once the EE reports Vector128 support for native targets itself. See issue #406.
+    if ((isa == InstructionSet_Vector128) && m_llvm->SupportsNativeVector128())
+    {
+        return supported;
+    }
+#endif
     const char* isaString = InstructionSetToString(isa);
     JITDUMP("Notify VM instruction set (%s) %s be supported%s.\n", isaString, supported ? "must" : "must not",
             preserveNegativeDependency ? " (preserve negative dependency)" : "");
@@ -2312,6 +2350,10 @@ void Compiler::compInitOptions(JitFlags* jitFlags)
             {
                 verboseDump = true;
             }
+
+#ifdef TARGET_LLVM
+            verboseDump |= m_llvm->EnableVerboseDump();
+#endif // TARGET_LLVM
         }
     }
 
@@ -2921,6 +2963,13 @@ void Compiler::compInitOptions(JitFlags* jitFlags)
 #endif // CONFIGURABLE_ARM_ABI
 
     opts.compScopeInfo = opts.compDbgInfo;
+
+#if defined(TARGET_WASMARCH) && !defined(TARGET_LLVM) // NAOT-LLVM: we emit DWARF and use the scope info.
+    // Wasm uses virtual registers that cannot be encoded in the
+    // ICorDebugInfo register scheme, and there is no native debugger
+    // to consume scope info, so disable it entirely.
+    opts.compScopeInfo = false;
+#endif
 
 #ifdef LATE_DISASM
     codeGen->getDisAssembler().disOpenForLateDisAsm(info.compMethodName, info.compClassName,
@@ -4947,6 +4996,11 @@ void Compiler::compCompile(void** methodCodePtr, uint32_t* methodCodeSize, JitFl
     // Expand stack allocated arrays
     DoPhase(this, PHASE_EXPAND_STACK_ARR, &Compiler::fgExpandStackArrayAllocations);
 
+#ifdef TARGET_LLVM
+    m_llvm->MarkLoopsForGcPolls(); // NAOT-LLVM: no hijacking on WASM, so threaded code polls in loops
+    m_llvm->InsertEntryGcPoll();   // and in methods that can recurse.
+#endif // TARGET_LLVM
+
     // Insert GC Polls
     DoPhase(this, PHASE_INSERT_GC_POLLS, &Compiler::fgInsertGCPolls);
 
@@ -5002,6 +5056,9 @@ void Compiler::compCompile(void** methodCodePtr, uint32_t* methodCodeSize, JitFl
     // call and register argument info, flowgraph and loop info, etc.
     compJitStats();
 
+#if defined(TARGET_LLVM)
+    compCompileLlvm(); // NAOT-LLVM: the LLVM backend replaces the rest of the pipeline.
+#else // !TARGET_LLVM
     if (compIsAsync())
     {
         DoPhase(this, PHASE_ASYNC, &Compiler::TransformAsync);
@@ -5161,6 +5218,7 @@ void Compiler::compCompile(void** methodCodePtr, uint32_t* methodCodeSize, JitFl
 
     // Generate PatchpointInfo
     generatePatchpointInfo();
+#endif // !TARGET_LLVM
 
     RecordStateAtEndOfCompilation();
 
@@ -5824,6 +5882,7 @@ void Compiler::generatePatchpointInfo()
                 patchpointInfo->AsyncSynchronizationContextOffset());
     }
 
+#ifndef TARGET_LLVM // NAOT-LLVM: the LLVM target has no registers.
     // Record callee save registers.
     //
     regMaskTP rsPushRegs = codeGen->regSet.rsGetModifiedCalleeSavedRegsMask();
@@ -5848,6 +5907,7 @@ void Compiler::generatePatchpointInfo()
     JITDUMP("--OSR-- Tier0 callee saves: ");
     JITDUMPEXEC(dspRegMask(regMaskTP((regMaskSmall)patchpointInfo->CalleeSaveRegisters())));
     JITDUMP("\n");
+#endif // !TARGET_LLVM
 
     // Register this with the runtime.
     info.compCompHnd->setPatchpointInfo(patchpointInfo);
@@ -8332,9 +8392,9 @@ void CompTimeSummaryInfo::AddInfo(CompTimeInfo& info, bool includePhases)
 #if MEASURE_CLRAPI_CALLS
         // Update the CLR-API values.
         m_total.m_allClrAPIcalls += info.m_allClrAPIcalls;
-        m_maximum.m_allClrAPIcalls = max(m_maximum.m_allClrAPIcalls, info.m_allClrAPIcalls);
+        m_maximum.m_allClrAPIcalls = std::max(m_maximum.m_allClrAPIcalls, info.m_allClrAPIcalls);
         m_total.m_allClrAPIcycles += info.m_allClrAPIcycles;
-        m_maximum.m_allClrAPIcycles = max(m_maximum.m_allClrAPIcycles, info.m_allClrAPIcycles);
+        m_maximum.m_allClrAPIcycles = std::max(m_maximum.m_allClrAPIcycles, info.m_allClrAPIcycles);
 #endif
 
         if (includeInFiltered)

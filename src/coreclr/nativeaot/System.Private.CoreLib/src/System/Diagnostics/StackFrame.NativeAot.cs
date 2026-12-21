@@ -71,8 +71,12 @@ namespace System.Diagnostics
                 return false;
             }
 
+#if TARGET_LLVM // NAOT-LLVM: see "InitializeForIpAddress".
+            startAddress = _methodStartAddress;
+#else
             startAddress = _ipAddress - _nativeOffset;
             Debug.Assert(FindMethodStartAddress(_ipAddress) == startAddress);
+#endif
             return true;
         }
 
@@ -84,8 +88,13 @@ namespace System.Diagnostics
             if (_method != null)
                 return true;
 
+#if TARGET_LLVM // NAOT-LLVM: see "InitializeForIpAddress".
+            // NAOT-LLVM: reflection looks up the function, not the virtual unwind record.
+            IntPtr methodStartAddress = ReflectionAugments.ConvertStackTraceIpToFunctionPointer(_methodStartAddress);
+#else
             IntPtr methodStartAddress = _ipAddress - _nativeOffset;
             Debug.Assert(FindMethodStartAddress(_ipAddress) == methodStartAddress);
+#endif
             _method = ReflectionAugments.GetMethodBaseFromStartAddressIfAvailable(methodStartAddress);
             if (_method == null)
             {
@@ -117,17 +126,32 @@ namespace System.Diagnostics
             }
             else if (_ipAddress != IntPtr.Zero)
             {
+#if TARGET_LLVM
+                // NAOT-LLVM: stack trace IPs are not code addresses; the "native offset" is the index of the call site.
+                StackTraceMetadataCallbacks stackTraceCallbacks = RuntimeAugments.StackTraceCallbacksIfAvailable;
+                IntPtr methodStartAddress = ipAddress;
+                _nativeOffset = 0;
+                if (stackTraceCallbacks != null)
+                {
+                    methodStartAddress = stackTraceCallbacks.ConvertStackTraceIpToMethodStartAddress(ipAddress, out _nativeOffset);
+                }
+                _methodStartAddress = methodStartAddress;
+#else
                 IntPtr methodStartAddress = FindMethodStartAddress(ipAddress);
 
                 _nativeOffset = (int)((nint)_ipAddress - (nint)methodStartAddress);
+#endif
                 _ilOffset = StackFrame.OFFSET_UNKNOWN;
 
+#if !TARGET_LLVM
                 StackTraceMetadataCallbacks stackTraceCallbacks = RuntimeAugments.StackTraceCallbacksIfAvailable;
+#endif
                 if (stackTraceCallbacks != null)
                 {
                     _methodName = stackTraceCallbacks.TryGetMethodStackFrameInfo(methodStartAddress, _nativeOffset, needFileInfo, out _methodOwningType, out _methodGenericArgs, out _methodSignature, out _isStackTraceHidden, out _fileName, out _lineNumber);
                 }
 
+#if !TARGET_LLVM // NAOT-LLVM: see "InitializeMethodNameForWasm" below.
                 if (_methodName == null)
                 {
                     // If we don't have precise information, try to map it at least back to the right module.
@@ -145,7 +169,12 @@ namespace System.Diagnostics
                         _methodName = $"{fileNameWithoutExtension}!<BaseAddress>+0x{rva:x}";
                     }
                 }
+#endif // !TARGET_LLVM
             }
+#if TARGET_LLVM
+            // NAOT-LLVM: frames without the stack trace metadata are described using the data from the unwinder.
+            InitializeMethodNameForWasm();
+#endif // TARGET_LLVM
         }
 
         /// <summary>
@@ -155,7 +184,17 @@ namespace System.Diagnostics
         private void BuildStackFrame(int frameIndex, bool needFileInfo)
         {
             const int SystemDiagnosticsStackDepth = 2;
-
+#if TARGET_LLVM
+            if (!RuntimeAugments.PreciseVirtualUnwind)
+            {
+#if TARGET_BROWSER // NAOT-LLVM: Only browsers can capture a JavaScript frame.
+                BuildStackFrameViaNativeUnwind(frameIndex + SystemDiagnosticsStackDepth, needFileInfo);
+#else
+                InitializeForIpAddress(IntPtr.Zero, needFileInfo);
+#endif
+                return;
+            }
+#endif
             frameIndex += SystemDiagnosticsStackDepth;
             IntPtr[] frameArray = new IntPtr[frameIndex + 1];
             int returnedFrameCount = RuntimeImports.RhGetCurrentThreadStackTrace(frameArray);
@@ -165,6 +204,7 @@ namespace System.Diagnostics
             InitializeForIpAddress(ipAddress, needFileInfo);
         }
 
+#if !TARGET_LLVM
         /// <summary>
         /// Return native IP address for this stack frame.
         /// </summary>
@@ -172,6 +212,7 @@ namespace System.Diagnostics
         {
             return _ipAddress;
         }
+#endif
 
         /// <summary>
         /// Check whether method info is available.
@@ -222,6 +263,10 @@ namespace System.Diagnostics
                     builder.Append("   ").Append(word_At).Append(' ');
 
                     AppendCommonStringRepresenation(builder, allowFallback: true);
+#if TARGET_BROWSER
+                    // NAOT-LLVM: include the offset in the WASM binary if we have it.
+                    AppendWasmFunctionOffset(builder);
+#endif // TARGET_BROWSER
 
                     if (_fileName != null)
                     {

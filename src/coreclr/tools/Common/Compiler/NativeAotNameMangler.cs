@@ -182,9 +182,14 @@ namespace ILCompiler
             {
                 if (_mangledTypeNames.TryGetValue(type, out Utf8String mangledName))
                     return mangledName;
-
-                return ComputeMangledTypeName(type);
             }
+
+            // TODO-LLVM: locking changed so that LLVM phases can name concurrently; remove once the upstream mangler is safe to use
+            // from several threads without holding a lock while it computes names. See issue #407.
+            // NAOT-LLVM: compute the name outside the lock, like GetMangledMethodName does, since the methods are
+            // compiled on many threads. The computation takes the lock where it needs it, and a name computed twice
+            // is the same both times.
+            return ComputeMangledTypeName(type);
         }
 
         private static Utf8String EnterNameScopeSequence = new Utf8String([ (byte)'<' ]);
@@ -288,80 +293,89 @@ namespace ILCompiler
             {
                 // Add consistent names for all types in the module, independent on the order in which
                 // they are compiled
+                // TODO-LLVM: as above. See issue #407.
+                // NAOT-LLVM: name the types of the module outside the lock and add them under it, so that the threads
+                // compiling methods don't wait for it. Another thread may name the same module meanwhile; the names
+                // only depend on the module, so the first set added is kept.
+                Utf8String name;
+                var moduleTypeNames = new List<KeyValuePair<TypeDesc, Utf8String>>();
+
+                bool isSystemModule = ecmaType.Module == ecmaType.Context.SystemModule;
+
+                Utf8String prependAssemblyName = GetMangledAssemblyName((EcmaAssembly)ecmaType.Module);
+
+                var deduplicator = new HashSet<Utf8String>();
+
+                var sb = new Utf8StringBuilder();
+                foreach (MetadataType t in ecmaType.Module.GetAllTypes())
+                {
+                    sb.Clear().Append(prependAssemblyName).Append('_');
+
+                    AppendTypeName(sb, t);
+
+                    static void AppendTypeName(Utf8StringBuilder sb, MetadataType t)
+                    {
+                        MetadataType containingType = t.ContainingType;
+                        if (containingType != null)
+                        {
+                            AppendTypeName(sb, containingType);
+                            sb.Append('_');
+                        }
+                        else
+                        {
+                            Utf8Span ns = t.Namespace;
+                            if (ns.Length > 0)
+                                sb.Append(SanitizeName(ns)).Append('_');
+                        }
+                        sb.Append(SanitizeName(t.Name));
+                    }
+
+                    // If this is one of the well known types, use a shorter name
+                    // We know this won't conflict because all the other types are
+                    // prefixed by the assembly name.
+                    if (isSystemModule)
+                    {
+                        switch (t.Category)
+                        {
+                            case TypeFlags.Boolean: sb.Clear().Append("Bool"u8); break;
+                            case TypeFlags.Byte: sb.Clear().Append("UInt8"u8); break;
+                            case TypeFlags.SByte: sb.Clear().Append("Int8"u8); break;
+                            case TypeFlags.UInt16: sb.Clear().Append("UInt16"u8); break;
+                            case TypeFlags.Int16: sb.Clear().Append("Int16"u8); break;
+                            case TypeFlags.UInt32: sb.Clear().Append("UInt32"u8); break;
+                            case TypeFlags.Int32: sb.Clear().Append("Int32"u8); break;
+                            case TypeFlags.UInt64: sb.Clear().Append("UInt64"u8); break;
+                            case TypeFlags.Int64: sb.Clear().Append("Int64"u8); break;
+                            case TypeFlags.Char: sb.Clear().Append("Char"u8); break;
+                            case TypeFlags.Double: sb.Clear().Append("Double"u8); break;
+                            case TypeFlags.Single: sb.Clear().Append("Single"u8); break;
+                            case TypeFlags.IntPtr: sb.Clear().Append("IntPtr"u8); break;
+                            case TypeFlags.UIntPtr: sb.Clear().Append("UIntPtr"u8); break;
+                            default:
+                                if (t.IsObject)
+                                    sb.Clear().Append("Object"u8);
+                                else if (t.IsString)
+                                    sb.Clear().Append("String"u8);
+                                break;
+                        }
+                    }
+
+                    name = sb.ToUtf8String();
+
+                    // Ensure that name is unique and update our tables accordingly.
+                    name = DisambiguateName(name, deduplicator);
+                    deduplicator.Add(name);
+                    moduleTypeNames.Add(new KeyValuePair<TypeDesc, Utf8String>(t, name));
+                }
+
                 lock (this)
                 {
-                    if (!_mangledTypeNames.TryGetValue(type, out Utf8String name))
+                    if (!_mangledTypeNames.ContainsKey(type))
                     {
-                        bool isSystemModule = ecmaType.Module == ecmaType.Context.SystemModule;
-
-                        Utf8String prependAssemblyName = GetMangledAssemblyName((EcmaAssembly)ecmaType.Module);
-
-                        var deduplicator = new HashSet<Utf8String>();
-
-                        var sb = new Utf8StringBuilder();
-                        foreach (MetadataType t in ecmaType.Module.GetAllTypes())
-                        {
-                            sb.Clear().Append(prependAssemblyName).Append('_');
-
-                            AppendTypeName(sb, t);
-
-                            static void AppendTypeName(Utf8StringBuilder sb, MetadataType t)
-                            {
-                                MetadataType containingType = t.ContainingType;
-                                if (containingType != null)
-                                {
-                                    AppendTypeName(sb, containingType);
-                                    sb.Append('_');
-                                }
-                                else
-                                {
-                                    Utf8Span ns = t.Namespace;
-                                    if (ns.Length > 0)
-                                        sb.Append(SanitizeName(ns)).Append('_');
-                                }
-                                sb.Append(SanitizeName(t.Name));
-                            }
-
-                            // If this is one of the well known types, use a shorter name
-                            // We know this won't conflict because all the other types are
-                            // prefixed by the assembly name.
-                            if (isSystemModule)
-                            {
-                                switch (t.Category)
-                                {
-                                    case TypeFlags.Boolean: sb.Clear().Append("Bool"u8); break;
-                                    case TypeFlags.Byte: sb.Clear().Append("UInt8"u8); break;
-                                    case TypeFlags.SByte: sb.Clear().Append("Int8"u8); break;
-                                    case TypeFlags.UInt16: sb.Clear().Append("UInt16"u8); break;
-                                    case TypeFlags.Int16: sb.Clear().Append("Int16"u8); break;
-                                    case TypeFlags.UInt32: sb.Clear().Append("UInt32"u8); break;
-                                    case TypeFlags.Int32: sb.Clear().Append("Int32"u8); break;
-                                    case TypeFlags.UInt64: sb.Clear().Append("UInt64"u8); break;
-                                    case TypeFlags.Int64: sb.Clear().Append("Int64"u8); break;
-                                    case TypeFlags.Char: sb.Clear().Append("Char"u8); break;
-                                    case TypeFlags.Double: sb.Clear().Append("Double"u8); break;
-                                    case TypeFlags.Single: sb.Clear().Append("Single"u8); break;
-                                    case TypeFlags.IntPtr: sb.Clear().Append("IntPtr"u8); break;
-                                    case TypeFlags.UIntPtr: sb.Clear().Append("UIntPtr"u8); break;
-                                    default:
-                                        if (t.IsObject)
-                                            sb.Clear().Append("Object"u8);
-                                        else if (t.IsString)
-                                            sb.Clear().Append("String"u8);
-                                        break;
-                                }
-                            }
-
-                            name = sb.ToUtf8String();
-
-                            // Ensure that name is unique and update our tables accordingly.
-                            name = DisambiguateName(name, deduplicator);
-                            deduplicator.Add(name);
-                            _mangledTypeNames.Add(t, name);
-                        }
-                        name = _mangledTypeNames[type];
+                        foreach (KeyValuePair<TypeDesc, Utf8String> typeName in moduleTypeNames)
+                            _mangledTypeNames.Add(typeName.Key, typeName.Value);
                     }
-                    return name;
+                    return _mangledTypeNames[type];
                 }
             }
 
@@ -503,9 +517,11 @@ namespace ILCompiler
                 Utf8String mangledName;
                 if (_unqualifiedMangledMethodNames.TryGetValue(method, out mangledName))
                     return mangledName;
-
-                return ComputeUnqualifiedMangledMethodName(method);
             }
+
+            // TODO-LLVM: as above. See issue #407.
+            // NAOT-LLVM: compute the name outside the lock, see GetMangledTypeName.
+            return ComputeUnqualifiedMangledMethodName(method);
         }
 
         private Utf8String GetRuntimeDeterminedTypeMangledName(RuntimeDeterminedType runtimeDeterminedType)
@@ -579,19 +595,25 @@ namespace ILCompiler
 
                 // Add consistent names for all methods of the type, independent on the order in which
                 // they are compiled
+                // TODO-LLVM: as above. See issue #407.
+                // NAOT-LLVM: name the methods outside the lock, see ComputeMangledTypeName.
+                var typeMethodNames = new List<KeyValuePair<MethodDesc, Utf8String>>();
+                foreach (var m in method.OwningType.GetMethods())
+                {
+                    Utf8String name = SanitizeName(m.Name);
+
+                    name = DisambiguateName(name, deduplicator);
+                    deduplicator.Add(name);
+
+                    typeMethodNames.Add(new KeyValuePair<MethodDesc, Utf8String>(m, name));
+                }
+
                 lock (this)
                 {
                     if (!_unqualifiedMangledMethodNames.ContainsKey(method))
                     {
-                        foreach (var m in method.OwningType.GetMethods())
-                        {
-                            Utf8String name = SanitizeName(m.Name);
-
-                            name = DisambiguateName(name, deduplicator);
-                            deduplicator.Add(name);
-
-                            _unqualifiedMangledMethodNames.Add(m, name);
-                        }
+                        foreach (KeyValuePair<MethodDesc, Utf8String> methodName in typeMethodNames)
+                            _unqualifiedMangledMethodNames.Add(methodName.Key, methodName.Value);
                     }
                     return _unqualifiedMangledMethodNames[method];
                 }
@@ -660,9 +682,11 @@ namespace ILCompiler
                 Utf8String mangledName;
                 if (_mangledFieldNames.TryGetValue(field, out mangledName))
                     return mangledName;
-
-                return ComputeMangledFieldName(field);
             }
+
+            // TODO-LLVM: as above. See issue #407.
+            // NAOT-LLVM: compute the name outside the lock, see GetMangledTypeName.
+            return ComputeMangledFieldName(field);
         }
 
         private Utf8String ComputeMangledFieldName(FieldDesc field)
@@ -675,23 +699,29 @@ namespace ILCompiler
 
                 // Add consistent names for all fields of the type, independent on the order in which
                 // they are compiled
+                // TODO-LLVM: as above. See issue #407.
+                // NAOT-LLVM: name the fields outside the lock, see ComputeMangledTypeName.
+                var typeFieldNames = new List<KeyValuePair<FieldDesc, Utf8String>>();
+                Utf8StringBuilder sb = new Utf8StringBuilder();
+                foreach (var f in field.OwningType.GetFields())
+                {
+                    sb.Clear().Append(prependTypeName).Append("__f_"u8);
+                    Utf8String name = SanitizeName(f.Name);
+
+                    name = DisambiguateName(name, deduplicator);
+                    deduplicator.Add(name);
+
+                    sb.Append(name);
+
+                    typeFieldNames.Add(new KeyValuePair<FieldDesc, Utf8String>(f, sb.ToUtf8String()));
+                }
+
                 lock (this)
                 {
                     if (!_mangledFieldNames.ContainsKey(field))
                     {
-                        Utf8StringBuilder sb = new Utf8StringBuilder();
-                        foreach (var f in field.OwningType.GetFields())
-                        {
-                            sb.Clear().Append(prependTypeName).Append("__f_"u8);
-                            Utf8String name = SanitizeName(f.Name);
-
-                            name = DisambiguateName(name, deduplicator);
-                            deduplicator.Add(name);
-
-                            sb.Append(name);
-
-                            _mangledFieldNames.Add(f, sb.ToUtf8String());
-                        }
+                        foreach (KeyValuePair<FieldDesc, Utf8String> fieldName in typeFieldNames)
+                            _mangledFieldNames.Add(fieldName.Key, fieldName.Value);
                     }
                     return _mangledFieldNames[field];
                 }

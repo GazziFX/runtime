@@ -262,7 +262,8 @@ namespace Internal.TypeSystem
                         case ArrayMethodKind.AddressWithHiddenArg:
                             {
                                 var parameters = new TypeDesc[_owningType.Rank + 1];
-                                if (Context.Target.Architecture == TargetArchitecture.X86)
+                                // NAOT-LLVM: the LLVM Jit passes the hidden argument first on every target, like RyuJIT does on non-x86 targets.
+                                if (Context.Target.Architecture == TargetArchitecture.X86 && !Context.Target.IsLlvmCodegen)
                                 {
                                     for (int i = 0; i < _owningType.Rank; i++)
                                         parameters[i] = _owningType.Context.GetWellKnownType(WellKnownType.Int32);

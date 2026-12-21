@@ -232,6 +232,7 @@ namespace ILCompiler
 
                 MemberFunctionIdTypeDescriptor descriptor = default(MemberFunctionIdTypeDescriptor);
 
+                descriptor.Method = method;
                 descriptor.MemberFunction = GetMethodTypeIndex(method);
                 descriptor.ParentClass = GetTypeIndex(method.OwningType, true);
                 descriptor.Name = new Utf8String(method.Name.ToArray());
@@ -590,6 +591,11 @@ namespace ILCompiler
             Utf8String gcStaticDataName = NodeFactory.NameMangler.NodeMangler.GCStatics(type);
             Utf8String threadStaticDataName = NodeFactory.NameMangler.NodeMangler.ThreadStatics(type);
             bool isNativeAOT = Abi == TargetAbi.NativeAot;
+            // TODO-LLVM: the descriptor is adapted in place for LLVM's DWARF-like model; remove once the descriptor supports consumers
+            // other than CodeView and ELF/Mach-O object writers. See issue #402.
+            // NAOT-LLVM: LLVM emits the debug info of all targets from the same (DWARF-like) model, with static fields
+            // described individually, not as the static region members of CodeView.
+            bool useStaticRegionMembers = NodeFactory.Target.OperatingSystem == TargetOS.Windows && !NodeFactory.Target.IsLlvmCodegen;
 
             bool hasNonGcStatics = NodeFactory.MetadataManager.HasNonGcStaticBase(defType);
             bool hasGcStatics = NodeFactory.MetadataManager.HasGcStaticBase(defType);
@@ -669,7 +675,7 @@ namespace ILCompiler
 
                 if (fieldDesc.IsStatic)
                 {
-                    if (NodeFactory.Target.OperatingSystem != TargetOS.Windows)
+                    if (!useStaticRegionMembers)
                     {
                         StaticDataFieldDescriptor staticDesc = new StaticDataFieldDescriptor
                         {
@@ -719,7 +725,7 @@ namespace ILCompiler
                 }
             }
 
-            if (NodeFactory.Target.OperatingSystem == TargetOS.Windows)
+            if (useStaticRegionMembers)
             {
                 InsertStaticFieldRegionMember(fieldsDescs, defType, nonGcStaticFields, WindowsNodeMangler.NonGCStaticMemberName, false, false);
                 InsertStaticFieldRegionMember(fieldsDescs, defType, gcStaticFields, WindowsNodeMangler.GCStaticMemberName, isNativeAOT, false);
@@ -738,10 +744,23 @@ namespace ILCompiler
                 fields[i] = fieldsDescs[i];
             }
 
+            // TODO-LLVM: reorders the statics for LLVM consumers, see above. See issue #402.
+            // NAOT-LLVM: "fields" has the statics grouped by kind (non-GC, GC, thread), while "staticsDescs" is in
+            // declaration order. Consumers pair the two up sequentially, so put the latter into the same order.
+            int GetStaticKindOrder(StaticDataFieldDescriptor desc) =>
+                desc.StaticDataName.Equals(nonGcStaticDataName) ? 0 : desc.StaticDataName.Equals(gcStaticDataName) ? 1 : 2;
+
             StaticDataFieldDescriptor[] statics = new StaticDataFieldDescriptor[staticsDescs.Count];
-            for (int i = 0; i < staticsDescs.Count; ++i)
+            int staticIndex = 0;
+            for (int kind = 0; kind < 3; kind++)
             {
-                statics[i] = staticsDescs[i];
+                foreach (StaticDataFieldDescriptor staticDesc in staticsDescs)
+                {
+                    if (GetStaticKindOrder(staticDesc) == kind)
+                    {
+                        statics[staticIndex++] = staticDesc;
+                    }
+                }
             }
 
             LayoutInt instanceSize = defType.IsValueType ? defType.InstanceFieldSize : defType.InstanceByteCount;

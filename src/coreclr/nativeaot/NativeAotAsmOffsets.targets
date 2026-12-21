@@ -1,0 +1,11 @@
+<Project>
+  <!-- Embedded SDKs supply offsets from the target runtime instead of the host Linux build. -->
+  <PropertyGroup Condition="'$(NativeAotLlvm)' == 'true' and '$(TargetsWasm)' != 'true'">
+    <NativeAotLlvmAsmOffsets Condition="'$(NativeAotLlvmAsmOffsets)' == ''">$(IntermediatesDir.Replace('\ide', ''))\nativeaot\Runtime\Llvm\AsmOffsets.cs</NativeAotLlvmAsmOffsets>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="$(IntermediatesDir)\nativeaot\Runtime\Full\AsmOffsets.cs" Condition="'$(TargetsLlvm)' != 'true'" />
+    <Compile Include="$(IntermediatesDir.Replace('\ide', ''))\nativeaot\Runtime\Portable\AsmOffsetsPortable.cs" Condition="'$(TargetsWasm)' == 'true'" />
+    <Compile Include="$(NativeAotLlvmAsmOffsets)" Condition="'$(NativeAotLlvm)' == 'true' and '$(TargetsWasm)' != 'true'" />
+  </ItemGroup>
+</Project>

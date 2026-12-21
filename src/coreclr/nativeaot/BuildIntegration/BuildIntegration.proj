@@ -1,4 +1,9 @@
-<Project Sdk="Microsoft.Build.NoTargets">
+<Project Sdk="Microsoft.Build.Traversal">
+  <!-- TODO-LLVM-Upstream: https://github.com/dotnet/runtimelab/issues/2576 -->
+  <PropertyGroup>
+    <IsNativeAotProject>false</IsNativeAotProject>
+  </PropertyGroup>
+
   <PropertyGroup>
     <OutputPath>$(RuntimeBinDir)/build/</OutputPath>
   </PropertyGroup>
@@ -8,4 +13,20 @@
     <Content Include="$(RepoRoot)src\wasm\browser\build\BrowserWasmApp.Native.targets;$(RepoRoot)src\wasm\browser\build\EmSdkRepo.Defaults.props"
              Link="%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
+
+  <!-- NAOT-LLVM: build a private generator without replacing the framework's analyzer. -->
+  <ItemGroup>
+    <ProjectReference Include="$(LibrariesProjectRoot)\System.Runtime.InteropServices.JavaScript\gen\JSImportGenerator\JSImportGenerator.NativeAOT_LLVM.csproj"
+                      OutputItemType="Analyzer" />
+  </ItemGroup>
+
+  <Target Name="CopyAfterBuild" AfterTargets="Build">
+    <!-- TODO-LLVM-Upstream: https://github.com/dotnet/runtimelab/issues/2576 -->
+    <ItemGroup>
+      <Content Include="$(ArtifactsBinDir)Microsoft.Interop.SourceGeneration.NativeAOT_LLVM\$(Configuration)\netstandard2.0\*" />
+      <Content Include="$(ArtifactsBinDir)JSImportGenerator.NativeAOT_LLVM\$(Configuration)\netstandard2.0\*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(Content)" DestinationFolder="$(OutputPath)" />
+  </Target>
+
 </Project>

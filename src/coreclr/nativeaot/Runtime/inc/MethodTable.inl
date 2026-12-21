@@ -18,7 +18,8 @@ inline TypeManagerHandle* MethodTable::GetTypeManagerPtr()
 {
     uint32_t cbOffset = GetFieldOffset(ETF_TypeManagerIndirection);
 
-#if !defined(FEATURE_PORTABLE_HELPERS)
+    // NAOT-LLVM: native 64-bit LLVM uses portable helpers with relative pointers.
+#if !defined(FEATURE_PORTABLE_HELPERS) || defined(FEATURE_LLVM_RELATIVE_POINTERS)
     if (!IsDynamicType())
     {
         return (TypeManagerHandle*)FollowRelativePointer((int32_t*)((uint8_t*)this + cbOffset));
@@ -48,7 +49,7 @@ FORCEINLINE uint32_t MethodTable::GetFieldOffset(EETypeField eField)
     cbOffset += sizeof(MethodTable*) * GetNumInterfaces();
 
     const uint32_t relativeOrFullPointerOffset =
-#if FEATURE_PORTABLE_HELPERS
+#if defined(FEATURE_PORTABLE_HELPERS) && !defined(FEATURE_LLVM_RELATIVE_POINTERS)
         sizeof(UIntTarget);
 #else
         IsDynamicType() ? sizeof(UIntTarget) : sizeof(uint32_t);

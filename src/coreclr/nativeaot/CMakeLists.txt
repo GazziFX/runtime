@@ -1,3 +1,9 @@
+# Remove this option for wasm upstream as we need different options for different exception handling.
+get_directory_property(current_opts COMPILE_OPTIONS)
+# NAOT-LLVM: Shared runtime objects must also link into applications with WasmEnableSIMD=false.
+list(REMOVE_ITEM current_opts "-msimd128" "-fwasm-exceptions" "-mllvm" "-wasm-use-legacy-eh=false")
+set_directory_properties(PROPERTIES COMPILE_OPTIONS "${current_opts}")
+
 if(WIN32)
   add_definitions(-DUNICODE=1)
   add_compile_definitions(NOMINMAX)
@@ -22,6 +28,15 @@ if(CLR_CMAKE_HOST_UNIX)
     add_definitions(-DFEATURE_OBJCMARSHAL)
   endif(CLR_CMAKE_TARGET_APPLE)
 endif (CLR_CMAKE_HOST_UNIX)
+
+if(CLR_CMAKE_TARGET_OS STREQUAL wasi)
+  add_definitions(-DTARGET_UNIX)
+endif(CLR_CMAKE_TARGET_OS STREQUAL wasi)
+
+if(CLR_CMAKE_TARGET_ARCH_WASM AND CMAKE_USE_PTHREADS)
+  # NAOT-LLVM: threaded WebAssembly needs additional local fences at GC transitions.
+  add_definitions(-DFEATURE_LLVM_MANAGED_THREADS -DFEATURE_WASM_MANAGED_THREADS)
+endif(CLR_CMAKE_TARGET_ARCH_WASM AND CMAKE_USE_PTHREADS)
 
 if(CLR_CMAKE_TARGET_ANDROID)
     add_definitions(-DFEATURE_EMULATED_TLS)

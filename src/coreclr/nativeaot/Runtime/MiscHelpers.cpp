@@ -80,12 +80,18 @@ FCIMPLEND
 
 FCIMPL1(HANDLE, RhGetOSModuleFromPointer, PTR_VOID pPointerVal)
 {
+#ifdef TARGET_LLVM
+    // NAOT-LLVM: code compiled by LLVM is not registered with a code manager. Stack trace "IP"s are data
+    // addresses (precise virtual unwind info) in any case, so ask the OS for the containing module.
+    return PalGetModuleHandleFromPointer(pPointerVal);
+#else // !TARGET_LLVM
     ICodeManager * pCodeManager = GetRuntimeInstance()->GetCodeManagerForAddress(pPointerVal);
 
     if (pCodeManager != NULL)
         return (HANDLE)pCodeManager->GetOsModuleHandle();
 
     return NULL;
+#endif // !TARGET_LLVM
 }
 FCIMPLEND
 
@@ -424,6 +430,7 @@ FCIMPL1(uint8_t *, RhGetCodeTarget, uint8_t * pCodeOrg)
 }
 FCIMPLEND
 
+#ifndef TARGET_LLVM // NAOT-LLVM: LLVM targets compute stack traces in managed code.
 EXTERN_C int32_t QCALLTYPE RhpCalculateStackTraceWorker(void* pOutputBuffer, uint32_t outputBufferLength, void* pAddressInCurrentFrame);
 
 EXTERN_C int32_t QCALLTYPE RhpGetCurrentThreadStackTrace(void* pOutputBuffer, uint32_t outputBufferLength, void* pAddressInCurrentFrame)
@@ -434,6 +441,7 @@ EXTERN_C int32_t QCALLTYPE RhpGetCurrentThreadStackTrace(void* pOutputBuffer, ui
 
     return RhpCalculateStackTraceWorker(pOutputBuffer, outputBufferLength, pAddressInCurrentFrame);
 }
+#endif // !TARGET_LLVM
 
 EXTERN_C UInt32_BOOL QCALLTYPE DebugDebugger_IsNativeDebuggerAttached()
 {

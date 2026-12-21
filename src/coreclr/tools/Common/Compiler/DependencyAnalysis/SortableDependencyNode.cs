@@ -79,6 +79,8 @@ namespace ILCompiler.DependencyAnalysis
             TypeMetadataMapNode,
             ClassConstructorContextMap,
             ReflectionInvokeMapNode,
+            UnboxingStubTargetsMapNode,
+            UnboxingAndInstantiatingStubTargetsMapNode,
             DelegateMarshallingStubMapNode,
             StructMarshallingStubMapNode,
             ArrayMapNode,
@@ -104,6 +106,9 @@ namespace ILCompiler.DependencyAnalysis
             StackTraceEmbeddedMetadataNode,
             StackTraceMethodMappingNode,
             UnboxingStubMapNode,
+            // NAOT-LLVM: emit unwind information after assigning the stack trace method identifiers.
+            LlvmPreciseVirtualUnwindInfoNode,
+            LlvmStackTraceCallSitesNode,
             ArrayOfEmbeddedDataNode,
             InterfaceDispatchCellInfoSection,
             InterfaceDispatchCellSection,

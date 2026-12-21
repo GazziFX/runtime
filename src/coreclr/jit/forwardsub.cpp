@@ -1047,6 +1047,14 @@ bool Compiler::fgForwardSubStatement(Statement* stmt)
             return false;
         }
 
+#ifdef TARGET_WASM
+        // NAOT-LLVM: the merged statement starts with the removed one. Keep its IL offset, stack traces use it.
+        if (!nextStmt->GetDebugInfo().IsValid())
+        {
+            nextStmt->SetDebugInfo(stmt->GetDebugInfo());
+        }
+#endif // TARGET_WASM
+
         JITDUMP(" -- multi-use fwd subbing [%06u]; new next stmt is\n", dspTreeID(fwdSubNode));
         DISPSTMT(nextStmt);
 
@@ -1078,6 +1086,14 @@ bool Compiler::fgForwardSubStatement(Statement* stmt)
     {
         gtUpdateStmtSideEffects(nextStmt);
     }
+
+#ifdef TARGET_WASM
+    // NAOT-LLVM: the merged statement starts with the removed one. Keep its IL offset, stack traces use it.
+    if (!nextStmt->GetDebugInfo().IsValid())
+    {
+        nextStmt->SetDebugInfo(stmt->GetDebugInfo());
+    }
+#endif // TARGET_WASM
 
     JITDUMP(" -- fwd subbing [%06u]; new next stmt is\n", dspTreeID(fwdSubNode));
     DISPSTMT(nextStmt);

@@ -26,6 +26,12 @@ namespace System
 
     internal static class RuntimeExceptionHelpers
     {
+#if TARGET_LLVM && !TARGET_WINDOWS
+        // NAOT-LLVM: Small embedded images can omit exception formatting and crash dumps.
+        [FeatureSwitchDefinition("Internal.Runtime.MinimalFailFast")]
+        private static bool MinimalFailFast => false;
+#endif
+
         //------------------------------------------------------------------------------------------------------------
         // @TODO: this function is related to throwing exceptions out of Rtm. If we did not have to throw
         // out of Rtm, then we would note have to have the code below to get a classlib exception object given
@@ -36,6 +42,17 @@ namespace System
 
         [ThreadStatic]
         private static bool t_allocatingOutOfMemoryException;
+
+#if TARGET_LLVM
+        // NAOT-LLVM: Thread statics are not inlined on Wasm, so the storage of this one is allocated on the GC heap
+        // when it is first accessed. That is in "GetRuntimeException" for the first out-of-memory exception, where the
+        // allocation fails and throws again, recursing until the stack is exhausted. Allocate it when the thread starts.
+        // Native LLVM targets share the thread startup path (see "StartupCodeHelpers.Extensions.cs").
+        internal static void InitializeThread()
+        {
+            t_allocatingOutOfMemoryException = false;
+        }
+#endif
 
         // This is the classlib-provided "get exception" function that will be invoked whenever the runtime
         // needs to throw an exception back to a method in a non-runtime module. The classlib is expected
@@ -202,6 +219,11 @@ namespace System
                 return;
             }
 
+#if TARGET_LLVM && !TARGET_WINDOWS
+            // NAOT-LLVM: Unhandled exception notifications also enter this method directly.
+            if (MinimalFailFast)
+                return;
+#endif
             int previousState = Interlocked.CompareExchange(ref s_crashInfoPresent, -1, 0);
             if (previousState == 0)
             {
@@ -240,6 +262,24 @@ namespace System
             RhFailFastReason reason = RhFailFastReason.EnvironmentFailFast,
             IntPtr pExAddress = 0, IntPtr pExContext = 0)
         {
+#if TARGET_LLVM && !TARGET_WINDOWS
+            // NAOT-LLVM: Retain termination even when writing the diagnostic fails.
+            if (MinimalFailFast)
+            {
+                try
+                {
+                    if (Interlocked.CompareExchange(ref s_crashingThreadId, 1, 0) == 0)
+                    {
+                        Internal.Console.Error.Write(message ?? "Fatal runtime error.");
+                        Internal.Console.Error.WriteLine();
+                    }
+                }
+                catch { }
+                // Make the end of this path explicit to the IL scanner.
+                while (true)
+                    Interop.Sys.Abort();
+            }
+#endif
             int errorCode = 0;
 
             ulong currentThreadId = Thread.CurrentOSThreadId;

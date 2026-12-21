@@ -14,6 +14,11 @@ enum class TrapThreadsFlags
 {
     None = 0,
     TrapThreads = 1,
+#ifdef FEATURE_WASM_MANAGED_THREADS
+    // NAOT-LLVM: a process-wide barrier waits for each thread in cooperative mode to fence in a GC poll, see
+    // wasm/ProcessWideBarrier.cpp.
+    ProcessWideBarrier = 2,
+#endif // FEATURE_WASM_MANAGED_THREADS
 };
 
 class ThreadStore

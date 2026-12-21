@@ -1,0 +1,126 @@
+// Licensed to the .NET Foundation under one or more agreements.
+// The .NET Foundation licenses this file to you under the MIT license.
+
+#if __cplusplus
+#define public
+#else
+#pragma warning disable SA1400 // Element '<type>' should declare an access modifier
+namespace Internal.JitInterface;
+#endif
+
+public enum CorInfoLlvmEHModel
+{
+    CORINFO_LLVM_EH_CPP, // Landingpad-based LLVM IR; compatible with Itanium ABI.
+    CORINFO_LLVM_EH_WASM, // WinEH-based LLVM IR; custom WASM EH-based ABI.
+    CORINFO_LLVM_EH_EMULATED, // Invoke-free LLVM IR; "unwinding" performed via explicit checks and returns
+    CORINFO_LLVM_EH_NATIVE, // NAOT-LLVM: Use platform unwinding for the second pass (SEH or Itanium).
+};
+
+enum CorInfoLlvmJitTestKind
+{
+    CORINFO_LLVM_JIT_TEST_LSSA = 1
+};
+
+enum CorInfoLlvmSingleThreadedCompilationContextFlags
+{
+    CORINFO_LLVM_STCC_ROOT_DEBUG_TYPES = 1 << 1
+};
+
+enum CorJitApiId
+{
+    CJAI_StartSingleThreadedCompilation,
+    CJAI_FinishSingleThreadedCompilation,
+    CJAI_EmitDebugTypeInfo,
+    CJAI_EmitDebugMethodDecl,
+    CJAI_GetDataLayout,
+    CJAI_WriteBitcode,
+    // NAOT-LLVM: All modules must agree on the convention for direct managed calls.
+    CJAI_SelectManagedCallingConvention,
+    CJAI_Count
+};
+
+// NAOT-LLVM: A C ABI can pass and return the same struct differently from managed calls.
+enum CorInfoLlvmStructUse
+{
+    CORINFO_LLVM_MANAGED,
+    CORINFO_LLVM_NATIVE_ARG,
+    CORINFO_LLVM_NATIVE_RETURN,
+    CORINFO_LLVM_VECTORCALL_ARG,
+    CORINFO_LLVM_VECTORCALL_RETURN
+};
+
+// NAOT-LLVM: The field type that "getPrimitiveTypeForLlvmStruct" reports for an LLVM i128 (Int128 passed by value in
+// a native ABI). It is outside the range of CorInfoType.
+enum CorInfoLlvmStructField
+{
+    CORINFO_LLVM_FIELD_I128 = 0x40
+};
+
+// NAOT-LLVM: Reserve a private CorInfoCallConvExtension value for vectorcall.
+// The importer needs it when deciding whether a result uses a hidden buffer.
+enum CorInfoLlvmCallConv
+{
+    CORINFO_LLVM_VECTORCALL = 0x40
+};
+
+enum EEApiId
+{
+    EEAI_GetMangledMethodName,
+    EEAI_GetMangledSymbolName,
+    EEAI_GetMangledFilterFuncletName,
+    EEAI_GetSignatureForMethodSymbol,
+    EEAI_AddCodeReloc,
+    EEAI_GetPrimitiveTypeForLlvmStruct,
+    EEAI_GetTypeDescriptor,
+    EEAI_GetAlternativeFunctionName,
+    EEAI_GetExternalMethodAddress,
+    EEAI_GetDebugInfoForCurrentMethod,
+    EEAI_GetDebugInfoForInlinee,
+    EEAI_GetSingleThreadedCompilationContext,
+    EEAI_GetExceptionHandlingModel,
+    EEAI_GetExceptionThrownVariable,
+    EEAI_GetVirtualUnwindModel,
+    EEAI_GetSparseVirtualUnwindInfo,
+    EEAI_GetPreciseVirtualUnwindInfo,
+    EEAI_IsVirtualUnwindFrameVisible,
+    EEAI_IsStackTraceCallSiteTrackingEnabled,
+    EEAI_GetStackTraceCallSiteIndex,
+    EEAI_GetStackTraceIpForCallSite,
+    EEAI_GetJitTestInfo,
+    EEAI_GetNativeCallInfo,
+    EEAI_GetSymbolOffset,
+    // TODO-LLVM: swapped array data for big-endian targets; remove once the JIT-EE interface or ILC provides array data
+    // in the target byte order. See issue #395.
+    EEAI_GetArrayInitializationData,
+    EEAI_GetCompactAllocationSize,
+    EEAI_Count
+};
+
+enum CorInfoLlvmVirtualUnwindModel
+{
+    CILVUM_Sparse,
+    CILVUM_Precise
+};
+
+enum CorInfoLlvmDebugTypeKind
+{
+    CORINFO_LLVM_DEBUG_TYPE_UNDEF,
+    CORINFO_LLVM_DEBUG_TYPE_PRIMITIVE,
+    CORINFO_LLVM_DEBUG_TYPE_COMPOSITE,
+    CORINFO_LLVM_DEBUG_TYPE_ENUM,
+    CORINFO_LLVM_DEBUG_TYPE_ARRAY,
+    CORINFO_LLVM_DEBUG_TYPE_POINTER,
+    CORINFO_LLVM_DEBUG_TYPE_FORWARD,
+    CORINFO_LLVM_DEBUG_TYPE_FUNCTION,
+    CORINFO_LLVM_DEBUG_TYPE_COUNT
+};
+
+enum CorInfoLlvmDebugTypeForwardKind
+{
+    CORINFO_LLVM_DEBUG_TYPE_FORWARD_STRUCT,
+    CORINFO_LLVM_DEBUG_TYPE_FORWARD_ENUM
+};
+
+#if __cplusplus
+#undef public
+#endif

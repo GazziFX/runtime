@@ -1448,10 +1448,14 @@ void ReplaceVisitor::HandleStructStore(GenTree** use)
 
     assert(dstInvolvesReplacements);
 
+#ifndef TARGET_LLVM
+    // NAOT-LLVM: GT_STORE_LCL_VARS relies on native Lowering. With LLVM, keep the
+    // struct store and read its promoted fields back through the normal fallback.
     if (TryCreateStoreLclVars(use, dstLcl, dstFirstRep, dstEndRep))
     {
         return;
     }
+#endif
 
     unsigned size = dstLcl->GetLayout(m_compiler)->GetSize();
     MarkForReadBack(dstLcl, size DEBUGARG("cannot decompose store"));

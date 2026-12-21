@@ -248,6 +248,10 @@ namespace Internal.TypeSystem.Ecma
                     case CallingConvention.ThisCall:
                         flags.UnmanagedCallingConvention = MethodSignatureFlags.UnmanagedCallingConventionThisCall;
                         break;
+                    // NAOT-LLVM: Marshal fastcall delegates with the same convention as function pointers.
+                    case CallingConvention.FastCall when type.Context.Target.IsLlvmCodegen:
+                        flags.UnmanagedCallingConvention = MethodSignatureFlags.UnmanagedCallingConventionFastCall;
+                        break;
                     case CallingConvention.Winapi:
                         // Platform default
                         break;

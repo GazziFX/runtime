@@ -36,5 +36,18 @@ namespace Internal.IL
         {
             return _interopStateManager.GetPInvokeCalliStub(signature, moduleContext);
         }
+
+        public string GetDirectCallExternName(MethodDesc method)
+        {
+            bool directCall = _pInvokeILEmitterConfiguration.GenerateDirectCall(method, out string externName);
+            Debug.Assert(directCall);
+            Debug.Assert(externName != null);
+            return externName;
+        }
+
+        public bool GetWasmImportCallInfo(MethodDesc method, out string externName, out string moduleName)
+        {
+            return _pInvokeILEmitterConfiguration.GenerateWasmImportCall(method, out externName, out moduleName);
+        }
     }
 }

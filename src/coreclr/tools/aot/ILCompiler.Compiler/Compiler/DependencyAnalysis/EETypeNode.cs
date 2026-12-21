@@ -706,7 +706,11 @@ namespace ILCompiler.DependencyAnalysis
             // Number of interfaces will only be known later. Reserve the bytes for it.
             var interfaceCountReservation = objData.ReserveShort();
 
-            objData.EmitInt(_type.GetHashCode());
+            // NAOT-LLVM: the runtime computes the hash code of a composite type from its components when it's zero,
+            // and keeps it in the MethodTable, which only WebAssembly can write to.
+            bool isCompositeType = (_type.HasInstantiation && !_type.IsGenericDefinition) || _type.IsArray || _type.IsPointer || _type.IsByRef;
+            bool omitHashCode = isCompositeType && factory.Target.IsWasm && factory.MetadataManager.OmitCompositeTypeHashCodes;
+            objData.EmitInt(omitHashCode ? 0 : _type.GetHashCode());
 
             if (EmitVirtualSlots)
             {
@@ -738,7 +742,7 @@ namespace ILCompiler.DependencyAnalysis
             objData.EmitShort(interfaceCountReservation, checked((short)numberOfInterfaceSlots));
 
             OutputTypeManagerIndirection(factory, ref objData);
-            OutputWritableData(factory, ref objData);
+            OutputWritableData(factory, ref objData, relocsOnly); // NAOT-LLVM: inline cache initialization.
             OutputDispatchMap(factory, ref objData);
             OutputFinalizerMethod(factory, ref objData);
             OutputSealedVTable(factory, relocsOnly, ref objData);
@@ -1082,8 +1086,11 @@ namespace ILCompiler.DependencyAnalysis
                 objData.EmitPointerReloc(factory.TypeManagerIndirection);
         }
 
-        protected void OutputWritableData(NodeFactory factory, ref ObjectDataBuilder objData)
+        protected void OutputWritableData(NodeFactory factory, ref ObjectDataBuilder objData, bool relocsOnly) // NAOT-LLVM: inline cache initialization.
         {
+            if (TryOutputInlineTypeCache(factory, ref objData, relocsOnly)) // NAOT-LLVM: writable type data.
+                return;
+
             if (_writableDataNode != null)
             {
                 if (factory.Target.SupportsRelativePointers)

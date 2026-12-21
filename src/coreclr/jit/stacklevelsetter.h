@@ -3,6 +3,8 @@
 
 #pragma once
 
+#ifndef TARGET_LLVM
+
 #include "compiler.h"
 #include "phase.h"
 
@@ -42,3 +44,5 @@ private:
     bool framePointerRequired; // Is frame pointer required based on the analysis made by this phase.
 #endif                         // !FEATURE_FIXED_OUT_ARGS
 };
+
+#endif // !TARGET_LLVM

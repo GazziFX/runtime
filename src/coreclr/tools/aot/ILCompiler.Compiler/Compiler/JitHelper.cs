@@ -64,6 +64,8 @@ namespace ILCompiler
                     return context.GetHelperEntryPoint("ThrowHelpers"u8, "ThrowOverflowException"u8);
                 case ReadyToRunHelper.RngChkFail:
                     return context.GetHelperEntryPoint("ThrowHelpers"u8, "ThrowIndexOutOfRangeException"u8);
+                case ReadyToRunHelper.ThrowMisalign:
+                    return context.GetHelperEntryPoint("ThrowHelpers"u8, "ThrowDataMisalignedException"u8);
                 case ReadyToRunHelper.ThrowNullRef:
                     return context.GetHelperEntryPoint("ThrowHelpers"u8, "ThrowNullReferenceException"u8);
                 case ReadyToRunHelper.ThrowDivZero:

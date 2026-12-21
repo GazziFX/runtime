@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.Build.NoTargets">
+  <PropertyGroup>
+    <PackageId>runtime.$(TargetRid).Microsoft.DotNet.ILCompiler.LLVM</PackageId>
+    <PackageDescription>NativeAOT LLVM compiler and runtime for $(TargetRid)</PackageDescription>
+    <IncludeBuildOutput>false</IncludeBuildOutput>
+    <TargetsForTfmSpecificContentInPackage>$(TargetsForTfmSpecificContentInPackage);AddLlvmRuntimeFiles</TargetsForTfmSpecificContentInPackage>
+  </PropertyGroup>
+
+  <Target Name="AddLlvmRuntimeFiles" DependsOnTargets="ResolveLibrariesFromLocalBuild">
+    <ItemGroup>
+      <LibrariesRuntimeFiles Remove="@(LibrariesRuntimeFiles)"
+        Condition="$([System.String]::new('%(LibrariesRuntimeFiles.Identity)').StartsWith('$(HostSharedFrameworkDir)'))" />
+      <TfmSpecificPackageFile Include="$(CoreCLRILCompilerDir)*" Exclude="$(CoreCLRILCompilerDir)*.pdb" PackagePath="tools/" />
+      <TfmSpecificPackageFile Include="@(LibrariesRuntimeFiles)" PackagePath="runtimes/$(TargetRid)/lib/%(LibrariesRuntimeFiles.NativeSubDirectory)/"
+                              Condition="'%(LibrariesRuntimeFiles.IsNative)' != 'true' and '%(LibrariesRuntimeFiles.Extension)' != '.pdb'" />
+      <!-- NAOT-LLVM: avoid automatic native file copying by the SDK. -->
+      <TfmSpecificPackageFile Include="@(LibrariesRuntimeFiles)" PackagePath="runtimes/$(TargetRid)/native-hidden/%(LibrariesRuntimeFiles.NativeSubDirectory)/"
+                              Condition="'%(LibrariesRuntimeFiles.Extension)' != '.pdb'" />
+      <TfmSpecificPackageFile Include="$(CoreCLRAotSdkDir)*" Exclude="$(CoreCLRAotSdkDir)*.pdb" PackagePath="runtimes/$(TargetRid)/native-hidden/" />
+      <TfmSpecificPackageFile Include="$(CoreCLRAotSdkDir)llvm/*.dll" PackagePath="runtimes/$(TargetRid)/native-hidden/llvm/" />
+    </ItemGroup>
+  </Target>
+</Project>

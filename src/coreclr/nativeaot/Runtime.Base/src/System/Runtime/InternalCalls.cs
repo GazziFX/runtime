@@ -30,7 +30,7 @@ namespace System.Runtime
         ObjectiveCMarshalGetUnhandledExceptionPropagationHandler = 11,
     }
 
-    internal static class InternalCalls
+    internal static partial class InternalCalls
     {
         //
         // internal calls for allocation
@@ -143,13 +143,13 @@ namespace System.Runtime
         [MethodImpl(MethodImplOptions.InternalCall)]
         internal static extern void RhpValidateExInfoStack();
 
-#if TARGET_WINDOWS
+#if TARGET_WINDOWS && !TARGET_LLVM // NAOT-LLVM: SEH-based exception handling is not used
         [RuntimeImport(EntryPoint = "RhpFirstChanceExceptionNotification")]
         [MethodImpl(MethodImplOptions.InternalCall)]
         internal static extern void RhpFirstChanceExceptionNotification();
 #endif
 
-#if TARGET_WINDOWS
+#if TARGET_WINDOWS && !TARGET_LLVM // NAOT-LLVM: SEH-based exception handling is not used
         [RuntimeImport(EntryPoint = "RhpCopyContextFromExInfo")]
         [MethodImpl(MethodImplOptions.InternalCall)]
         internal static extern unsafe void RhpCopyContextFromExInfo(void* pOSContext, int cbOSContext, EH.PAL_LIMITED_CONTEXT* pPalContext);
