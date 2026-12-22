@@ -177,7 +177,7 @@ namespace
         unsigned promotions = 0, relocations = 0, reported = 0, moved = 0, copied = 0;
         LocalRootTable locals;
         unsigned localFrames = 0, localLive = 0, localReported = 0, localMoved = 0, homeMoved = 0, localPins = 0;
-        unsigned anchorMiss = 0, firstPinned = 0;
+        unsigned anchorMiss = 0, firstPinned = 0, sharedPins = 0;
         bool enableMoves = false;
         PTR_OBJECTREF anchor = nullptr;
 
@@ -393,6 +393,15 @@ namespace
                 {
                     if (roots[k].live && !roots[k].matched)
                     {
+                        // WinEH filters borrow their parent's roots. If the
+                        // exact value was already conservatively pinned in
+                        // another frame, this unapproved slot cannot move.
+                        // Never rely on a deferred (mirrored) shadow pin.
+                        if (!frames[f].approved && !mirrorCount && roots[k].seen)
+                        {
+                            ++sharedPins;
+                            continue;
+                        }
                         if (!firstMiss)
                             firstMiss = static_cast<uint32_t>(frames[f].method - uintptr_t(&__ImageBase));
                         consistent = false;
@@ -541,9 +550,9 @@ NOINLINE void LlvmCollectWithMaps(Thread* thread, uintptr_t* ret, unsigned gener
     fprintf(stderr, "LLVMGC mode=%u frames=%u paired=%u physical=%u shadow=%u matched=%u shadowOnly=%u "
                     "promotions=%u relocations=%u reported=%u mirrors=%u moved=%u copied=%u "
                     "distinct=%u seen=%u fallback=%u missRva=%u registrations=%u registeredSlots=%u "
-                    "localFrames=%u localLive=%u localReported=%u localMoved=%u homeMoved=%u localPins=%u cycles=%u anchorMiss=%u pinnedRva=%u\n",
+                    "localFrames=%u localLive=%u localReported=%u localMoved=%u homeMoved=%u localPins=%u cycles=%u anchorMiss=%u pinnedRva=%u sharedPins=%u\n",
             move ? 2 : 1, scan.frameCount, scan.paired, scan.physical, scan.shadow, scan.matched, scan.shadowOnly,
             scan.promotions, scan.relocations, scan.reported, scan.mirrorCount, scan.moved, scan.copied, scan.distinct, scan.seen, scan.fallback, scan.firstMiss,
             scan.registrations, scan.registeredSlots, scan.localFrames, scan.localLive, scan.localReported,
-            scan.localMoved, scan.homeMoved, scan.localPins, cycles, scan.anchorMiss, scan.firstPinned);
+            scan.localMoved, scan.homeMoved, scan.localPins, cycles, scan.anchorMiss, scan.firstPinned, scan.sharedPins);
 }

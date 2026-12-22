@@ -21,6 +21,7 @@
 #include "llvm/IR/Dominators.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/Support/Process.h"
+#include "llvm/Support/Signals.h"
 #include <fstream>
 #include <map>
 #include <set>
@@ -58,6 +59,10 @@ static StringRef shadowReason(Function& f, const PhysicalLocals& locals, bool pr
         {
             if (!allocation->isStaticAlloca())
                 return "dynamic-alloca";
+            // Win64 only guarantees 16-byte stack alignment. A wider
+            // request realigns RSP at run time, even for a fixed alloca.
+            if (allocation->getAlign() > Align(16))
+                return "realign";
         }
         if (isa<CallBrInst>(i))
             return "callbr";
@@ -88,10 +93,13 @@ static bool traceAddressOnly(Value* value, GlobalVariable* trace)
     return true;
 }
 
-static void prepareLeafAbi(Module& m, StringRef files)
+static constexpr StringLiteral DirectPrefix = "__naot_direct_v2_";
+
+static void prepareLeafAbi(Module& m, StringRef files, bool direct)
 {
     auto& ctx = m.getContext();
-    auto* tag = MDString::get(ctx, files.empty() ? "/FAILIFMISMATCH:NativeAotLeafABI=shadow" :
+    auto* tag = MDString::get(ctx, direct ? "/FAILIFMISMATCH:NativeAotLeafABI=v2" :
+                                  files.empty() ? "/FAILIFMISMATCH:NativeAotLeafABI=shadow" :
                                                    "/FAILIFMISMATCH:NativeAotLeafABI=v1");
     m.getOrInsertNamedMetadata("llvm.linker.options")->addOperand(MDNode::get(ctx, {tag}));
     auto* trace = m.getGlobalVariable("_stacktrace_methodRVA_to_token_mapping", true);
@@ -113,28 +121,55 @@ static void prepareLeafAbi(Module& m, StringRef files)
         auto code = check(getLazyBitcodeModule(buffer->getMemBufferRef(), other));
         for (auto& f : *code)
         {
-            if (f.isDeclaration() || !f.hasFnAttribute("dotnet.native-leaf"))
+            bool managed = direct && f.hasFnAttribute("dotnet.direct-abi");
+            if (f.isDeclaration() || (!managed && !f.hasFnAttribute("dotnet.native-leaf")))
                 continue;
             StringRef original = f.getName();
-            if (!original.consume_front("__naot_leaf_v1_"))
+            if (!managed && !original.consume_front("__naot_leaf_v1_"))
                 fail("unversioned native leaf");
+            std::string symbol = managed ? (DirectPrefix + original).str() : f.getName().str();
             auto* old = m.getFunction(original);
             if (!old || old->use_empty())
                 continue;
-            if (!old->isDeclaration() || old->arg_size() != f.arg_size() + 1 ||
+            if (!old->isDeclaration() || old->arg_size() != f.arg_size() + !managed ||
                 !old->getArg(0)->getType()->isPointerTy() || !traceAddressOnly(old, trace) ||
-                m.getNamedValue(f.getName()))
-                fail("unexpected address of a native leaf: " + original);
+                m.getNamedValue(symbol))
+                fail("unexpected address of a direct target: " + original);
             auto* type = FunctionType::get(old->getReturnType(), old->getFunctionType()->params().drop_front(), false);
-            auto* native = Function::Create(type, GlobalValue::ExternalLinkage, f.getName(), m);
+            auto* native = Function::Create(type, GlobalValue::ExternalLinkage, symbol, m);
             old->replaceAllUsesWith(native);
             old->eraseFromParent();
         }
     }
 }
 
+#include "DirectAbi.h"
+
+// The importer can type a non-GC static base as a byref for stress.
+// The helper's result is dead here and the base denotes image data.
+// Keep the stress call and its unique flag, without fabricating a GC root.
+static void normalizeStaticStress(Function& f)
+{
+    for (auto& i : instructions(f))
+    {
+        auto* call = dyn_cast<CallInst>(&i);
+        if (!call || !call->use_empty() || call->arg_size() != 3 || !call->getCalledFunction() ||
+            call->getCalledFunction()->getName() != "RhpGcStressOnce")
+            continue;
+        auto* cast = dyn_cast<AddrSpaceCastInst>(call->getArgOperand(1));
+        if (!cast || !cast->hasOneUse() || cast->getSrcAddressSpace() || cast->getDestAddressSpace() != 1)
+            continue;
+        auto* base = dyn_cast<CallInst>(cast->getOperand(0));
+        if (!base || !base->getCalledFunction() ||
+            !base->getCalledFunction()->getName().starts_with("__GetNonGCStaticBase_"))
+            continue;
+        call->setArgOperand(1, Constant::getNullValue(cast->getType()));
+        cast->eraseFromParent();
+    }
+}
+
 static void rewrite(StringRef input, StringRef output, StringRef manifest = {}, bool automatic = false,
-                    StringRef leafModules = {})
+                    StringRef leafModules = {}, bool direct = false)
 {
     LLVMContext ctx;
     auto buffer = check(errorOrToExpected(MemoryBuffer::getFile(input)));
@@ -145,13 +180,20 @@ static void rewrite(StringRef input, StringRef output, StringRef manifest = {}, 
         fail("expected verified Windows x64 bitcode");
 
     if (automatic)
-        prepareLeafAbi(m, leafModules);
+        prepareLeafAbi(m, leafModules, direct);
     linkAllBuiltinGCs();
     LoopAnalysisManager loops;
     FunctionAnalysisManager functions;
     CGSCCAnalysisManager scc;
     ModuleAnalysisManager modules;
-    PassBuilder builder;
+    PassInstrumentationCallbacks callbacks;
+    bool tracePass = sys::Process::GetEnv("ILC_TRACE_GC_PASSES").has_value();
+    if (tracePass)
+        callbacks.registerBeforeAnalysisCallback([](StringRef name, Any unit) {
+            if (auto* f = any_cast<const Function*>(&unit))
+                errs() << name << " " << (*f)->getName() << "\n";
+        });
+    PassBuilder builder(nullptr, PipelineTuningOptions(), std::nullopt, &callbacks);
     builder.registerLoopAnalyses(loops);
     builder.registerFunctionAnalyses(functions);
     builder.registerCGSCCAnalyses(scc);
@@ -169,6 +211,8 @@ static void rewrite(StringRef input, StringRef output, StringRef manifest = {}, 
         if (f.isDeclaration() || !f.hasGC() || f.getGC() != "coreclr")
             continue;
         auto& tli = functions.getResult<TargetLibraryAnalysis>(f);
+        if (direct)
+            normalizeStaticStress(f);
         if (automatic)
         {
             unsigned count;
@@ -187,6 +231,8 @@ static void rewrite(StringRef input, StringRef output, StringRef manifest = {}, 
         }
         else
             locals.prepare(f);
+        if (direct && m.getFunction("GC_Collect"))
+            locals.protectCollectionByrefs(f);
         StringRef why = shadowReason(f, locals);
         if (!why.empty())
         {
@@ -198,6 +244,25 @@ static void rewrite(StringRef input, StringRef output, StringRef manifest = {}, 
             continue;
         }
         ++included;
+    }
+    locals.protectByrefs();
+    // Never let an unprotected stack-to-managed cast reach RS4GC.
+    for (auto& f : m)
+        if (f.hasGC() && f.getGC() == "coreclr")
+            for (auto& i : instructions(f))
+                if (auto* cast = dyn_cast<AddrSpaceCastInst>(&i))
+                    if (cast->getDestAddressSpace() == 1)
+                        fail("unprotected address space cast in " + f.getName());
+    if (direct)
+    {
+        functions.clear();
+        lowerDirectAbi(m, locals);
+    }
+    for (Function& f : m)
+    {
+        if (f.isDeclaration() || !f.hasGC() || f.getGC() != "coreclr")
+            continue;
+        auto& tli = functions.getResult<TargetLibraryAnalysis>(f);
         if (f.hasPersonalityFn())
             seh.prepare(f);
         for (Instruction& i : instructions(f))
@@ -209,13 +274,19 @@ static void rewrite(StringRef input, StringRef output, StringRef manifest = {}, 
             required.emplace(id++, f.getName().str());
         }
     }
-    locals.protectByrefs();
+    if (tracePass) errs() << "Verifying input\n";
     if (verifyModule(m, &errs()))
         fail("invalid WinEH analysis graph");
     ModulePassManager passes;
     passes.addPass(RewriteStatepointsForGC());
     passes.addPass(createModuleToFunctionPassAdaptor(SafepointIRVerifierPass()));
+    if (tracePass)
+    {
+        functions.clear();
+        errs() << "Rewriting statepoints\n";
+    }
     passes.run(m, modules);
+    if (tracePass) errs() << "Describing physical locals\n";
     locals.describe();
     if (verifyModule(m, &errs()))
         fail("invalid rewritten IR");
@@ -232,6 +303,7 @@ static void rewrite(StringRef input, StringRef output, StringRef manifest = {}, 
             if (os.has_error())
                 fail("cannot write WinEH statepoints");
         }
+        if (tracePass) errs() << "Restoring WinEH\n";
         seh.restore();
         // WinEHPrepare deletes unused projections, including those on ordinary
         // calls within a protected function. Keep the IR and COFF census equal.
@@ -310,7 +382,9 @@ static Sites readSites(StringRef bitcode, std::set<std::string>* shared = nullpt
                 if (!token)
                     continue;
                 StringRef owner = token->getName();
-                if (owner.consume_front("__unwind_info_") && owner != f.getName())
+                StringRef actual = f.getName();
+                actual.consume_front(DirectPrefix);
+                if (owner.consume_front("__unwind_info_") && owner != actual)
                     shared->insert(owner.str());
             }
         }
@@ -369,7 +443,8 @@ static void compile(int argc, char** argv)
     const std::string optimized = (input + ".opt").str();
     const std::string rewritten = (input + ".sp").str();
     bool automatic = argc >= 7 && StringRef(argv[6]) == "--auto-frames";
-    bool leaves = automatic && argc >= 9 && StringRef(argv[7]) == "--leaf-abi";
+    bool direct = automatic && argc >= 9 && StringRef(argv[7]) == "--direct-abi";
+    bool leaves = direct || (automatic && argc >= 9 && StringRef(argv[7]) == "--leaf-abi");
     bool physical = argc >= 8 && StringRef(argv[6]) == "--physical-locals";
     auto run = [&](StringRef source, StringRef dest, ArrayRef<StringRef> flags) {
         SmallVector<StringRef, 32> args{clang, "-x", "ir", source, "-o", dest};
@@ -384,7 +459,7 @@ static void compile(int argc, char** argv)
     // The second invocation performs machine code generation only. In particular
     // there must be no more inlining or ordinary IR optimization after RS4GC.
     run(input, optimized, {"-emit-llvm"});
-    rewrite(optimized, rewritten, physical ? argv[7] : "", automatic, leaves ? argv[8] : "");
+    rewrite(optimized, rewritten, physical ? argv[7] : "", automatic, leaves ? argv[8] : "", direct);
     // Machine tail duplication can clone a shared resume/rethrow site
     // under the same ID. Preserve the one-to-one mapping verified below.
     run(rewritten, object, {"-Xclang", "-disable-llvm-passes", "-mllvm", "-disable-early-taildup",
@@ -394,6 +469,8 @@ static void compile(int argc, char** argv)
 
 int main(int argc, char** argv)
 {
+    if (sys::Process::GetEnv("ILC_TRACE_GC_PASSES"))
+        sys::PrintStackTraceOnErrorSignal(argv[0]);
     bool checkAuto = argc == 5 && StringRef(argv[4]) == "--auto-frames" &&
                      (StringRef(argv[1]) == "--verify-gc" || StringRef(argv[1]) == "--verify");
     if (checkAuto)
@@ -431,7 +508,7 @@ int main(int argc, char** argv)
             audit.cursor != image->bytes(indexed ? ".llvgc" : ".llvm_st").data.size())))
             fail("empty or incomplete linked stack map");
         for (auto& name : shared)
-            if (audit.declared.count(name))
+            if (audit.declared.count(name) || audit.declared.count((DirectPrefix + name).str()))
                 fail("shared physical unwind token " + name);
         if (image)
             audit.verifyLocals(*image);
@@ -461,6 +538,11 @@ int main(int argc, char** argv)
     if (argc == 5 && StringRef(argv[2]) == "-o" && StringRef(argv[4]) == "--auto-frames")
     {
         rewrite(argv[1], argv[3], {}, true);
+        return 0;
+    }
+    if (argc == 6 && StringRef(argv[2]) == "-o" && StringRef(argv[4]) == "--direct-abi")
+    {
+        rewrite(argv[1], argv[3], {}, true, argv[5], true);
         return 0;
     }
     if (argc == 6 && StringRef(argv[2]) == "-o" && StringRef(argv[4]) == "--physical-locals")

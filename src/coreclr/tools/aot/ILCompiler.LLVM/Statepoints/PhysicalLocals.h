@@ -39,9 +39,14 @@ struct PhysicalLocals
     // Do not infer root kinds from pointer-sized stores. The JIT checks
     // the original LSSA layout and pinned locals. Recheck all remaining
     // uses of the shadow argument after Clang's interprocedural passes.
-    static bool candidate(Function* f, unsigned& count)
+    static bool candidate(Function* f, unsigned& count, bool byrefCallee = false)
     {
-        if (!f || f->isDeclaration() || !f->hasGC() || f->getGC() != "coreclr" ||
+        // A callee can lose its GC strategy while processing the module.
+        // That does not change the type of its parameter or the provenance
+        // of a caller's fixed local. Keep this proof stable until protectByrefs.
+        if (!f || f->isDeclaration() ||
+            (!(f->hasGC() && f->getGC() == "coreclr") &&
+             !(byrefCallee && f->hasFnAttribute("dotnet.shadow-only"))) ||
             f->arg_empty() || f->hasPersonalityFn() ||
             !f->getAttributes().hasParamAttr(0, "dotnet.shadow") ||
             !f->getArg(0)->getType()->isPointerTy())
@@ -314,9 +319,55 @@ struct PhysicalLocals
     }
 
     // RS4GC cannot derive a heap base from addrspacecast. Keep the
-    // stack address opaque to that analysis for exactly one call argument,
-    // then restore the cast. This marker never reaches code generation.
+    // stack address opaque to that analysis, then restore the cast. This
+    // marker never reaches code generation.
     Function* marker = nullptr;
+    void protect(AddrSpaceCastInst* c)
+    {
+        IRBuilder<> builder(c);
+        if (!marker)
+        {
+            auto* type = FunctionType::get(builder.getPtrTy(1), {builder.getPtrTy()}, false);
+            marker = Function::Create(type, GlobalValue::ExternalLinkage, "dotnet.stack.byref", c->getModule());
+            marker->addFnAttr("gc-leaf-function");
+        }
+        c->replaceAllUsesWith(builder.CreateCall(marker, {c->getOperand(0)}));
+        c->eraseFromParent();
+    }
+
+    // An inlined blocking collection may be inside a mixed legacy frame.
+    // Its byrefs to fixed offsets of the incoming shadow region are stable
+    // native addresses, even if copied to another local. This ONLY enables
+    // the PC map. Legacy slots and their pointees retain their normal pins.
+    void protectCollectionByrefs(Function& f)
+    {
+        if (f.arg_empty() || f.hasPersonalityFn() || homes.count(&f) || f.hasFnAttribute("dotnet.forwarding-frame") ||
+            !f.getAttributes().hasParamAttr(0, "dotnet.shadow"))
+            return;
+        bool collect = false;
+        SmallVector<AddrSpaceCastInst*, 2> casts;
+        for (auto& i : instructions(f))
+        {
+            if (auto* cb = dyn_cast<CallInst>(&i))
+                collect |= cb->getCalledFunction() && cb->getCalledFunction()->getName() == "GC_Collect";
+            auto* c = dyn_cast<AddrSpaceCastInst>(&i);
+            if (!c || c->getDestAddressSpace() != 1 || c->getSrcAddressSpace() != 0)
+                continue;
+            auto* gep = dyn_cast<GetElementPtrInst>(c->getOperand(0));
+            APInt offset(64, 0);
+            if (!gep || !gep->isInBounds() || gep->getPointerOperand() != f.getArg(0) ||
+                !gep->accumulateConstantOffset(f.getParent()->getDataLayout(), offset) || offset.isNegative())
+                return;
+            casts.push_back(c);
+        }
+        if (collect && !casts.empty())
+        {
+            for (auto* c : casts)
+                protect(c);
+            f.addFnAttr("dotnet.collection-byrefs", std::to_string(casts.size()));
+        }
+    }
+
     void protectByrefs()
     {
         for (auto [method, block] : homes)
@@ -327,18 +378,7 @@ struct PhysicalLocals
                     if (c->getType()->getPointerAddressSpace() == 1 && isLocalByref(c))
                         casts.push_back(c);
             for (auto* c : casts)
-            {
-                IRBuilder<> builder(c);
-                if (!marker)
-                {
-                    auto* type = FunctionType::get(builder.getPtrTy(1), {builder.getPtrTy()}, false);
-                    marker = Function::Create(type, GlobalValue::ExternalLinkage,
-                                              "dotnet.stack.byref", method->getParent());
-                    marker->addFnAttr("gc-leaf-function");
-                }
-                c->replaceAllUsesWith(builder.CreateCall(marker, {c->getOperand(0)}));
-                c->eraseFromParent();
-            }
+                protect(c);
         }
     }
 
@@ -360,7 +400,7 @@ struct PhysicalLocals
         {
             auto* call = dyn_cast<CallInst>(use.getUser());
             if (!call || cast->getNextNode() != call || !call->isArgOperand(&use) ||
-                !call->getCalledFunction() || (automatic ? !candidate(call->getCalledFunction(), words) :
+                !call->getCalledFunction() || (automatic ? !candidate(call->getCalledFunction(), words, true) :
                  !requested.count(call->getCalledFunction()->getName().str())) ||
                 !call->getAttributes().hasParamAttr(call->getArgOperandNo(&use), "dotnet.byref"))
                 return false;

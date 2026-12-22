@@ -2,8 +2,8 @@
 // The .NET Foundation licenses this file to you under the MIT license.
 
 // The closed-world call graph is still available here, before the JIT
-// serializes independent modules. Only direct scalar leaves can opt out of
-// the hidden argument. An old caller must not link to the new definition.
+// serializes independent modules. An old caller must not link to a new
+// definition. Non-leaves are lowered after optimization and frame selection.
 namespace
 {
 bool IsLeafScalar(llvm::Type* type)
@@ -11,15 +11,19 @@ bool IsLeafScalar(llvm::Type* type)
     return type->isIntegerTy(32) || type->isIntegerTy(64) || type->isFloatTy() || type->isDoubleTy();
 }
 
-bool HasLeafSignature(llvm::Function& fn)
+bool HasLeafSignature(llvm::Function& fn, bool managed = false)
 {
+    auto parameter = [managed](llvm::Type* t) {
+        return IsLeafScalar(t) || (managed && t->isPointerTy() && t->getPointerAddressSpace() == 1);
+    };
     if (fn.isVarArg() || fn.arg_empty() || !fn.getArg(0)->getType()->isPointerTy() ||
-        fn.getArg(0)->getType()->getPointerAddressSpace() != 0 || !IsLeafScalar(fn.getReturnType()) ||
+        fn.getArg(0)->getType()->getPointerAddressSpace() != 0 ||
+        !(parameter(fn.getReturnType()) || (managed && fn.getReturnType()->isVoidTy())) ||
         fn.hasComdat() || fn.hasPersonalityFn() || fn.hasPrefixData() || fn.hasPrologueData() ||
         fn.hasFnAttribute(llvm::Attribute::AllocSize) || fn.hasAddressTaken())
         return false;
     for (unsigned i = 1; i < fn.arg_size(); ++i)
-        if (!IsLeafScalar(fn.getArg(i)->getType()))
+        if (!parameter(fn.getArg(i)->getType()))
             return false;
     return true;
 }
@@ -84,14 +88,25 @@ void SelectScalarLeafAbi(SingleThreadedCompilationContext** contexts, int count,
                          const llvm::StringSet<>& candidates)
 {
     llvm::StringMap<std::string> leaves;
+    llvm::StringSet<> direct;
+    bool extended = (JitConfig.JitLlvmCompact() & 0x100) != 0;
     llvm::StringSet<> rejected;
     for (int i = 0; i < count; ++i)
     {
         for (auto& fn : contexts[i]->Module)
         {
-            if (fn.isDeclaration() || !candidates.contains(fn.getName()) || !HasLeafSignature(fn) ||
-                !fn.hasGC() || fn.getGC() != "coreclr" || !fn.getArg(0)->use_empty() ||
-                !fn.getAttributes().hasParamAttr(0, "dotnet.shadow") || fn.hasFnAttribute("dotnet.gc-prefix"))
+            if (fn.isDeclaration() || !candidates.contains(fn.getName()) ||
+                !fn.hasGC() || fn.getGC() != "coreclr" || !fn.getAttributes().hasParamAttr(0, "dotnet.shadow"))
+                continue;
+            if (extended && fn.hasFnAttribute("dotnet.gc-prefix") && HasLeafSignature(fn, true) &&
+                !fn.hasFnAttribute(llvm::Attribute::AlwaysInline) && !fn.getArg(0)->use_empty())
+            {
+                if (!leaves.try_emplace(fn.getName(), LeafTypeKey(fn)).second)
+                    rejected.insert(fn.getName());
+                direct.insert(fn.getName());
+                continue;
+            }
+            if (!HasLeafSignature(fn) || !fn.getArg(0)->use_empty() || fn.hasFnAttribute("dotnet.gc-prefix"))
                 continue;
             bool leaf = true;
             for (auto& block : fn)
@@ -111,16 +126,19 @@ void SelectScalarLeafAbi(SingleThreadedCompilationContext** contexts, int count,
             auto match = leaves.find(fn.getName());
             if (match == leaves.end())
                 continue;
-            if (!HasLeafSignature(fn) || LeafTypeKey(fn) != match->second ||
-                fn.getParent()->getNamedValue(("__naot_leaf_v1_" + fn.getName()).str()))
+            bool managed = direct.contains(fn.getName());
+            llvm::StringRef prefix = managed ? "__naot_direct_v2_" : "__naot_leaf_v1_";
+            if (!HasLeafSignature(fn, managed) || LeafTypeKey(fn) != match->second ||
+                fn.getParent()->getNamedValue((prefix + fn.getName()).str()))
             {
                 rejected.insert(fn.getName());
                 continue;
             }
             for (auto* use : fn.users())
             {
-                auto* call = llvm::dyn_cast<llvm::CallInst>(use);
-                if (!call || call->getCalledFunction() != &fn || call->isMustTailCall() ||
+                auto* call = llvm::dyn_cast<llvm::CallBase>(use);
+                if (!call || (!llvm::isa<llvm::CallInst>(call) && !(managed && llvm::isa<llvm::InvokeInst>(call))) ||
+                    call->getCalledFunction() != &fn || call->isMustTailCall() ||
                     call->hasOperandBundles() || call->getFunctionType() != fn.getFunctionType() ||
                     call->getAttributes().hasFnAttr(llvm::Attribute::AllocSize))
                 {
@@ -139,7 +157,17 @@ void SelectScalarLeafAbi(SingleThreadedCompilationContext** contexts, int count,
             if (called.contains(fn.getName()) && !rejected.contains(fn.getName()))
                 work.push_back(&fn);
         for (auto* fn : work)
-            RewriteScalarLeaf(*fn);
+        {
+            if (direct.contains(fn->getName()))
+            {
+                // Preserve both the call boundary and the original shadow
+                // operand through Clang and physical slot analysis.
+                fn->addFnAttr("dotnet.direct-abi");
+                fn->addFnAttr(llvm::Attribute::NoInline);
+            }
+            else
+                RewriteScalarLeaf(*fn);
+        }
     }
 }
 }
