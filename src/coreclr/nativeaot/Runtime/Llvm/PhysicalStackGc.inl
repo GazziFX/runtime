@@ -7,47 +7,8 @@
 #include <cstdio>
 #include "CompactGcInfo.h"
 
-extern "C" IMAGE_DOS_HEADER __ImageBase;
-
 namespace
 {
-    struct MapBytes
-    {
-        const uint8_t* data = nullptr;
-        size_t size = 0;
-
-        bool Contains(size_t at, size_t count) const
-        {
-            return at <= size && count <= size - at;
-        }
-
-        template<typename T> T Read(size_t at) const
-        {
-            T result;
-            memcpy(&result, data + at, sizeof(T));
-            return result;
-        }
-
-        void Find(const char* name)
-        {
-            auto* base = reinterpret_cast<const uint8_t*>(&__ImageBase);
-            auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + __ImageBase.e_lfanew);
-            auto* section = IMAGE_FIRST_SECTION(nt);
-            for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++section)
-            {
-                if (strncmp(reinterpret_cast<const char*>(section->Name), name, sizeof(section->Name)) != 0)
-                    continue;
-                size_t limit = nt->OptionalHeader.SizeOfImage;
-                if (section->VirtualAddress < limit && section->Misc.VirtualSize <= limit - section->VirtualAddress)
-                {
-                    data = base + section->VirtualAddress;
-                    size = section->Misc.VirtualSize;
-                }
-                return;
-            }
-        }
-    };
-
     // The test image must explicitly opt in each audited method by address.
     // Unknown methods, including frames with a fixed local, keep their pins.
     struct PhysicalMaps
@@ -148,12 +109,13 @@ namespace
         {
             uintptr_t method;
             unsigned first, end;
-            bool approved;
+            bool approved, independent;
+            unsigned locals, updated;
         };
         struct Root
         {
             PTR_OBJECTREF slot;
-            bool matched, seen;
+            bool matched, seen, live;
         };
         struct Mirror
         {
@@ -170,6 +132,9 @@ namespace
         unsigned registrations = 0, registeredSlots = 0;
         uint32_t firstMiss = 0;
         unsigned promotions = 0, relocations = 0, reported = 0, moved = 0, copied = 0;
+        LocalRootTable locals;
+        unsigned localFrames = 0, localLive = 0, localReported = 0, localMoved = 0, homeMoved = 0, localPins = 0;
+        unsigned anchorMiss = 0;
         bool enableMoves = false;
         PTR_OBJECTREF anchor = nullptr;
 
@@ -227,11 +192,18 @@ namespace
                         {
                             if (rootCount == MaxRoots)
                                 return false;
-                            roots[rootCount++] = {slot, false, false};
+                            roots[rootCount++] = {slot, false, false, false};
                         }
                     }
                 }
-                frames[frameCount++] = {site.method, first, rootCount, tables.IsApproved(site.method)};
+                auto* entry = locals.Find(site.method, true);
+                auto count = entry ? static_cast<unsigned>(entry->count) : 0;
+                if (count > rootCount - first)
+                    return false;
+                for (unsigned i = 1; i < count; ++i)
+                    if (roots[first + i].slot != roots[first].slot + i)
+                        return false;
+                frames[frameCount++] = {site.method, first, rootCount, entry || tables.IsApproved(site.method), entry != nullptr, count, 0};
                 ret = reinterpret_cast<uintptr_t*>(rsp + site.frameSize);
             }
             enableMoves = allow && frameCount < MaxFrames;
@@ -250,12 +222,14 @@ namespace
         {
             ++promotions;
             bool consistent = true;
+            localFrames = localLive = 0;
             seen = distinct = firstMiss = 0;
             mirrorCount = physical = shadow = matched = paired = shadowOnly = 0;
             for (unsigned i = 0; i < rootCount; ++i)
             {
                 roots[i].matched = roots[i].seen = false;
-                if (InHeap(roots[i].slot))
+                roots[i].live = InHeap(roots[i].slot);
+                if (roots[i].live)
                 {
                     ++physical;
                     unsigned j = 0;
@@ -277,11 +251,14 @@ namespace
             while (walker.Next(slots, map, method))
             {
                 top = (PTR_OBJECTREF)walker.Top();
+                auto* entry = locals.FromToken(walker.Top(), slots, map);
+                if (entry)
+                    method = entry->method;
                 Frame* frame = nullptr;
                 if (method && depth < frameCount)
                 {
                     unsigned j = depth;
-                    while (j < frameCount && frames[j].method != method)
+                    while (j < frameCount && (frames[j].method != method || frames[j].independent != (entry != nullptr)))
                         ++j;
                     if (j < frameCount)
                     {
@@ -289,6 +266,15 @@ namespace
                         depth = j + 1;
                         ++paired;
                     }
+                }
+                if (entry)
+                {
+                    if (!frame)
+                    {
+                        LocalRootTable::Pin(ThreadStore::RawGetCurrentThread(), entry, walker.Top(), fn, sc);
+                        ++localPins;
+                    }
+                    continue;
                 }
                 if (!map)
                     continue;
@@ -341,9 +327,18 @@ namespace
             EnumGcRefsInRegionConservatively(bottom, (PTR_OBJECTREF)walker.Top(), fn, sc);
             for (unsigned f = 0; f < frameCount; ++f)
             {
+                // The return PC alone defines these roots. A legacy token,
+                // same-value alias and shadow mirror are all unnecessary.
+                if (frames[f].independent)
+                {
+                    ++localFrames;
+                    for (unsigned k = frames[f].first; k < frames[f].end; ++k)
+                        localLive += roots[k].live;
+                    continue;
+                }
                 for (unsigned k = frames[f].first; k < frames[f].end; ++k)
                 {
-                    if (InHeap(roots[k].slot) && !roots[k].matched)
+                    if (roots[k].live && !roots[k].matched)
                     {
                         if (!firstMiss)
                             firstMiss = static_cast<uint32_t>(frames[f].method - uintptr_t(&__ImageBase));
@@ -361,6 +356,12 @@ namespace
                     EnumGcRefConservatively(mirrors[i].shadow, fn, sc);
                 mirrorCount = 0;
             }
+            if (!enableMoves)
+                for (unsigned f = 0; f < frameCount; ++f)
+                    if (frames[f].independent)
+                        for (unsigned i = frames[f].first; i < frames[f].end; ++i)
+                            if (roots[i].live)
+                                EnumGcRefConservatively(roots[i].slot, fn, sc);
         }
 
         void Scan(PTR_OBJECTREF bottom, PTR_OBJECTREF top, ScanFunc* fn, ScanContext* sc)
@@ -381,15 +382,26 @@ namespace
                     continue;
                 for (unsigned i = frames[f].first; i < frames[f].end; ++i)
                 {
-                    if (!roots[i].matched)
+                    if (frames[f].independent ? !roots[i].live : !roots[i].matched)
                         continue;
                     auto slot = roots[i].slot;
                     auto before = *slot;
                     EnumGcRef(slot, GCRK_Byref, fn, sc);
                     if (sc->promotion)
+                    {
                         ++reported;
+                        localReported += frames[f].independent;
+                    }
                     else if (*slot != before)
+                    {
                         ++moved;
+                        if (frames[f].independent)
+                        {
+                            ++frames[f].updated;
+                            ++localMoved;
+                            homeMoved += i - frames[f].first < frames[f].locals;
+                        }
+                    }
                 }
             }
             // Never enumerate the shadow aliases a second time. Rebuild them
@@ -410,8 +422,13 @@ namespace
 
     static bool TryScanPhysical(Thread* thread, PTR_OBJECTREF bottom, PTR_OBJECTREF top, ScanFunc* fn, ScanContext* sc)
     {
-        if (!t_physicalScan || thread != ThreadStore::RawGetCurrentThread() || t_physicalScan->anchor != top)
+        if (!t_physicalScan || thread != ThreadStore::RawGetCurrentThread())
             return false;
+        if (t_physicalScan->anchor != top)
+        {
+            ++t_physicalScan->anchorMiss;
+            return false;
+        }
         t_physicalScan->Scan(bottom, top, fn, sc);
         return true;
     }
@@ -449,7 +466,12 @@ NOINLINE void LlvmCollectWithMaps(Thread* thread, uintptr_t* ret, unsigned gener
         ++scan.fallback;
     if (ready)
         t_physicalScan = &scan;
-    GCHeapUtilities::GetGCHeap()->GarbageCollect(generation, lowMemory, mode);
+    // A competing collector can satisfy a blocking request while we
+    // wait for gc_lock. Do not count this as a physical scan on this TLS.
+    auto* heap = GCHeapUtilities::GetGCHeap();
+    unsigned gcBefore = heap->GetGcCount();
+    heap->GarbageCollect(generation, lowMemory, mode);
+    unsigned cycles = heap->GetGcCount() - gcBefore;
     if (ready)
         t_physicalScan = nullptr;
     thread->EnablePreemptiveMode();
@@ -458,10 +480,17 @@ NOINLINE void LlvmCollectWithMaps(Thread* thread, uintptr_t* ret, unsigned gener
         fprintf(stderr, "LLVMWALK frames=%u slots=%u count=%u ticks=%lld frequency=%lld\n",
                 scan.frameCount, scan.rootCount, Repeats, stop.QuadPart - start.QuadPart, frequency.QuadPart);
 
+    for (unsigned f = 0; f < scan.frameCount; ++f)
+        if (scan.frames[f].independent)
+            fprintf(stderr, "LLVMLOCAL rva=%u updated=%u\n",
+                    static_cast<unsigned>(scan.frames[f].method - uintptr_t(&__ImageBase)), scan.frames[f].updated);
+
     fprintf(stderr, "LLVMGC mode=%u frames=%u paired=%u physical=%u shadow=%u matched=%u shadowOnly=%u "
                     "promotions=%u relocations=%u reported=%u mirrors=%u moved=%u copied=%u "
-                    "distinct=%u seen=%u fallback=%u missRva=%u registrations=%u registeredSlots=%u\n",
+                    "distinct=%u seen=%u fallback=%u missRva=%u registrations=%u registeredSlots=%u "
+                    "localFrames=%u localLive=%u localReported=%u localMoved=%u homeMoved=%u localPins=%u cycles=%u anchorMiss=%u\n",
             move ? 2 : 1, scan.frameCount, scan.paired, scan.physical, scan.shadow, scan.matched, scan.shadowOnly,
             scan.promotions, scan.relocations, scan.reported, scan.mirrorCount, scan.moved, scan.copied, scan.distinct, scan.seen, scan.fallback, scan.firstMiss,
-            scan.registrations, scan.registeredSlots);
+            scan.registrations, scan.registeredSlots, scan.localFrames, scan.localLive, scan.localReported,
+            scan.localMoved, scan.homeMoved, scan.localPins, cycles, scan.anchorMiss);
 }

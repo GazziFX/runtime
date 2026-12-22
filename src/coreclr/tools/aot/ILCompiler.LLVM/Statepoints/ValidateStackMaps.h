@@ -44,7 +44,7 @@ struct Image
         {
             StringRef name = check(section.getName());
             if (name == ".pdata" || name == ".text" || name == ".xdata" ||
-                name == ".llvm_stackmaps" || name == ".llvm_st" || name == ".llvgc")
+                name == ".llvm_stackmaps" || name == ".llvm_st" || name == ".llvgc" || (pe && name == ".llvmpf"))
             {
                 if (!sections.emplace(name.str(), section).second)
                     fail("multiple sections not supported: " + name);
@@ -329,6 +329,8 @@ struct ExpectedSite
     unsigned pairs;
     RootShape roots;
     unsigned exceptional;
+    unsigned homes;
+    bool independent;
     bool invoke;
 };
 
@@ -358,24 +360,49 @@ static Sites expectedSites(Module& m)
                 // Keep spill slots distinct from normal gc.relocate indices.
                 DenseMap<Value*, unsigned> indices;
                 unsigned next = std::distance(sp->gc_live_begin(), sp->gc_live_end());
-                unsigned exceptional = 0, base = 0;
-                for (auto& arg : sp->deopt_operands())
+                unsigned exceptional = 0, base = 0, homes = 0;
+                auto attr = f.getFnAttribute("dotnet.physical-locals");
+                if (attr.isValid())
                 {
-                    if (!isa<InvokeInst>(i) || !isa<AllocaInst>(arg.get()))
-                        fail("unexpected deopt operand");
-                    if (rootWidth(cast<AllocaInst>(arg.get())->getAllocatedType()) != 8)
-                        fail("unsupported vector in WinEH spill");
-                    unsigned index = indices.try_emplace(arg.get(), next++).first->second;
-                    widths.emplace(index, 8);
-                    if (++exceptional % 2)
-                        base = index;
-                    else if (!pairs.emplace(base, index).second)
-                        fail("duplicate WinEH spill pair");
+                    if (attr.getValueAsString().getAsInteger(10, homes) || !homes || homes > 32 ||
+                        !isa<CallInst>(i) || std::distance(sp->deopt_begin(), sp->deopt_end()) != 2 * homes)
+                        fail("invalid local descriptor in " + f.getName());
+                    Value* first = sp->deopt_begin()->get();
+                    auto* block = dyn_cast<AllocaInst>(first);
+                    auto* array = block ? dyn_cast<ArrayType>(block->getAllocatedType()) : nullptr;
+                    if (!array || array->getNumElements() != homes || !array->getElementType()->isPointerTy() ||
+                        array->getElementType()->getPointerAddressSpace() != 1)
+                        fail("invalid local array in " + f.getName());
+                    for (auto& arg : sp->deopt_operands())
+                        if (arg.get() != first)
+                            fail("inconsistent local block addresses");
+                    for (unsigned j = 0; j < homes; ++j, ++next)
+                    {
+                        widths.emplace(next, 8);
+                        pairs.emplace(next, next);
+                    }
+                }
+                else
+                {
+                    for (auto& arg : sp->deopt_operands())
+                    {
+                        if (!isa<InvokeInst>(i) || !isa<AllocaInst>(arg.get()))
+                            fail("unexpected deopt operand");
+                        if (rootWidth(cast<AllocaInst>(arg.get())->getAllocatedType()) != 8)
+                            fail("unsupported vector in WinEH spill");
+                        unsigned index = indices.try_emplace(arg.get(), next++).first->second;
+                        widths.emplace(index, 8);
+                        if (++exceptional % 2)
+                            base = index;
+                        else if (!pairs.emplace(base, index).second)
+                            fail("duplicate WinEH spill pair");
+                    }
                 }
                 if (exceptional % 2)
                     fail("odd number of WinEH slots");
                 ExpectedSite item{f.getName().str(), static_cast<unsigned>(pairs.size()), shape(pairs, widths),
-                                  exceptional, isa<InvokeInst>(i)};
+                                  exceptional, homes, attr.isValid() || f.hasFnAttribute("dotnet.forwarding-frame"),
+                                  isa<InvokeInst>(i)};
                 if (!expected.emplace(sp->getID(), item).second)
                     fail("duplicate site ID");
             }
@@ -396,7 +423,57 @@ struct Audit
     std::set<uint64_t> clearDeopt;
     uint64_t invokes = 0, exceptional = 0, vectors = 0;
     ScopeFixes scopeFixes;
-    size_t rawBytes = 0;
+    size_t rawBytes = 0, localPairs = 0;
+    std::map<uint64_t, uint32_t> homeOffsets;
+    std::map<std::string, unsigned> declared;
+    std::map<uint64_t, unsigned> physical;
+
+    void verifyLocals(Image& pe)
+    {
+        if (!pe.sections.count(".llvmpf") && physical.empty())
+            return;
+        Bytes table = pe.bytes(".llvmpf");
+        if (table.data.size() != physical.size() * 32)
+            fail("wrong physical frame table size");
+        uint64_t base = pe.coff->getImageBase();
+        auto* section = pe.coff->getCOFFSection(pe.sections.at(".llvmpf"));
+        std::set<uint32_t> pointers;
+        std::set<uint64_t> tokens;
+        for (size_t p = 0; p < table.data.size(); p += 32)
+        {
+            auto method = physical.find(table.u64(p));
+            uint64_t token = table.u64(p + 8) - base;
+            uint64_t version = table.u64(p + 24) - base;
+            if (method == physical.end() || table.u64(p + 16) != method->second ||
+                token > UINT32_MAX || !tokens.insert(token).second || version > UINT32_MAX ||
+                pe.rva(static_cast<uint32_t>(version), 1).u8(0) != 1)
+                fail("invalid physical frame descriptor");
+            unsigned count = method->second;
+            auto info = pe.rva(static_cast<uint32_t>(token), 1 + (count + 8) / 8);
+            if ((info.u8(0) & 63) != count + 1)
+                fail("unexpected physical frame size");
+            for (unsigned i = 0; i <= count; ++i)
+                if (((info.u8(1 + i / 8) >> (i % 8)) & 1) != (i < count))
+                    fail("unexpected physical frame bitmap");
+            for (unsigned offset : {0, 8, 24})
+                pointers.insert(static_cast<uint32_t>(p) + offset);
+            physical.erase(method);
+        }
+        for (auto r : pe.coff->base_relocs())
+        {
+            uint32_t address;
+            uint8_t type;
+            check(r.getRVA(address));
+            check(r.getType(type));
+            uint32_t offset = address - section->VirtualAddress;
+            if (type != COFF::IMAGE_REL_BASED_ABSOLUTE && offset < table.data.size() &&
+                (type != COFF::IMAGE_REL_BASED_DIR64 || !pointers.erase(offset)))
+                fail("invalid physical frame relocation");
+        }
+        if (!pointers.empty())
+            fail("missing physical frame relocation");
+    }
+
     void verify(StringRef object, Sites expected, Image* pe, bool pack = false)
     {
         GcInfoBuilder compact;
@@ -547,16 +624,25 @@ struct Audit
                 RootPairs slots;
                 Widths widths;
                 next += 16;
+                unsigned homes = where->second.homes;
+                if (!j && where->second.independent)
+                {
+                    if (!declared.emplace(name.str(), homes).second ||
+                        (pe && !physical.emplace(va, homes).second))
+                        fail("duplicate physical frame " + name);
+                }
                 unsigned eh = where->second.exceptional;
+                localPairs += homes;
                 unsigned deopt = raw.u32(next + 2*12 + 8);
                 uint64_t section = raw.data.data() - obj.buffer->getBufferStart();
                 if (deopt)
                 {
-                    if (pe || deopt != eh)
+                    if (pe || deopt != eh + homes * 2)
                         fail("unexpected WinEH spill count in " + name);
                     clearDeopt.insert(section + next + 2*12 + 8);
                 }
                 exceptional += eh / 2;
+                unsigned homeStart = 0;
                 for (unsigned k = 0; k < num; k++, next += 12)
                 {
                     if (k < 3)
@@ -567,6 +653,23 @@ struct Audit
                     }
                     uint64_t offset = raw.u32(next+8);
                     bool direct = k < 3 + deopt;
+                    if (k < 3 + 2 * homes)
+                    {
+                        // A repeated Direct alloca address reserves one pair
+                        // per word. Expand it once, after final frame layout.
+                        if (k == 3)
+                            homeStart = static_cast<unsigned>(offset);
+                        unsigned pos = ((k - 3) / 2) * 8;
+                        if (uint64_t(homeStart) + homes * 8 > frameSize ||
+                            offset != homeStart + (direct ? 0 : pos) || raw.u16(next+2) != 8)
+                            fail("inconsistent local block offsets in " + name);
+                        offset = homeStart + pos;
+                        if (direct)
+                            homeOffsets.emplace(section + next + 8, static_cast<uint32_t>(offset));
+                    }
+                    else if (homes && offset < uint64_t(homeStart) + homes * 8 &&
+                             offset + raw.u16(next+2) > homeStart)
+                        fail("overlapping live and local slots in " + name);
                     if (direct)
                         indirect.insert(section + next);
                     if (raw.u8(next) == 1)
@@ -581,7 +684,7 @@ struct Audit
                         fail("inconsistent GC spill width in " + name);
                     if (k % 2 == 0)
                     {
-                        unsigned base = raw.u32(next - 12 + 8);
+                        unsigned base = k < 3 + 2 * homes ? static_cast<unsigned>(offset) : raw.u32(next - 12 + 8);
                         if (widths.at(base) != width || !slots.emplace(base, static_cast<unsigned>(offset)).second)
                             fail("invalid physical pair in " + name);
                         // Preserve the corresponding base of each derived lane.

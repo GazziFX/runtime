@@ -37,7 +37,9 @@ static ExitOnError check("ilc-statepoints: ");
 
 #include "WinEH.h"
 
-static StringRef shadowReason(Function& f)
+#include "PhysicalLocals.h"
+
+static StringRef shadowReason(Function& f, const PhysicalLocals& locals)
 {
     if (f.hasPersonalityFn() && !WinEH::supported(f))
         return "eh";
@@ -46,7 +48,8 @@ static StringRef shadowReason(Function& f)
         // A raw address or integer does not identify a relocatable base.
         if (auto* cast = dyn_cast<CastInst>(&i))
         {
-            if (isa<AddrSpaceCastInst, IntToPtrInst>(cast) && cast->getType()->getPointerAddressSpace() == 1)
+            if (isa<AddrSpaceCastInst, IntToPtrInst>(cast) && cast->getType()->getPointerAddressSpace() == 1 &&
+                !locals.isLocalByref(cast))
                 return "opaque";
             if (isa<PtrToIntInst>(cast) && cast->getSrcTy()->getPointerAddressSpace() == 1)
                 return "opaque";
@@ -69,7 +72,8 @@ static StringRef shadowReason(Function& f)
     return {};
 }
 
-static void rewrite(StringRef input, StringRef output)
+
+static void rewrite(StringRef input, StringRef output, StringRef manifest = {})
 {
     LLVMContext ctx;
     auto buffer = check(errorOrToExpected(MemoryBuffer::getFile(input)));
@@ -94,15 +98,19 @@ static void rewrite(StringRef input, StringRef output)
     std::map<uint64_t, std::string> required;
     std::map<std::string, unsigned> skipped;
     unsigned included = 0;
+    PhysicalLocals locals(manifest);
     WinEH seh;
     uint64_t id = 1;
     for (Function& f : m)
     {
         if (f.isDeclaration() || !f.hasGC() || f.getGC() != "coreclr")
             continue;
-        StringRef why = shadowReason(f);
+        locals.prepare(f);
+        StringRef why = shadowReason(f, locals);
         if (!why.empty())
         {
+            if (locals.requested.count(f.getName().str()))
+                fail("unsupported physical frame " + f.getName() + ": " + why);
             ++skipped[why.str()];
             f.addFnAttr("dotnet.shadow-only", why);
             f.clearGC();
@@ -121,12 +129,14 @@ static void rewrite(StringRef input, StringRef output)
             required.emplace(id++, f.getName().str());
         }
     }
+    locals.protectByrefs();
     if (verifyModule(m, &errs()))
         fail("invalid WinEH analysis graph");
     ModulePassManager passes;
     passes.addPass(RewriteStatepointsForGC());
     passes.addPass(createModuleToFunctionPassAdaptor(SafepointIRVerifierPass()));
     passes.run(m, modules);
+    locals.describe();
     if (verifyModule(m, &errs()))
         fail("invalid rewritten IR");
     if (!seh.edges.empty())
@@ -221,6 +231,11 @@ static void fixObject(StringRef object, StringRef rewritten)
         }
         // Convert Direct alloca addresses into Indirect GC root slots.
         // Operands are already ordered base/derived and have pointer size.
+        for (auto [offset, value] : audit.homeOffsets)
+        {
+            file.seekp(offset);
+            file.write(reinterpret_cast<const char*>(&value), sizeof(value));
+        }
         for (uint64_t offset : audit.clearDeopt)
         {
             uint32_t zero = 0;
@@ -252,9 +267,10 @@ static void compile(int argc, char** argv)
     const StringRef clang(argv[5]);
     const std::string optimized = (input + ".opt").str();
     const std::string rewritten = (input + ".sp").str();
+    bool physical = argc >= 8 && StringRef(argv[6]) == "--physical-locals";
     auto run = [&](StringRef source, StringRef dest, ArrayRef<StringRef> flags) {
         SmallVector<StringRef, 32> args{clang, "-x", "ir", source, "-o", dest};
-        for (int i = 6; i < argc; i++)
+        for (int i = physical ? 8 : 6; i < argc; i++)
             args.push_back(argv[i]);
         args.append(flags.begin(), flags.end());
         auto exe = check(errorOrToExpected(sys::findProgramByName(clang)));
@@ -265,7 +281,7 @@ static void compile(int argc, char** argv)
     // The second invocation performs machine code generation only. In particular
     // there must be no more inlining or ordinary IR optimization after RS4GC.
     run(input, optimized, {"-emit-llvm"});
-    rewrite(optimized, rewritten);
+    rewrite(optimized, rewritten, physical ? argv[7] : "");
     // Machine tail duplication can clone a shared resume/rethrow site
     // under the same ID. Preserve the one-to-one mapping verified below.
     run(rewritten, object, {"-Xclang", "-disable-llvm-passes", "-mllvm", "-disable-early-taildup",
@@ -275,6 +291,10 @@ static void compile(int argc, char** argv)
 
 int main(int argc, char** argv)
 {
+    bool checkManifest = argc == 6 && StringRef(argv[4]) == "--physical-locals" &&
+                         (StringRef(argv[1]) == "--verify-gc" || StringRef(argv[1]) == "--verify");
+    if (checkManifest)
+        argc -= 2;
     bool pack = argc == 3 && StringRef(argv[1]) == "--pack-gc";
     bool indexed = argc == 4 && StringRef(argv[1]) == "--verify-gc";
     if (pack || indexed || (argc == 4 && StringRef(argv[1]) == "--verify"))
@@ -302,13 +322,17 @@ int main(int argc, char** argv)
         if (!audit.sites || (image && (!image->rebased.empty() ||
             audit.cursor != image->bytes(indexed ? ".llvgc" : ".llvm_st").data.size())))
             fail("empty or incomplete linked stack map");
+        if (image)
+            audit.verifyLocals(*image);
+        if (checkManifest && audit.declared != PhysicalLocals(argv[5]).requested)
+            fail("linked physical frames differ from manifest");
         if (indexed || pack)
             outs() << (pack ? "Packed" : "Verified") << " GCInfo raw=" << audit.rawBytes
                    << " compact=" << audit.cursor << " decoded=" << audit.sites
                    << " gaps=" << 2*audit.sites << "\n";
         outs() << "Verified Win64 frames=" << audit.functions << " sites=" << audit.sites
                << " pairs=" << audit.pairs << " derived=" << audit.derived << " bytes=" << audit.cursor
-               << " vectors=" << audit.vectors << " invoke=" << audit.invokes << " eh-pairs=" << audit.exceptional << "\n";
+               << " locals=" << audit.localPairs << " vectors=" << audit.vectors << " invoke=" << audit.invokes << " eh-pairs=" << audit.exceptional << "\n";
         return 0;
     }
     if (argc >= 6 && StringRef(argv[2]) == "-o" && StringRef(argv[4]) == "--clang")
@@ -319,6 +343,11 @@ int main(int argc, char** argv)
     if (argc == 4 && StringRef(argv[1]) == "--fix")
     {
         fixObject(argv[2], argv[3]);
+        return 0;
+    }
+    if (argc == 6 && StringRef(argv[2]) == "-o" && StringRef(argv[4]) == "--physical-locals")
+    {
+        rewrite(argv[1], argv[3], argv[5]);
         return 0;
     }
     if (argc != 4 || StringRef(argv[2]) != "-o")

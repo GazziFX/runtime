@@ -706,6 +706,7 @@ The .NET Foundation licenses this file to you under the MIT license.
       <!-- ILC leaves unchanged modules alone, so a change of the compiler or its arguments has to be an input too. -->
       <IlcLlvmStatepointTool Condition="'$(LlvmRewriteStatepoints)' == 'true' and '$(IlcLlvmStatepointTool)' == ''">$(IlcToolsPath)/ilc-statepoints.exe</IlcLlvmStatepointTool>
       <_StatepointCompiler Condition="'$(LlvmRewriteStatepoints)' == 'true'">$(IlcLlvmStatepointTool)</_StatepointCompiler>
+      <_PhysicalLocalsArg Condition="'$(LlvmPhysicalLocals)' != ''">--physical-locals &quot;$(LlvmPhysicalLocals)&quot;</_PhysicalLocalsArg>
       <_CompileLlvmArgsFile>$(NativeIntermediateOutputPath)$(TargetName).clang.txt</_CompileLlvmArgsFile>
       <!-- NAOT-LLVM: link-time optimization of the modules of the methods, see "IlcLlvmLto". -->
       <_CompileLlvmLtoArgs Condition="'$(_IlcNativeLlvmLto)' == 'true'">-flto=$(IlcLlvmLto)</_CompileLlvmLtoArgs>
@@ -713,12 +714,14 @@ The .NET Foundation licenses this file to you under the MIT license.
 
     <Error Condition="'$(LlvmRewriteStatepoints)' == 'true' and !Exists('$(_StatepointCompiler)')"
            Text="LlvmRewriteStatepoints needs ilc-statepoints.exe in IlcToolsPath or an explicit IlcLlvmStatepointTool." />
-    <WriteLinesToFile File="$(_CompileLlvmArgsFile)" Lines="$(IlcLlvmClang) $(_CompileLlvmArgs) $(_CompileLlvmLtoArgs)$(_StatepointCompiler)" Overwrite="true" WriteOnlyWhenDifferent="true" />
+    <Error Condition="'$(LlvmPhysicalLocals)' != '' and ('$(LlvmRewriteStatepoints)' != 'true' or '$(_IlcNativeLlvmLto)' == 'true' or !Exists('$(LlvmPhysicalLocals)'))"
+           Text="LlvmPhysicalLocals requires a frame manifest, LlvmRewriteStatepoints and non-LTO code generation." />
+    <WriteLinesToFile File="$(_CompileLlvmArgsFile)" Lines="$(IlcLlvmClang) $(_CompileLlvmArgs) $(_CompileLlvmLtoArgs)$(_StatepointCompiler) $(_PhysicalLocalsArg)" Overwrite="true" WriteOnlyWhenDifferent="true" />
   </Target>
 
   <!-- Only the modules which are newer than their object are compiled: MSBuild reduces "LlvmObjects" to those. -->
   <Target Name="CompileLlvmNativeObjects"
-      Inputs="@(LlvmObjects);$(_CompileLlvmArgsFile);$(_StatepointCompiler)"
+      Inputs="@(LlvmObjects);$(_CompileLlvmArgsFile);$(_StatepointCompiler);$(LlvmPhysicalLocals)"
       Outputs="@(LlvmObjects->'%(NativeObject)')"
       DependsOnTargets="InitializeTheListOfLlvmObjects;_WriteCompileLlvmNativeArgs"
       Condition="'$(_IlcNativeLlvm)' == 'true'">
@@ -734,7 +737,7 @@ The .NET Foundation licenses this file to you under the MIT license.
       <_LlvmLtoObjects Include="@(LlvmObjects)" Exclude="@(_LlvmNativeObjects)" />
     </ItemGroup>
     <CompileLlvmModules Condition="'$(LlvmRewriteStatepoints)' == 'true'" Modules="@(LlvmObjects)"
-        Compiler="$(_StatepointCompiler)" Arguments="--clang &quot;$(IlcLlvmClang)&quot; $(_CompileLlvmArgs)" />
+        Compiler="$(_StatepointCompiler)" Arguments="--clang &quot;$(IlcLlvmClang)&quot; $(_PhysicalLocalsArg) $(_CompileLlvmArgs)" />
     <CompileLlvmModules Condition="'$(_IlcNativeLlvmLto)' != 'true' and '$(LlvmRewriteStatepoints)' != 'true'" Modules="@(LlvmObjects)" Compiler="$(IlcLlvmClang)" Arguments="$(_CompileLlvmArgs)" />
     <CompileLlvmModules Condition="'$(_IlcNativeLlvmLto)' == 'true'" Modules="@(_LlvmLtoObjects)" Compiler="$(IlcLlvmClang)" Arguments="$(_CompileLlvmArgs) $(_CompileLlvmLtoArgs)" />
     <CompileLlvmModules Condition="'$(_IlcNativeLlvmLto)' == 'true'" Modules="@(_LlvmNativeObjects)" Compiler="$(IlcLlvmClang)" Arguments="$(_CompileLlvmArgs)" />
@@ -763,7 +766,7 @@ The .NET Foundation licenses this file to you under the MIT license.
   </Target>
 
   <Target Name="_ValidateLlvmStatepoints" AfterTargets="LinkNativeSingle" Condition="'$(LlvmRewriteStatepoints)' == 'true'">
-    <Exec Command="&quot;$(_StatepointCompiler)&quot; $(_VerifyMaps) &quot;$(NativeBinary)&quot; &quot;$(NativeIntermediateOutputPath)statepoints.list&quot;" />
+    <Exec Command="&quot;$(_StatepointCompiler)&quot; $(_VerifyMaps) &quot;$(NativeBinary)&quot; &quot;$(NativeIntermediateOutputPath)statepoints.list&quot; $(_PhysicalLocalsArg)" />
   </Target>
 
   <Target Name="LinkNativeSingle" Condition="'$(_targetOS)' != 'browser' and '$(_targetOS)' != 'wasi'"

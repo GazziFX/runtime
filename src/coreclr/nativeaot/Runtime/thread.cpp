@@ -446,7 +446,7 @@ void Thread::GcScanRootsWorker_Wasm(ScanFunc * pfnEnumCallback, ScanContext * pv
     bool physical = TryScanPhysical(this, pShadowStackBottom, pShadowStackTop, pfnEnumCallback, pvCallbackData);
     if (!physical)
 #endif
-        EnumLlvmShadowStack(pShadowStackBottom, pShadowStackTop, pfnEnumCallback, pvCallbackData);
+        EnumLlvmShadowStack(this, pShadowStackBottom, pShadowStackTop, pfnEnumCallback, pvCallbackData);
 #endif
 
     // TODO-LLVM-Upstream: unify this method with the general "GcScanRootsWorker" below.
