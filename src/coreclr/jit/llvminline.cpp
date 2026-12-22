@@ -505,6 +505,153 @@ class RuntimeHelpers
         return ir.CreateGEP(ir.getInt8Ty(), table, ir.CreateLShr(ir.CreatePtrToInt(address, sizeType), shift));
     }
 
+    void markWriteWatch(Value* table, Value* dst, llvm::BasicBlock* mark, llvm::BasicBlock* next)
+    {
+        Value* entry = tableByte(table, dst, 12);
+        ir.CreateCondBr(ir.CreateIsNull(inRegion(ir.CreateLoad(ir.getInt8Ty(), entry), LlvmMemoryRegion::GcCard)),
+                        mark, next);
+        ir.SetInsertPoint(mark);
+        inRegion(ir.CreateStore(ir.getInt8(0xff), entry), LlvmMemoryRegion::GcCard);
+        ir.CreateBr(next);
+    }
+
+    void markCard(Value* address, Value* dst)
+    {
+        inRegion(ir.CreateStore(ir.getInt8(0xff), address), LlvmMemoryRegion::GcCard);
+#ifdef TARGET_64BIT
+        Value* bundle = tableByte(loadTable("g_card_bundle_table"), dst, 21);
+        inRegion(ir.CreateStore(ir.getInt8(0xff), bundle), LlvmMemoryRegion::GcCard);
+#endif
+    }
+
+    Function* createBarrierUpdate(StringRef name)
+    {
+        auto* type = FunctionType::get(ir.getVoidTy(), {ptr, ptr}, false);
+        Function* fn = Function::Create(type, Function::InternalLinkage, name, &module);
+        fn->addFnAttr(llvm::Attribute::NoInline);
+        fn->addFnAttr(llvm::Attribute::Cold);
+        fn->addFnAttr(llvm::Attribute::NoUnwind);
+        ir.SetInsertPoint(block(fn, "entry"));
+        return fn;
+    }
+
+    // One pair per module, shared by checked, unchecked and array stores. These
+    // are leaf functions: no suspension, allocation or second reference store.
+    Function* barrierUpdate(bool watch)
+    {
+        StringRef name = watch ? "RhpAssignRef.watch" : "RhpAssignRef.dirty";
+        if (Function* existing = module.getFunction(name))
+        {
+            return existing;
+        }
+        llvm::IRBuilderBase::InsertPointGuard guard(ir);
+        Function* fn = createBarrierUpdate(name);
+        if (watch)
+        {
+            auto* done = block(fn, "done");
+            markWriteWatch(fn->getArg(0), fn->getArg(1), block(fn, "mark"), done);
+            ir.SetInsertPoint(done);
+        }
+        else
+        {
+            markCard(fn->getArg(0), fn->getArg(1));
+        }
+        ir.CreateRetVoid();
+        return fn;
+    }
+
+    Value* cardAddress(Value* dst)
+    {
+        Value* cardByte = ir.CreateLShr(ir.CreatePtrToInt(dst, sizeType), Offset_LOG2_CLUMP_SIZE);
+        if (JitConfig.JitBigEndian() != 0)
+        {
+            // TODO-LLVM: swaps the card byte within its word; remove once the GC and MethodTable layout support big-
+            // endian targets. See issue #396.
+            // The GC reads the card table as uint32_t words with the first card in bit 0, so a
+            // big-endian target keeps the card bytes of each word in reverse order.
+            cardByte = ir.CreateXor(cardByte, sizeof(uint32_t) - 1);
+        }
+        return ir.CreateGEP(ir.getInt8Ty(), loadTable("g_card_table"), cardByte);
+    }
+
+    Value* cardIsDirty(Value* address)
+    {
+        Value* state = inRegion(ir.CreateLoad(ir.getInt8Ty(), address), LlvmMemoryRegion::GcCard);
+        return ir.CreateICmpEQ(state, ir.getInt8(0xff));
+    }
+
+    void emitUpdates(Function* fn, Value* dst, Value* ref, llvm::BasicBlock* done, bool split)
+    {
+#ifdef TARGET_64BIT
+        auto* watch = block(fn, "watch");
+        auto* mark = split ? nullptr : block(fn, "mark");
+        auto* check = block(fn, "check");
+        Value* table = loadTable("g_write_watch_table");
+        ir.CreateCondBr(ir.CreateIsNotNull(table), watch, check,
+                        split ? llvm::MDBuilder(module.getContext()).createBranchWeights(1, 32) : nullptr);
+        ir.SetInsertPoint(watch);
+        if (split)
+        {
+            ir.CreateCall(barrierUpdate(true), {table, dst});
+            ir.CreateBr(check);
+        }
+        else
+        {
+            markWriteWatch(table, dst, mark, check);
+        }
+        ir.SetInsertPoint(check);
+#endif
+        auto* card = block(fn, "card");
+        auto* dirty = block(fn, "dirty");
+        ir.CreateCondBr(inRange(ref, "g_ephemeral_low", "g_ephemeral_high"), card, done);
+        ir.SetInsertPoint(card);
+        Value* address = cardAddress(dst);
+        ir.CreateCondBr(cardIsDirty(address), done, dirty,
+                        split ? llvm::MDBuilder(module.getContext()).createBranchWeights(32, 1) : nullptr);
+        ir.SetInsertPoint(dirty);
+        if (split)
+        {
+            ir.CreateCall(barrierUpdate(false), {address, dst});
+        }
+        else
+        {
+            markCard(address, dst);
+        }
+        ir.CreateBr(done);
+    }
+
+#ifdef TARGET_64BIT
+    // Keep both exits terminal. In particular, do not keep dst and ref live
+    // across a write-watch call. On the rare path recompute the table entries
+    // from the original arguments. The helper has no calls or suspension points.
+    void emitSharedExit(Function* fn, Value* dst, Value* ref, llvm::BasicBlock* done)
+    {
+        Function* update = module.getFunction("RhpAssignRef.update");
+        if (update == nullptr)
+        {
+            llvm::IRBuilderBase::InsertPointGuard guard(ir);
+            update = createBarrierUpdate("RhpAssignRef.update");
+            auto* finish = block(update, "done");
+            emitUpdates(update, update->getArg(0), update->getArg(1), finish, false);
+            ir.SetInsertPoint(finish);
+            ir.CreateRetVoid();
+        }
+
+        auto* check = block(fn, "check");
+        auto* card = block(fn, "card");
+        auto* slow = block(fn, "slow");
+        auto* likely = llvm::MDBuilder(module.getContext()).createBranchWeights(32, 1);
+        ir.CreateCondBr(ir.CreateIsNull(loadTable("g_write_watch_table")), check, slow, likely);
+        ir.SetInsertPoint(check);
+        ir.CreateCondBr(inRange(ref, "g_ephemeral_low", "g_ephemeral_high"), card, done);
+        ir.SetInsertPoint(card);
+        ir.CreateCondBr(cardIsDirty(cardAddress(dst)), done, slow, likely);
+        ir.SetInsertPoint(slow);
+        ir.CreateCall(update, {dst, ref});
+        ir.CreateBr(done);
+    }
+#endif
+
     // TODO-LLVM: IR copy of the runtime write barrier, kept in sync by hand; remove once the helper bitcode
     // can be inlined directly. See issue #400.
     // Keep in sync with Runtime/Llvm/WriteBarrier.inl. In particular write watch must
@@ -532,45 +679,23 @@ class RuntimeHelpers
             ir.CreateCondBr(inRange(dst, "g_lowest_address", "g_highest_address"), heap, done);
             ir.SetInsertPoint(heap);
         }
+        bool split = false;
 #ifdef TARGET_64BIT
-        auto* watch = block(fn, "watch");
-        auto* mark = block(fn, "mark");
-        auto* check = block(fn, "check");
-        Value* table = loadTable("g_write_watch_table");
-        ir.CreateCondBr(ir.CreateIsNotNull(table), watch, check);
-        ir.SetInsertPoint(watch);
-        Value* entry = tableByte(table, dst, 12);
-        ir.CreateCondBr(ir.CreateIsNull(inRegion(ir.CreateLoad(ir.getInt8Ty(), entry), LlvmMemoryRegion::GcCard)), mark,
-                        check);
-        ir.SetInsertPoint(mark);
-        inRegion(ir.CreateStore(ir.getInt8(0xff), entry), LlvmMemoryRegion::GcCard);
-        ir.CreateBr(check);
-        ir.SetInsertPoint(check);
-#endif
-        auto* card = block(fn, "card");
-        auto* dirty = block(fn, "dirty");
-        ir.CreateCondBr(inRange(ref, "g_ephemeral_low", "g_ephemeral_high"), card, done);
-        ir.SetInsertPoint(card);
-        Value* cardByte = ir.CreateLShr(ir.CreatePtrToInt(dst, sizeType), Offset_LOG2_CLUMP_SIZE);
-        if (JitConfig.JitBigEndian() != 0)
+        const auto& target = module.getTargetTriple();
+        if (target.isOSWindows() && target.getArch() == llvm::Triple::x86_64)
         {
-            // TODO-LLVM: swaps the card byte within its word; remove once the GC and MethodTable layout support big-
-            // endian targets. See issue #396.
-            // The GC reads the card table as uint32_t words with the first card in bit 0, so a
-            // big-endian target keeps the card bytes of each word in reverse order.
-            cardByte = ir.CreateXor(cardByte, sizeof(uint32_t) - 1);
+            const int mode = JitConfig.JitLlvmSplitWriteBarrier();
+            if (mode == 2)
+            {
+                emitSharedExit(fn, dst, ref, done);
+                ir.SetInsertPoint(done);
+                ir.CreateRetVoid();
+                return;
+            }
+            split = mode == 1;
         }
-        Value* address = ir.CreateGEP(ir.getInt8Ty(), loadTable("g_card_table"), cardByte);
-        ir.CreateCondBr(ir.CreateICmpEQ(inRegion(ir.CreateLoad(ir.getInt8Ty(), address), LlvmMemoryRegion::GcCard),
-                                        ir.getInt8(0xff)),
-                        done, dirty);
-        ir.SetInsertPoint(dirty);
-        inRegion(ir.CreateStore(ir.getInt8(0xff), address), LlvmMemoryRegion::GcCard);
-#ifdef TARGET_64BIT
-        Value* bundle = tableByte(loadTable("g_card_bundle_table"), dst, 21);
-        inRegion(ir.CreateStore(ir.getInt8(0xff), bundle), LlvmMemoryRegion::GcCard);
 #endif
-        ir.CreateBr(done);
+        emitUpdates(fn, dst, ref, done, split);
         ir.SetInsertPoint(done);
         ir.CreateRetVoid();
     }

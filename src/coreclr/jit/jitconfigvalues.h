@@ -931,6 +931,8 @@ RELEASE_CONFIG_INTEGER(LlvmNdsThumb, "LlvmNdsThumb", 0)
 RELEASE_CONFIG_INTEGER(LlvmMovableCode, "LlvmMovableCode", 0)
 // Resolve frozen string literals through overlay_literal, so they can stay in storage until first use.
 RELEASE_CONFIG_INTEGER(LlvmLazyLiterals, "LlvmLazyLiterals", 0)
+// Win64: 0 = inline barrier, 1 = separate updates, 2 = one shared cold exit after the reference store.
+RELEASE_CONFIG_INTEGER(JitLlvmSplitWriteBarrier, "JitLlvmSplitWriteBarrier", 0)
 // Comma-separated exact symbol names for cross-module import of small managed leaf functions.
 RELEASE_CONFIG_STRING(JitLlvmImport, "JitLlvmImport")
 RELEASE_CONFIG_INTEGER(JitVerifyLlvmIR, "JitVerifyLlvmIR", 0)
