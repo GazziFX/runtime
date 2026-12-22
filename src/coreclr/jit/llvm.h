@@ -357,6 +357,7 @@ public:
     llvm::DenseMap<llvm::Value*, unsigned> CompactAllocationSizes;
     TypeDebugInfoModule* DebugTypes = nullptr;
     bool ImplicitChecks = false;
+    bool NativeGcMaps = false;
     // The shadow stack of each thread ends in a no-access page, and the runtime reports a fault in it as a stack
     // overflow (see "Thread::InitializeShadowStack" and "IsStackFault"), so small frames need no explicit check.
     bool ShadowStackGuardPage = false;
@@ -744,6 +745,7 @@ private:
 
     Value* getGenTreeValue(GenTree* node);
     Value* consumeValue(GenTree* node, Type* targetLlvmType = nullptr);
+    Value* consumeAddress(GenTree* node);
     void mapGenTreeToValue(GenTree* node, Value* nodeValue);
 
     void visitNode(GenTree* node);

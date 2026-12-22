@@ -251,6 +251,10 @@ Type* Llvm::getLlvmTypeForVarType(var_types type)
             return Type::getDoubleTy(m_context->Context);
         case TYP_REF:
         case TYP_BYREF:
+            // LLVM's coreclr GC strategy tracks both object and interior pointers in AS1.
+            // Raw addresses (including the shadow stack) retain address space zero.
+            if (m_context->NativeGcMaps)
+                return llvm::PointerType::get(m_context->Context, 1);
             return getPtrLlvmType();
 #ifdef FEATURE_SIMD
         case TYP_SIMD8:

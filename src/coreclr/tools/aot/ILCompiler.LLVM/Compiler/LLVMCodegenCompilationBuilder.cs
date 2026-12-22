@@ -51,6 +51,10 @@ namespace ILCompiler
             {
                 _ryujitOptions = [.. _ryujitOptions, new("JitGcPollLoops", "1"), new("JitOrderedVolatile", "1")];
             }
+            if (_config.NativeGcMaps)
+            {
+                _ryujitOptions = [.. _ryujitOptions, new("JitLlvmNativeGcMaps", "1")];
+            }
             if (_config.IsExecutable)
             {
                 _ryujitOptions = [.. _ryujitOptions, new("JitLlvmExecutable", "1")];
@@ -231,6 +235,14 @@ namespace ILCompiler
                     case "DataLayout":
                         DataLayout = value;
                         break;
+                    case "LlvmNativeGcMaps":
+                        NativeGcMaps = value switch
+                        {
+                            "1" => true,
+                            "0" => false,
+                            _ => bool.Parse(value)
+                        };
+                        break;
                     case "LlvmExceptionHandlingModel":
                         ExceptionHandlingModel = value switch
                         {
@@ -279,6 +291,9 @@ namespace ILCompiler
                         break;
                 }
             }
+            if (NativeGcMaps && (!_targetDetails.IsWindows || _targetDetails.Architecture != TargetArchitecture.X64 ||
+                Target != _defaultTriple || UseLlvmIrObjectWriter == false || EmitNativeObjects))
+                throw new ArgumentException("LlvmNativeGcMaps requires Windows x64, the default LLVM triple and bitcode output.");
             if (EmitNativeObjects && _consoleTriple == null)
                 throw new ArgumentException("ObjectWriter=native requires a console target.");
             if (_consoleTriple != null && (Target != _consoleTriple || useMusl || UseLlvmIrObjectWriter == false ||
@@ -292,6 +307,7 @@ namespace ILCompiler
 
         public string DataLayout { get; private set; }
         public string Target { get; private set; }
+        public bool NativeGcMaps { get; private set; }
         public CorInfoLlvmEHModel ExceptionHandlingModel { get; private set; }
 
         public bool PartitionByMethod { get; private set; }

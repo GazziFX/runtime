@@ -199,7 +199,7 @@ bool Llvm::tryEmitFaultingLoad(GenTreeIndir* indir)
     if (!addr->TypeIs(TYP_REF) || offset > 4096 - sizeof(uint64_t))
         return false;
 
-    Value* base = consumeValue(addr, getPtrLlvmType());
+    Value* base = consumeValue(addr, getLlvmTypeForVarType(TYP_REF));
     if (probe)
     {
         // A byte load leaves EFLAGS intact when LLVM schedules this probe

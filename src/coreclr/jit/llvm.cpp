@@ -1040,6 +1040,7 @@ static SingleThreadedCompilationContext* StartSingleThreadedCompilation(
     {
         extern ICorJitHost* g_jitHost;
         context->ImplicitChecks = g_jitHost->getIntConfigValue("JitLlvmImplicitChecks", 1) != 0;
+        context->NativeGcMaps = target.isOSWindows() && JitConfig.JitLlvmNativeGcMaps() != 0;
     }
 
     // The runtime maps a guard page after the shadow stack on Windows, Linux and macOS, for 32 and 64 bit
@@ -1511,7 +1512,9 @@ static bool FinishSingleThreadedCompilation(SingleThreadedCompilationContext* co
     context->FinishDebugInfo();
 
     Module& module = context->Module;
-    if (!module.getTargetTriple().isWasm())
+    // The hand-written helper bodies assume all pointers are in AS0. Use the
+    // out-of-line runtime entry points until the helpers support typed roots.
+    if (!module.getTargetTriple().isWasm() && !context->NativeGcMaps)
     {
         context->InlineRuntimeHelpers();
     }
@@ -1581,7 +1584,7 @@ static bool FinishSingleThreadedCompilation(SingleThreadedCompilationContext* co
     std::string outputFilePath = module.getName().str();
     std::string error;
 
-    if (JitConfig.JitVerifyLlvmIR())
+    if (context->NativeGcMaps || JitConfig.JitVerifyLlvmIR())
     {
         // Serialize verification so that the results are more legible.
         static CritSecObject s_verifyLock;

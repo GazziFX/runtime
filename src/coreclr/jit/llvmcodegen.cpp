@@ -1075,12 +1075,16 @@ void Llvm::initializeFunctions()
     assert(rootLlvmFunction->isDeclaration());
 
     // NAOT-LLVM: ldftn may declare the managed signature before its Win64 callback definition.
-    if (_compiler->opts.IsReversePInvoke())
+    // A prior use (such as an address-taken helper) may also have declared
+    // raw pointer arguments before the managed definition supplied GC types.
+    if (_compiler->opts.IsReversePInvoke() || m_context->NativeGcMaps)
     {
         FunctionType* type = createFunctionType();
         if (type != rootLlvmFunction->getFunctionType())
         {
             Function* definition = Function::Create(type, Function::ExternalLinkage, "", m_context->Module);
+            if (m_context->NativeGcMaps && !_compiler->opts.IsReversePInvoke())
+                definition->copyAttributesFrom(rootLlvmFunction);
             definition->takeName(rootLlvmFunction);
             rootLlvmFunction->replaceAllUsesWith(definition);
             rootLlvmFunction->eraseFromParent();
@@ -1111,7 +1115,8 @@ void Llvm::initializeFunctions()
         {
             // (shadow stack, original shadow stack, exception) -> result.
             llvmFuncType =
-                FunctionType::get(int32LlvmType, {ptrLlvmType, ptrLlvmType, ptrLlvmType}, /* isVarArg */ false);
+                FunctionType::get(int32LlvmType, {ptrLlvmType, ptrLlvmType, getLlvmTypeForVarType(TYP_REF)},
+                                  /* isVarArg */ false);
         }
         else
         {
@@ -1206,6 +1211,26 @@ void Llvm::annotateFunctions()
         if (llvmFunc == nullptr)
         {
             continue;
+        }
+
+        if (m_context->NativeGcMaps && !_compiler->opts.IsReversePInvoke())
+        {
+            llvmFunc->setGC("coreclr");
+            if (funcIdx == ROOT_FUNC_IDX)
+            {
+                // Both kinds use AS1. Retain the distinction at managed boundaries,
+                // where a byref need not point at the beginning of a heap object.
+                auto byref = llvm::Attribute::get(m_context->Context, "dotnet.byref");
+                if (m_info->compMethodInfo->args.retType == CORINFO_TYPE_BYREF)
+                    llvmFunc->addRetAttr(byref);
+                for (unsigned i = 0; i < m_info->compArgsCount; i++)
+                {
+                    LclVarDsc* arg = _compiler->lvaGetDesc(i);
+                    if (arg->lvIsParam && arg->TypeIs(TYP_BYREF) &&
+                        llvmFunc->getArg(arg->lvLlvmArgNum)->getType() == getLlvmTypeForVarType(TYP_BYREF))
+                        llvmFunc->addParamAttr(arg->lvLlvmArgNum, byref);
+                }
+            }
         }
 
         if (protectStack)
@@ -2208,6 +2233,11 @@ Value* Llvm::consumeValue(GenTree* node, Type* targetLlvmType)
 
     if (nodeValue->getType() != targetLlvmType)
     {
+        if (nodeValue->getType()->isPointerTy() && targetLlvmType->isPointerTy())
+        {
+            return _builder.CreateAddrSpaceCast(nodeValue, targetLlvmType);
+        }
+
         // Pointer -> integer.
         if (nodeValue->getType()->isPointerTy() && targetLlvmType->isIntegerTy())
         {
@@ -2293,6 +2323,14 @@ Value* Llvm::consumeValue(GenTree* node, Type* targetLlvmType)
     }
 
     return finalValue;
+}
+
+// Keep the base address space on GEPs and memory operations. Only integer
+// addresses need conversion to a raw pointer.
+Value* Llvm::consumeAddress(GenTree* node)
+{
+    Value* value = getGenTreeValue(node);
+    return value->getType()->isPointerTy() ? value : consumeValue(node, getPtrLlvmType());
 }
 
 void Llvm::mapGenTreeToValue(GenTree* node, Value* nodeValue)
@@ -2703,7 +2741,7 @@ void Llvm::buildAdd(GenTreeOp* node)
     Value* addValue;
     if (!node->gtOverflow() && (op1RawType->isPointerTy() || op2RawType->isPointerTy()))
     {
-        Value* baseValue = consumeValue(op1RawType->isPointerTy() ? op1 : op2, getPtrLlvmType());
+        Value* baseValue = getGenTreeValue(op1RawType->isPointerTy() ? op1 : op2);
         Value* offsetValue = consumeValue(op1RawType->isPointerTy() ? op2 : op1, getIntPtrLlvmType());
 
         // GEPs scale indices, use type i8 makes them equivalent to the raw offsets we have in IR
@@ -2747,7 +2785,7 @@ void Llvm::buildSub(GenTreeOp* node)
     Value* subValue;
     if (!node->gtOverflow() && getGenTreeValue(op1)->getType()->isPointerTy())
     {
-        Value* baseValue = consumeValue(op1, getPtrLlvmType());
+        Value* baseValue = getGenTreeValue(op1);
         Value* subOffsetValue = consumeValue(op2, getIntPtrLlvmType());
         Value* addOffsetValue = _builder.CreateNeg(subOffsetValue);
 
@@ -2793,7 +2831,7 @@ void Llvm::buildAddrMode(GenTreeAddrMode* addrMode)
     //
     assert(addrMode->HasBase() && !addrMode->HasIndex());
 
-    Value* baseValue = consumeValue(addrMode->Base(), getPtrLlvmType());
+    Value* baseValue = consumeAddress(addrMode->Base());
     Value* addrModeValue = gepOrAddrInBounds(baseValue, addrMode->Offset());
 
     mapGenTreeToValue(addrMode, addrModeValue);
@@ -3897,6 +3935,21 @@ void Llvm::buildCall(GenTreeCall* call)
         _builder.CreateStore(_builder.CreateLoad(_builder.getInt128Ty(), ffr), sveFfrTransfer(_builder));
     }
     llvm::CallBase* callValue = emitCallOrInvoke(llvmFuncCallee, AsRef(argVec), callSiteFacts);
+    if (m_context->NativeGcMaps && !call->IsUnmanaged())
+    {
+        // Indirect and cross-module calls need the same byref distinction
+        // even when the callee definition is not visible here.
+        auto byref = llvm::Attribute::get(m_context->Context, "dotnet.byref");
+        if (call->gtCorInfoType == CORINFO_TYPE_BYREF)
+            callValue->addRetAttr(byref);
+        unsigned index = 0;
+        for (CallArg& arg : call->gtArgs.Args())
+        {
+            if (getLlvmArgTypeForCallArg(&arg) == CORINFO_TYPE_BYREF)
+                callValue->addParamAttr(index, byref);
+            index++;
+        }
+    }
     if (call->IsHelperCall())
     {
         annotateHelperCallSite(call->GetHelperNum(), callValue);
@@ -3931,8 +3984,8 @@ void Llvm::buildCall(GenTreeCall* call)
         // right here, before any (real) safe point, and hand it to the ASYNC_CONTINUATION node that follows.
         // TODO-LLVM-CQ: only clear the slot when it is not null. Suspensions are (assumed to be) rare.
         Value* continuationAddrValue = getOrCreateAsyncContinuationAddressValue();
-        m_lastAsyncCallContinuationValue = _builder.CreateLoad(getPtrLlvmType(), continuationAddrValue);
-        _builder.CreateStore(llvm::Constant::getNullValue(getPtrLlvmType()), continuationAddrValue);
+        m_lastAsyncCallContinuationValue = _builder.CreateLoad(getLlvmTypeForVarType(TYP_REF), continuationAddrValue);
+        _builder.CreateStore(llvm::Constant::getNullValue(getLlvmTypeForVarType(TYP_REF)), continuationAddrValue);
     }
 
     Value* result = callValue;
@@ -4912,7 +4965,7 @@ void Llvm::buildReturnSuspend(GenTreeUnOp* node)
 {
     assert(m_anyReturnsViaLowering && (getCurrentLlvmFunctionIndex() == ROOT_FUNC_IDX));
 
-    Value* continuationValue = consumeValue(node->gtGetOp1(), getPtrLlvmType());
+    Value* continuationValue = consumeValue(node->gtGetOp1(), getLlvmTypeForVarType(TYP_REF));
     _builder.CreateStore(continuationValue, getOrCreateAsyncContinuationAddressValue());
 
     Type* retLlvmType = getCurrentLlvmFunction()->getReturnType();
@@ -5250,13 +5303,13 @@ Value* Llvm::consumeAddressAndEmitNullCheck(GenTreeIndir* indir)
         addr = addr->AsAddrMode()->Base();
     }
 
-    Value* addrValue = consumeValue(addr, getPtrLlvmType());
+    Value* addrValue = consumeAddress(addr);
 
     if ((indir->gtFlags & GTF_IND_NONFAULTING) == 0)
     {
         // Note how we emit the check **before** the inbounds GEP so as to avoid the latter producing poison.
         GenTree* checkAddr = getNullCheckBase(addr);
-        Value*   checkValue = (checkAddr == addr) ? addrValue : consumeValue(checkAddr, getPtrLlvmType());
+        Value*   checkValue = (checkAddr == addr) ? addrValue : consumeAddress(checkAddr);
         emitNullCheckForAddress(checkAddr, checkValue DEBUGARG(indir));
     }
 
@@ -5611,7 +5664,8 @@ void Llvm::storeObjAtAddress(
         if (layout->IsGCRef(slot) && !slotsStored[slot])
         {
             Value* address = gepOrAddr(baseAddress, slot * TARGET_POINTER_SIZE);
-            Value* refValue = _builder.CreateAlignedLoad(getPtrLlvmType(), address, llvm::Align(TARGET_POINTER_SIZE), isVolatile);
+            Value* refValue = _builder.CreateAlignedLoad(getLlvmTypeForVarType(TYP_REF), address,
+                                                         llvm::Align(TARGET_POINTER_SIZE), isVolatile);
             emitHelperCall(CORINFO_HELP_CHECKED_ASSIGN_REF, {address, refValue});
         }
     }
@@ -5823,6 +5877,26 @@ llvm::CallBase* Llvm::emitCallOrInvoke(llvm::FunctionCallee callee, ArrayRef<Val
         }
     }
 
+    // Runtime helpers also take raw addresses (e.g. the destination of a write
+    // barrier). Keep GEPs typed up to that boundary.
+    llvm::SmallVector<Value*, 8> convertedArgs;
+    if (m_context->NativeGcMaps)
+    {
+        auto* type = callee.getFunctionType();
+        for (unsigned i = 0; i < type->getNumParams(); i++)
+        {
+            Type* to = type->getParamType(i);
+            if (args[i]->getType() != to && args[i]->getType()->isPointerTy() && to->isPointerTy())
+            {
+                if (convertedArgs.empty())
+                    convertedArgs.append(args.begin(), args.end());
+                convertedArgs[i] = _builder.CreateAddrSpaceCast(args[i], to);
+            }
+        }
+        if (!convertedArgs.empty())
+            args = convertedArgs;
+    }
+
     llvm::CallBase* callInst;
     bool isThrowingCall = (callSiteFacts & CSF_NO_THROW) == 0;
     if (isThrowingCall && (catchLlvmBlock != nullptr) && (m_ehModel != CORINFO_LLVM_EH_EMULATED))
@@ -5958,6 +6032,8 @@ llvm::FunctionCallee Llvm::consumeCallTarget(GenTreeCall* call)
             {
                 return {nativeType, llvmFunc};
             }
+            if (m_context->NativeGcMaps)
+                return {createFunctionTypeForCall(call), llvmFunc};
             return llvmFunc;
         }
 
@@ -6012,7 +6088,7 @@ FunctionType* Llvm::createFunctionTypeForSignature(CORINFO_SIG_INFO* pSig, CorIn
     // An explicit 'this' is the first argument of the signature, but it is passed as 'this'.
     if (pSig->hasThis())
     {
-        llvmParamTypes.Push(getPtrLlvmType());
+        llvmParamTypes.Push(isManagedCallConv ? getLlvmTypeForVarType(TYP_REF) : getPtrLlvmType());
     }
 
     if (isReturnByRef)
@@ -6027,7 +6103,7 @@ FunctionType* Llvm::createFunctionTypeForSignature(CORINFO_SIG_INFO* pSig, CorIn
 
     if (pSig->isAsyncCall())
     {
-        llvmParamTypes.Push(getPtrLlvmType()); // The continuation.
+        llvmParamTypes.Push(getLlvmTypeForVarType(TYP_REF)); // The continuation.
     }
 
     SysVArgumentRegisters registers(m_context->Module.getTargetTriple(), !isManagedCallConv, llvmParamTypes.Height());
@@ -6262,7 +6338,23 @@ Function* Llvm::getOrCreateKnownLlvmFunction(StringRef                      name
         // native signatures, so their declaration keeps the type and attributes of its first use.
         if (!isNativeSymbol)
         {
-            assert(llvmFunc->getFunctionType() == createFunctionType());
+#ifdef DEBUG
+            FunctionType* oldType = llvmFunc->getFunctionType();
+            FunctionType* newType = createFunctionType();
+            if (oldType != newType)
+            {
+                // A raw helper declaration and the managed definition may differ
+                // only in pointer address spaces, never in the physical ABI.
+                auto compatible = [](Type* a, Type* b) {
+                    return a == b || (a->isPointerTy() && b->isPointerTy());
+                };
+                assert(m_context->NativeGcMaps && oldType->isVarArg() == newType->isVarArg());
+                assert(oldType->getNumParams() == newType->getNumParams());
+                assert(compatible(oldType->getReturnType(), newType->getReturnType()));
+                for (unsigned i = 0; i < oldType->getNumParams(); i++)
+                    assert(compatible(oldType->getParamType(i), newType->getParamType(i)));
+            }
+#endif
             annotateFunction(llvmFunc);
         }
 

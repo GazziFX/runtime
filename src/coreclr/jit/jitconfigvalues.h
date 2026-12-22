@@ -936,6 +936,7 @@ RELEASE_CONFIG_INTEGER(JitLlvmSplitWriteBarrier, "JitLlvmSplitWriteBarrier", 0)
 // Win64 size experiments: 1 = minsize, 2 = share reference stores, 4 = share allocations,
 // 8 = call entry polls, 16 = share dispatch lookup, 32 = cap discretionary IL inlining.
 RELEASE_CONFIG_INTEGER(JitLlvmCompact, "JitLlvmCompact", 0)
+RELEASE_CONFIG_INTEGER(JitLlvmNativeGcMaps, "JitLlvmNativeGcMaps", 0)
 // Comma-separated exact symbol names for cross-module import of small managed leaf functions.
 RELEASE_CONFIG_STRING(JitLlvmImport, "JitLlvmImport")
 RELEASE_CONFIG_INTEGER(JitVerifyLlvmIR, "JitVerifyLlvmIR", 0)

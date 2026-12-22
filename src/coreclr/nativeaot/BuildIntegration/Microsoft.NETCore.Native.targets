@@ -505,6 +505,7 @@ The .NET Foundation licenses this file to you under the MIT license.
       <IlcArg Condition="$(IlcOrderFile) != ''" Include="--order:$(IlcOrderFile)" />
       <IlcArg Condition="$(IlcOrderFile) != ''" Include="--method-layout:explicit" />
 
+      <IlcArg Condition="'$(NativeCodeGen)' == 'llvm' and '$(LlvmNativeGcMaps)' != ''" Include="--codegenopt:LlvmNativeGcMaps=$(LlvmNativeGcMaps)" />
       <IlcArg Condition="'$(NativeCodeGen)' == 'llvm'" Include="--codegenopt:LlvmExceptionHandlingModel=$(IlcLlvmExceptionHandlingModel)" />
       <!-- NAOT-LLVM: ILC derives the triple of WebAssembly from the target OS, the compile and link steps read it back from the target.txt it writes. -->
       <IlcArg Condition="'$(_targetArchitecture)' == 'wasm' and '$(WasmEnableThreads)' == 'true'" Include="--codegenopt:WasmThreads=true" />
