@@ -371,9 +371,9 @@ struct PhysicalLocals
         }
     }
 
-    // An opaque conversion precludes relocation. Reserve metadata only
-    // for genuine allocation calls in fixed Win64 frames. The object pass
-    // determines the exact call PCs and validates the final unwind sizes.
+    // Opaque conversions preclude relocation. Reserve metadata only for
+    // known suspension helpers in fixed Win64 frames. The object pass
+    // determines their exact return PCs and validates unwind sizes.
     static bool allocationHelper(StringRef n)
     {
         return n == "RhpNewFast" || n == "RhpNewArrayFast" || n == "RhpNewPtrArrayFast" ||
@@ -381,12 +381,12 @@ struct PhysicalLocals
                n == "RhAllocateNewArray";
     }
 
-    static void mapPinnedAllocator(Function& f)
+    static void mapPinnedCalls(Function& f, bool native)
     {
         if (f.arg_empty() || !f.getAttributes().hasParamAttr(0, "dotnet.shadow") ||
             (f.hasPersonalityFn() && !WinEH::supported(f)))
             return;
-        unsigned alloc = 0;
+        unsigned alloc = 0, transitions = 0, polls = 0, stress = 0;
         for (auto& i : instructions(f))
         {
             if (auto* a = dyn_cast<AllocaInst>(&i))
@@ -397,22 +397,43 @@ struct PhysicalLocals
                 if (call->isMustTailCall() || call->isInlineAsm() || isa<CallBrInst>(i))
                     return;
                 if (auto* callee = call->getCalledFunction())
+                {
                     alloc += allocationHelper(callee->getName());
+                    transitions += native && callee->getName() == "RhpPInvoke";
+                    polls += native && callee->getName() == "RhpGcPoll";
+                    stress += native && callee->getName() == "RhpGcStressOnce";
+                }
             }
         }
-        if (!alloc)
+        auto& m = *f.getParent();
+        if (alloc)
+            reserveCalls(f, alloc, ".llvmpc", "dotnet.pinned-allocator");
+        // The helper returns before the native callee runs. Its PC identifies
+        // the transition only, never a set of relocatable statepoint spills.
+        if (!native || !f.hasFnAttribute("dotnet.native-size") ||
+            !m.getNamedGlobal(("__unwind_info_" + f.getName()).str()))
             return;
+        if (transitions)
+            reserveCalls(f, transitions, ".llvmpi", "dotnet.pinned-transition");
+        if (polls)
+            reserveCalls(f, polls, ".llvmpp", "dotnet.pinned-poll");
+        if (stress)
+            reserveCalls(f, stress, ".llvmps", "dotnet.pinned-stress");
+    }
+
+    static void reserveCalls(Function& f, unsigned count, StringRef section, StringRef attribute)
+    {
         auto& m = *f.getParent();
         auto* zero = ConstantInt::get(Type::getInt32Ty(f.getContext()), 0);
         auto* row = ConstantStruct::getAnon({&f, zero, zero});
-        auto* type = ArrayType::get(row->getType(), alloc);
-        SmallVector<Constant*, 8> rows(alloc, row);
+        auto* type = ArrayType::get(row->getType(), count);
+        SmallVector<Constant*, 8> rows(count, row);
         auto* table = new GlobalVariable(m, type, true, GlobalValue::PrivateLinkage,
                                           ConstantArray::get(type, rows), "pinned.sites");
-        table->setSection(".llvmpc");
+        table->setSection(section);
         table->setAlignment(Align(8));
         appendToCompilerUsed(m, {table});
-        f.addFnAttr("dotnet.pinned-allocator");
+        f.addFnAttr(attribute);
     }
 
     void protectByrefs()

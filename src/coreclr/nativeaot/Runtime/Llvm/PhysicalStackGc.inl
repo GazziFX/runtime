@@ -10,6 +10,9 @@
 
 #ifdef LLVM_NATIVE_FRAMES
 extern "C" uint8_t RhpLlvmNativeFramesV4;
+extern "C" void F_CALL_CONV RhpPInvoke();
+extern "C" void F_CALL_CONV RhpGcPoll();
+extern "C" void* F_CALL_CONV RhpGcStressOnce(void*, uint8_t*);
 #endif
 
 namespace
@@ -199,6 +202,63 @@ namespace
         // Pin that fixed native range as well as its compatibility roots.
         PTR_OBJECTREF pinnedBegin = nullptr, pinnedEnd = nullptr;
         bool allocating = false;
+#ifdef LLVM_NATIVE_FRAMES
+        struct LocalLayout
+        {
+            PTR_OBJECTREF begin;
+            size_t words;
+            const uint8_t* bitmap;
+        };
+        LocalLayout transitionLayout{};
+        unsigned transitionRoots = 0;
+
+        // Only cross an opaque frame on the exact COFF/PE-verified PC
+        // for its current anchor kind. The helper target is checked again
+        // after rebasing. A poll is never a native transition or vice versa.
+        static bool LookupTransition(uintptr_t pc, LlvmGcAnchor::Kind kind, PhysicalMaps::Site& site)
+        {
+            struct Transition { uintptr_t method; uint32_t offset, size; };
+            MapBytes section;
+            uintptr_t target;
+            switch (kind)
+            {
+                case LlvmGcAnchor::Native:
+                    section.Find(".llvmpi");
+                    target = uintptr_t(&RhpPInvoke);
+                    break;
+                case LlvmGcAnchor::Poll:
+                    section.Find(".llvmpp");
+                    target = uintptr_t(&RhpGcPoll);
+                    break;
+                case LlvmGcAnchor::Stress:
+                    section.Find(".llvmps");
+                    target = uintptr_t(&RhpGcStressOnce);
+                    break;
+                default:
+                    return false;
+            }
+            if (!section.size || section.size % sizeof(Transition))
+                return false;
+            auto* rows = reinterpret_cast<const Transition*>(section.data);
+            for (size_t i = 0; i < section.size / sizeof(Transition); ++i)
+            {
+                const auto& row = rows[i];
+                if (row.offset < 5 || pc - row.method != row.offset)
+                    continue;
+                auto* inst = reinterpret_cast<const uint8_t*>(pc) - 5;
+                int32_t displacement;
+                memcpy(&displacement, inst + 1, sizeof(displacement));
+                if (row.size < 40 || (row.size & 15) != 8 || inst[0] != 0xe8 ||
+                    pc + displacement != target)
+                    return false;
+                site.method = row.method;
+                site.frameSize = row.size;
+                site.count = 0;
+                return true;
+            }
+            return false;
+        }
+#endif
 
         NOINLINE bool Walk(Thread* thread, uintptr_t* ret, bool allow, uintptr_t transitionPC = 0)
         {
@@ -222,14 +282,26 @@ namespace
                 // Only cross a fixed frame with no live statepoint spills.
                 PhysicalMaps::Site site;
                 uintptr_t rsp = uintptr_t(ret) + sizeof(uintptr_t);
-                if (!thread->IsWithinStackBounds(ret) || (rsp & 15) ||
-                    !tables.Lookup(transitionPC, site) || site.count ||
-                    uintptr_t(high) - rsp <= site.frameSize)
+                if (!thread->IsWithinStackBounds(ret) || (rsp & 15) || rsp >= uintptr_t(high))
+                    return false;
+                bool mapped = tables.Lookup(transitionPC, site);
+                if (!mapped)
+                {
+#ifdef LLVM_NATIVE_FRAMES
+                    if (rsp != uintptr_t(anchor) || !LookupTransition(transitionPC, LlvmGcAnchor::Native, site))
+                        return false;
+#else
+                    return false;
+#endif
+                }
+                if (site.count || uintptr_t(high) - rsp <= site.frameSize)
                     return false;
 #ifdef LLVM_NATIVE_FRAMES
                 frames[frameCount++] = {site.method, 0, 0, false, false, 0, 0,
                     reinterpret_cast<PTR_OBJECTREF>(rsp),
                     reinterpret_cast<PTR_OBJECTREF>(rsp + site.frameSize + sizeof(uintptr_t))};
+                if (!mapped && !ReadNativeLocals(frames[0], transitionLayout, true))
+                    return false;
 #endif
                 ret = reinterpret_cast<uintptr_t*>(rsp + site.frameSize);
             }
@@ -238,6 +310,25 @@ namespace
                 PhysicalMaps::Site site;
                 if (!tables.Lookup(*ret, site))
                 {
+#ifdef LLVM_NATIVE_FRAMES
+                    if (suspended && !frameCount && !allocating)
+                    {
+                        const auto& a = thread->GetLlvmAnchor();
+                        auto rsp = uintptr_t(ret + 1);
+                        if ((a.kind != LlvmGcAnchor::Poll && a.kind != LlvmGcAnchor::Stress) ||
+                            *ret != a.pc || rsp != uintptr_t(anchor) || (rsp & 15) ||
+                            !LookupTransition(a.pc, a.kind, site) || rsp >= uintptr_t(high) ||
+                            uintptr_t(high) - rsp <= site.frameSize)
+                            return false;
+                        frames[frameCount++] = {site.method, 0, 0, false, false, 0, 0,
+                            reinterpret_cast<PTR_OBJECTREF>(rsp),
+                            reinterpret_cast<PTR_OBJECTREF>(rsp + site.frameSize + sizeof(uintptr_t))};
+                        if (!ReadNativeLocals(frames[0], transitionLayout, true))
+                            return false;
+                        ret = reinterpret_cast<uintptr_t*>(rsp + site.frameSize);
+                        continue;
+                    }
+#endif
                     if (!allocating || frameCount)
                         break;
                     struct PinnedCall { uintptr_t method; uint32_t offset, size; };
@@ -373,12 +464,15 @@ namespace
         // nonvolatile register can contain an integer address sampled by
         // its caller. Do not mistake every saved register for a pinned root.
         // Require the exact return slot from this PC's verified frame size.
-        bool PinNativeLocals(const Frame& frame, ScanFunc* fn, ScanContext* sc)
+        bool ReadNativeLocals(const Frame& frame, LocalLayout& layout, bool transition)
         {
             if (frame.begin == pinnedBegin)
                 return false;
             auto* start = reinterpret_cast<uintptr_t*>(frame.begin);
             auto* slot = reinterpret_cast<uintptr_t*>(frame.limit) - 1;
+            // The first four words belong to the native callee on Win64.
+            if (transition)
+                start += 4;
             auto* runtime = GetRuntimeInstance();
             if (!runtime)
                 return false;
@@ -388,7 +482,7 @@ namespace
                     p[2] != uintptr_t(slot) || !*p)
                     continue;
                 if (*p < AbsoluteFrameSizeLimit)
-                    return *p <= size_t(p - start) + 1;
+                    return !transition && *p <= size_t(p - start) + 1;
                 for (auto* e = runtime->GetTypeManagerList().GetHead(); e; e = e->m_pNext)
                 {
                     UnwindSections sections;
@@ -397,12 +491,9 @@ namespace
                     uintptr_t method = 0;
                     const uint8_t* map;
                     if (!ReadFrame(*p, sections.Available(*p), words, map, method) ||
-                        words > size_t(p - start) + 1)
+                        words > size_t(p - start) + 1 || (transition && method != frame.method))
                         continue;
-                    auto* locals = reinterpret_cast<PTR_OBJECTREF>(p + 1 - words);
-                    for (size_t j = 0; j < words; ++j)
-                        if (map[j / 8] & (1u << (j & 7)))
-                            EnumGcRefConservatively(locals + j, fn, sc);
+                    layout = {reinterpret_cast<PTR_OBJECTREF>(p + 1 - words), words, map};
                     return true;
                 }
             }
@@ -429,15 +520,28 @@ namespace
                 next = frame.limit;
                 if (!frame.independent)
                 {
-                    if (!PinNativeLocals(frame, fn, sc))
+                    bool transition = !f && transitionLayout.begin;
+                    LocalLayout layout = transition ? transitionLayout : LocalLayout{};
+                    if (!transition && !ReadNativeLocals(frame, layout, false))
                         PinRange(frame.begin, frame.limit, fn, sc);
                     else
+                    {
+                        // The native callee can still hold raw interior
+                        // pointers. Pin only the bitmap slots, and allow the
+                        // independently mapped caller frames to relocate.
+                        for (size_t j = 0; j < layout.words; ++j)
+                            if (layout.bitmap[j / 8] & (1u << (j & 7)))
+                            {
+                                EnumGcRefConservatively(layout.begin + j, fn, sc);
+                                transitionRoots += transition;
+                            }
                         for (unsigned i = frame.first; i < frame.end; ++i)
                             if (InHeap(roots[i].slot))
                             {
                                 EnumGcRefConservatively(roots[i].slot, fn, sc);
                                 ++spillPins;
                             }
+                    }
                     continue;
                 }
                 ++localFrames;
@@ -718,6 +822,8 @@ namespace
         unsigned scans[5], relocated[5], reported[5], moved[5];
         unsigned owner, ownerScans, ownerRoots, ownerMoved, foreign, foreignMoved;
         unsigned ownerRva, ownerWalk, ownerPinned;
+        unsigned typedTransitions, transitionRoots, transitionCallers, transitionMoved, firstMiss, missKind;
+        unsigned typedPolls, typedStress, ownerSkipped, foreignSkipped;
     };
     static thread_local SuspensionStats t_stop;
 }
@@ -767,6 +873,7 @@ void LlvmPrepareSuspended(unsigned mode)
             if (!storage)
             {
                 ++stats.skipped;
+                ++(thread == owner ? stats.ownerSkipped : stats.foreignSkipped);
                 continue;
             }
             state = new(storage) LlvmSuspendedScan;
@@ -781,7 +888,15 @@ void LlvmPrepareSuspended(unsigned mode)
         state->scan.allocating = a.kind == LlvmGcAnchor::Allocation;
         state->scan.anchor = (PTR_OBJECTREF)a.top;
         state->active = state->scan.Walk(thread, a.slot, mode == 2, a.kind == LlvmGcAnchor::Native ? a.pc : 0);
-        stats.skipped += !state->active;
+        if (!state->active)
+        {
+            ++(thread == owner ? stats.ownerSkipped : stats.foreignSkipped);
+            if (++stats.skipped == 1)
+            {
+                stats.firstMiss = static_cast<unsigned>(a.pc - uintptr_t(&__ImageBase));
+                stats.missKind = a.kind;
+            }
+        }
         if (thread == owner && state->active)
         {
             stats.ownerWalk = state->scan.frameCount;
@@ -813,6 +928,19 @@ void LlvmFinishSuspended()
         stats.spillPins += scan->spillPins;
         stats.fallback += scan->fallback;
         stats.mismatch += scan->anchorMiss;
+#ifdef LLVM_NATIVE_FRAMES
+        if (scan->transitionLayout.begin && k == LlvmGcAnchor::Poll)
+            stats.typedPolls += scan->promotions;
+        else if (scan->transitionLayout.begin && k == LlvmGcAnchor::Stress)
+            stats.typedStress += scan->promotions;
+        else if (scan->transitionLayout.begin)
+        {
+            stats.typedTransitions += scan->promotions;
+            stats.transitionRoots += scan->transitionRoots;
+            stats.transitionCallers += scan->frameCount - 1;
+            stats.transitionMoved += scan->localMoved;
+        }
+#endif
         if (thread != ThreadStore::GetSuspendingThread())
         {
             stats.foreign += scan->promotions;
@@ -837,12 +965,16 @@ void LlvmReportSuspended()
     fprintf(stderr, "LLVMSTOP mode=%u owner=%u foreign=%u foreignMoved=%u skipped=%u fallback=%u mismatch=%u frames=%u pins=%u "
             "ownerRva=%u ownerWalk=%u ownerPinned=%u spillPins=%u qcall=%u ownerScans=%u ownerRoots=%u ownerMoved=%u poll=%u pollReloc=%u pollRoots=%u pollMoved=%u "
             "native=%u nativeReloc=%u nativeRoots=%u nativeMoved=%u "
-            "alloc=%u allocReloc=%u allocRoots=%u allocMoved=%u stress=%u stressReloc=%u stressRoots=%u stressMoved=%u\n",
+            "alloc=%u allocReloc=%u allocRoots=%u allocMoved=%u stress=%u stressReloc=%u stressRoots=%u stressMoved=%u "
+            "typedTransitions=%u transitionRoots=%u transitionCallers=%u transitionMoved=%u firstMiss=%u missKind=%u "
+            "typedPolls=%u typedStress=%u ownerSkipped=%u foreignSkipped=%u\n",
             s.mode, s.owner, s.foreign, s.foreignMoved, s.skipped, s.fallback, s.mismatch, s.frames, s.pins,
             s.ownerRva, s.ownerWalk, s.ownerPinned, s.spillPins, s.qcall, s.ownerScans, s.ownerRoots, s.ownerMoved,
             s.scans[1], s.relocated[1], s.reported[1], s.moved[1],
             s.scans[2], s.relocated[2], s.reported[2], s.moved[2],
-            s.scans[3], s.relocated[3], s.reported[3], s.moved[3], s.scans[4], s.relocated[4], s.reported[4], s.moved[4]);
+            s.scans[3], s.relocated[3], s.reported[3], s.moved[3], s.scans[4], s.relocated[4], s.reported[4], s.moved[4],
+            s.typedTransitions, s.transitionRoots, s.transitionCallers, s.transitionMoved, s.firstMiss, s.missKind,
+            s.typedPolls, s.typedStress, s.ownerSkipped, s.foreignSkipped);
 }
 
 #ifndef LLVM_NATIVE_FRAMES

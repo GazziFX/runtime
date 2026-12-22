@@ -45,13 +45,15 @@ struct Image
             StringRef name = check(section.getName());
             if (name == ".pdata" || name == ".text" || name == ".xdata" ||
                 name == ".llvm_stackmaps" || name == ".llvm_st" || name == ".llvgc" ||
-                name == ".llvmbg" || name == ".llvmpc" || (pe && name == ".llvmpf"))
+                name == ".llvmbg" || name == ".llvmpc" || name == ".llvmpi" ||
+                name == ".llvmpp" || name == ".llvmps" || (pe && name == ".llvmpf"))
             {
                 if (!sections.emplace(name.str(), section).second)
                     fail("multiple sections not supported: " + name);
             }
         }
-        if (!pe && !sections.count(".llvm_stackmaps") && !sections.count(".llvmpc"))
+        if (!pe && !sections.count(".llvm_stackmaps") && !sections.count(".llvmpc") &&
+            !sections.count(".llvmpi") && !sections.count(".llvmpp") && !sections.count(".llvmps"))
             return;
         Bytes pdata = bytes(".pdata");
         if (pe)
@@ -426,7 +428,17 @@ struct Audit
     std::map<uint64_t, uint32_t> fixes;
     std::map<uint64_t, uint32_t> boundaryFixes;
     size_t boundaryCursor = 0;
-    size_t pinnedCursor = 0, pinnedSites = 0;
+    struct PinnedTable
+    {
+        const char* section;
+        const char* helper;
+        size_t cursor = 0;
+        size_t sites = 0;
+        uint32_t target = 0;
+    };
+    PinnedTable allocators{".llvmpc", nullptr}, pinvoke{".llvmpi", "RhpPInvoke"},
+                polls{".llvmpp", "RhpGcPoll"}, stress{".llvmps", "RhpGcStressOnce"};
+    std::set<uint64_t> transitions;
     struct Boundary { uint64_t method; uint32_t size, home, count; bool entry; };
     std::map<uint64_t, Boundary> linkedBoundaries;
     std::map<uint64_t, uint64_t> nativeTokens;
@@ -441,8 +453,9 @@ struct Audit
 
     void verifyLocals(Image& pe)
     {
-        if (pinnedCursor != (pe.sections.count(".llvmpc") ? pe.bytes(".llvmpc").data.size() : 0))
-            fail("incomplete allocation PC table");
+        for (auto* t : {&allocators, &pinvoke, &polls, &stress})
+            if (t->cursor != (pe.sections.count(t->section) ? pe.bytes(t->section).data.size() : 0))
+                fail(Twine("incomplete pinned PC table: ") + t->section);
         if (boundaryCursor != (pe.sections.count(".llvmbg") ? pe.bytes(".llvmbg").data.size() : 0))
             fail("incomplete native boundary table");
         if (!pe.sections.count(".llvmpf") && physical.empty())
@@ -492,17 +505,20 @@ struct Audit
             fail("missing physical frame relocation");
     }
 
-    void verifyPinned(Image& obj, Image* pe, bool pack)
+    void verifyPinned(Image& obj, Image* pe, bool pack, PinnedTable& info)
     {
-        if (!obj.sections.count(".llvmpc"))
+        const char* section = info.section;
+        if (!obj.sections.count(section))
             return;
-        auto table = obj.bytes(".llvmpc");
+        auto table = obj.bytes(section);
         auto text = obj.bytes(".text");
         std::map<uint32_t, SmallVector<unsigned, 4>> calls;
         for (auto r : obj.sections.at(".text").relocations())
         {
-            if (r.getType() != COFF::IMAGE_REL_AMD64_REL32 ||
-                !PhysicalLocals::allocationHelper(check(r.getSymbol()->getName())))
+            if (r.getType() != COFF::IMAGE_REL_AMD64_REL32)
+                continue;
+            auto name = check(r.getSymbol()->getName());
+            if (info.helper ? name != info.helper : !PhysicalLocals::allocationHelper(name))
                 continue;
             auto offset = static_cast<uint32_t>(r.getOffset());
             if (!offset || text.u8(offset - 1) != 0xe8)
@@ -517,23 +533,23 @@ struct Audit
         }
         std::map<uint32_t, SmallVector<size_t, 4>> rows;
         std::set<size_t> seen;
-        for (auto r : obj.sections.at(".llvmpc").relocations())
+        for (auto r : obj.sections.at(section).relocations())
         {
             auto p = r.getOffset();
             if (p % 16 || r.getType() != COFF::IMAGE_REL_AMD64_ADDR64 || !seen.insert(p).second)
-                fail("invalid allocation record relocation");
+                fail("invalid pinned call relocation");
             auto start = check(r.getSymbol()->getValue()) + table.u64(p);
             if (start > UINT32_MAX)
-                fail("allocation record overflow");
+                fail("pinned call record overflow");
             rows[static_cast<uint32_t>(start)].push_back(p);
         }
         if (seen.size() * 16 != table.data.size())
-            fail("invalid allocation record count");
+            fail("invalid pinned call record count");
         for (auto& [start, positions] : rows)
         {
             auto& pcs = calls[start];
             if (pcs.size() > positions.size())
-                fail("unexpected allocation call duplication");
+                fail(Twine("unexpected pinned call duplication: ") + section);
             unsigned length = 0;
             auto frame = pcs.empty() ? 0 : obj.frame(start, length, false);
             auto decoded = returnPCs(text.data.substr(start, length));
@@ -543,8 +559,8 @@ struct Audit
                 unsigned pc = j < pcs.size() ? pcs[j] : 0;
                 unsigned size = pc ? frame : 0;
                 if (pc && (!decoded.count(pc) || decoded.at(pc) + 5 != pc))
-                    fail("unconfirmed allocation instruction");
-                pinnedSites += pc != 0;
+                    fail("unconfirmed pinned call instruction");
+                info.sites += pc != 0;
                 if (!pack && !pe)
                 {
                     uint64_t offset = table.data.data() - obj.buffer->getBufferStart() + p;
@@ -552,22 +568,31 @@ struct Audit
                     boundaryFixes[offset + 12] = size;
                 }
                 else if (table.u32(p + 8) != pc || table.u32(p + 12) != size)
-                    fail("inconsistent allocation PC in COFF");
+                    fail("inconsistent pinned PC in COFF");
                 if (pe && pc)
                 {
-                    auto data = pe->bytes(".llvmpc");
-                    size_t where = pinnedCursor + p;
+                    auto data = pe->bytes(section);
+                    size_t where = info.cursor + p;
                     uint64_t rva = data.u64(where) - pe->coff->getImageBase();
                     uint32_t linkedLength;
                     if (rva > UINT32_MAX || data.u32(where + 8) != pc || data.u32(where + 12) != size ||
                         pe->frame(static_cast<uint32_t>(rva), linkedLength, true) != size ||
                         linkedLength != length || returnPCs(pe->rva(static_cast<uint32_t>(rva), length).data) != decoded)
-                        fail("invalid linked allocation PC");
+                        fail("invalid linked pinned PC");
+                    if (info.helper)
+                    {
+                        auto inst = pe->rva(static_cast<uint32_t>(rva) + pc - 5, 5);
+                        uint32_t dest = static_cast<uint32_t>(rva) + pc + inst.u32(1);
+                        if (inst.u8(0) != 0xe8 || !transitions.insert(rva + pc).second ||
+                            !pe->ranges.count(dest) || (info.target && dest != info.target))
+                            fail(Twine("invalid linked helper: ") + info.helper);
+                        info.target = dest;
+                    }
                 }
             }
         }
         if (pe)
-            pinnedCursor += table.data.size();
+            info.cursor += table.data.size();
     }
 
     void verify(StringRef object, Sites expected, Image* pe, bool pack = false)
@@ -575,7 +600,8 @@ struct Audit
         GcInfoBuilder compact;
         bool indexed = pe && pe->sections.count(".llvgc");
         Image obj(object, false);
-        verifyPinned(obj, pe, pack);
+        for (auto* t : {&allocators, &pinvoke, &polls, &stress})
+            verifyPinned(obj, pe, pack, *t);
         std::map<uint32_t, size_t> boundaries;
         Bytes bound{};
         if (obj.sections.count(".llvmbg"))

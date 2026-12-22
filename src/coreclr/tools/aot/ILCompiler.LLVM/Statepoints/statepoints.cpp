@@ -239,7 +239,7 @@ static void rewrite(StringRef input, StringRef output, StringRef manifest = {}, 
             locals.protectCollectionByrefs(f);
         StringRef why = shadowReason(f, locals);
         if ((direct || native) && why == "opaque")
-            PhysicalLocals::mapPinnedAllocator(f);
+            PhysicalLocals::mapPinnedCalls(f, native);
         if (!why.empty())
         {
             if (locals.requested.count(f.getName().str()) || locals.homes.count(&f))
@@ -542,7 +542,9 @@ int main(int argc, char** argv)
         outs() << "Verified Win64 frames=" << audit.functions << " sites=" << audit.sites
                << " pairs=" << audit.pairs << " derived=" << audit.derived << " bytes=" << audit.cursor
                << " locals=" << audit.localPairs << " vectors=" << audit.vectors << " invoke=" << audit.invokes << " eh-pairs=" << audit.exceptional
-               << " boundaries=" << audit.boundaryCursor / 32 << " pinned-sites=" << audit.pinnedSites << "\n";
+               << " boundaries=" << audit.boundaryCursor / 32 << " pinned-sites=" << audit.allocators.sites
+               << " transition-sites=" << audit.pinvoke.sites << " poll-sites=" << audit.polls.sites
+               << " stress-sites=" << audit.stress.sites << "\n";
         return 0;
     }
     if (argc >= 6 && StringRef(argv[2]) == "-o" && StringRef(argv[4]) == "--clang")
