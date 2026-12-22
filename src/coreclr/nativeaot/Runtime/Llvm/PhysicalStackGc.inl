@@ -1,10 +1,11 @@
 // Licensed to the .NET Foundation under one or more agreements.
 // The .NET Foundation licenses this file to you under the MIT license.
 
-// Experimental Win64 workstation GC bridge for explicit blocking collections.
+// Experimental Win64 workstation GC bridge for blocking collections.
 // Included in thread.cpp after ShadowStackGc.inl. Never allocate, log, take a
 // lock or call an OS unwinder in the root callback.
 #include <cstdio>
+#include <new>
 #include "CompactGcInfo.h"
 
 namespace
@@ -100,8 +101,8 @@ namespace
         }
     };
 
-    // Growth is confined to Walk, before installing the TLS scan or entering
-    // the collector. Only indices and machine stack addresses survive growth.
+    // Growth is confined to Walk before installing a scan, outside root
+    // callbacks. Only indices and machine stack addresses survive growth.
     template <class T, unsigned InlineCount>
     class WalkStorage
     {
@@ -177,21 +178,41 @@ namespace
         unsigned promotions = 0, relocations = 0, reported = 0, moved = 0, copied = 0;
         LocalRootTable locals;
         unsigned localFrames = 0, localLive = 0, localReported = 0, localMoved = 0, homeMoved = 0, localPins = 0;
-        unsigned anchorMiss = 0, firstPinned = 0, sharedPins = 0;
+        unsigned anchorMiss = 0, firstPinned = 0, sharedPins = 0, spillPins = 0;
+        bool suspended = false;
         bool enableMoves = false;
         PTR_OBJECTREF anchor = nullptr;
 
-        NOINLINE bool Walk(Thread* thread, uintptr_t* ret, bool allow)
+        Thread* target = nullptr;
+
+        NOINLINE bool Walk(Thread* thread, uintptr_t* ret, bool allow, uintptr_t transitionPC = 0)
         {
+            target = thread;
             PhysicalMaps tables;
             tables.maps.Find(".llvgc");
             tables.indexed = tables.maps.data != nullptr;
             if (!tables.indexed)
                 tables.maps.Find(".llvm_st");
-            tables.approved.Find(".llvmmv");
+            // Legacy allowlists were audited only for explicit GC_Collect.
+            if (!suspended)
+                tables.approved.Find(".llvmmv");
             void* low;
             void* high;
             thread->GetStackBounds(&low, &high);
+            if (transitionPC)
+            {
+                // RhpPInvoke has already returned. Its former slot belongs
+                // to the native callee now. Never read or rewrite that slot,
+                // nor use the captured PC to relocate the transition frame.
+                // Only cross a fixed frame with no live statepoint spills.
+                PhysicalMaps::Site site;
+                uintptr_t rsp = uintptr_t(ret) + sizeof(uintptr_t);
+                if (!thread->IsWithinStackBounds(ret) || (rsp & 15) ||
+                    !tables.Lookup(transitionPC, site) || site.count ||
+                    uintptr_t(high) - rsp <= site.frameSize)
+                    return false;
+                ret = reinterpret_cast<uintptr_t*>(rsp + site.frameSize);
+            }
             while (thread->IsWithinStackBounds(ret))
             {
                 PhysicalMaps::Site site;
@@ -310,7 +331,8 @@ namespace
                 if (method && depth < frameCount)
                 {
                     unsigned j = depth;
-                    while (j < frameCount && (frames[j].method != method || frames[j].independent != (entry != nullptr)))
+                    while (j < frameCount && (frames[j].method != method || frames[j].independent != (entry != nullptr) ||
+                           (entry && entry->count && uintptr_t(roots[frames[j].first].slot) != *walker.Top())))
                         ++j;
                     if (j < frameCount)
                     {
@@ -323,7 +345,7 @@ namespace
                 {
                     if (!frame)
                     {
-                        LocalRootTable::Pin(ThreadStore::RawGetCurrentThread(), entry, walker.Top(), fn, sc);
+                        LocalRootTable::Pin(target, entry, walker.Top(), fn, sc);
                         if (!localPins++)
                             firstPinned = static_cast<unsigned>(entry->method - uintptr_t(&__ImageBase));
                     }
@@ -400,6 +422,17 @@ namespace
                         if (!frames[f].approved && !mirrorCount && roots[k].seen)
                         {
                             ++sharedPins;
+                            continue;
+                        }
+                        // A legacy frame can expose a temporary spill across
+                        // an allocation or stress call with no shadow alias.
+                        // The suspended walk never moves legacy frames. Pin
+                        // this specific interior value too, so no alias of
+                        // its object can move even in an independent parent.
+                        if (suspended && !frames[f].approved)
+                        {
+                            EnumGcRefConservatively(roots[k].slot, fn, sc);
+                            ++spillPins;
                             continue;
                         }
                         if (!firstMiss)
@@ -480,20 +513,154 @@ namespace
         }
     };
 
+}
+
+// Keep the inline buffers until thread detach. Only the collector installs
+// a scan. Stale slot addresses are inaccessible between suspensions.
+struct LlvmSuspendedScan
+{
+    bool active = false;
+    PhysicalScan scan;
+};
+
+namespace
+{
     static thread_local PhysicalScan* t_physicalScan;
 
-    static bool TryScanPhysical(Thread* thread, PTR_OBJECTREF bottom, PTR_OBJECTREF top, ScanFunc* fn, ScanContext* sc)
+    static PhysicalScan* TryScanPhysical(Thread* thread, PTR_OBJECTREF bottom, PTR_OBJECTREF top, ScanFunc* fn, ScanContext* sc)
     {
-        if (!t_physicalScan || thread != ThreadStore::RawGetCurrentThread())
-            return false;
-        if (t_physicalScan->anchor != top)
+        auto* state = thread->LlvmScan();
+        auto* scan = state && state->active ? &state->scan : nullptr;
+        if (!scan && thread == ThreadStore::RawGetCurrentThread())
+            scan = t_physicalScan;
+        if (!scan)
+            return nullptr;
+        if (scan->anchor != top)
         {
-            ++t_physicalScan->anchorMiss;
-            return false;
+            ++scan->anchorMiss;
+            return nullptr;
         }
-        t_physicalScan->Scan(bottom, top, fn, sc);
-        return true;
+        scan->Scan(bottom, top, fn, sc);
+        return scan;
     }
+
+    struct SuspensionStats
+    {
+        unsigned mode, skipped, fallback, mismatch, frames, pins, spillPins, qcall;
+        unsigned scans[5], relocated[5], reported[5], moved[5];
+        unsigned owner, ownerScans, ownerRoots, ownerMoved, foreign, foreignMoved;
+    };
+    static thread_local SuspensionStats t_stop;
+}
+
+// SuspendAllThreads has published the deferred transition of the initiator
+// and cached all other transitions. Use exactly this snapshot for both GC
+// phases, including when a native thread stays parked across several GCs.
+void LlvmPrepareSuspended(unsigned mode)
+{
+    auto& stats = t_stop;
+    stats = {};
+    stats.mode = mode;
+    auto* owner = ThreadStore::GetSuspendingThread();
+    FOREACH_THREAD(thread)
+    {
+        if (thread->IsGCSpecial() || (thread == owner && t_physicalScan))
+            continue;
+        const auto& a = thread->GetLlvmAnchor();
+        if (a.kind == LlvmGcAnchor::None)
+            continue;
+        // A QCall on the initiating thread can be GC_Collect itself.
+        // Its relocation policy belongs exclusively to LlvmPhysicalGc.
+        if (thread == owner && a.kind == LlvmGcAnchor::Native)
+            continue;
+        if (thread == owner)
+        {
+            stats.owner = a.kind;
+            stats.qcall = a.qcall;
+        }
+        if (a.top != thread->GetShadowStackTop(thread->GetTransitionFrame()) ||
+            !thread->IsWithinStackBounds(a.slot) || (uintptr_t(a.slot) & 7) ||
+            (a.kind != LlvmGcAnchor::Native && *a.slot != a.pc))
+        {
+            ++stats.mismatch;
+            continue;
+        }
+        auto*& state = thread->LlvmScan();
+        if (!state)
+        {
+            void* storage = VirtualAlloc(nullptr, sizeof(LlvmSuspendedScan), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            if (!storage)
+            {
+                ++stats.skipped;
+                continue;
+            }
+            state = new(storage) LlvmSuspendedScan;
+        }
+        else
+        {
+            ASSERT(!state->active);
+            state->scan.~PhysicalScan();
+            new(&state->scan) PhysicalScan;
+        }
+        state->scan.suspended = true;
+        state->scan.anchor = (PTR_OBJECTREF)a.top;
+        state->active = state->scan.Walk(thread, a.slot, mode == 2, a.kind == LlvmGcAnchor::Native ? a.pc : 0);
+        stats.skipped += !state->active;
+    }
+    END_FOREACH_THREAD
+}
+
+void LlvmFinishSuspended()
+{
+    auto& stats = t_stop;
+    if (!stats.mode)
+        return;
+    FOREACH_THREAD(thread)
+    {
+        auto* state = thread->LlvmScan();
+        if (!state || !state->active)
+            continue;
+        state->active = false;
+        auto* scan = &state->scan;
+        const unsigned k = thread->GetLlvmAnchor().kind;
+        stats.scans[k] += scan->promotions;
+        stats.relocated[k] += scan->relocations;
+        stats.reported[k] += scan->localReported;
+        stats.moved[k] += scan->localMoved;
+        stats.frames += scan->localFrames;
+        stats.pins += scan->localPins;
+        stats.spillPins += scan->spillPins;
+        stats.fallback += scan->fallback;
+        stats.mismatch += scan->anchorMiss;
+        if (thread != ThreadStore::GetSuspendingThread())
+        {
+            stats.foreign += scan->promotions;
+            stats.foreignMoved += scan->localMoved;
+        }
+        else
+        {
+            stats.ownerScans += scan->promotions;
+            stats.ownerRoots += scan->localReported;
+            stats.ownerMoved += scan->localMoved;
+        }
+    }
+    END_FOREACH_THREAD
+}
+
+void LlvmReportSuspended()
+{
+    const auto s = t_stop;
+    if (!s.mode)
+        return;
+    t_stop.mode = 0;
+    fprintf(stderr, "LLVMSTOP mode=%u owner=%u foreign=%u foreignMoved=%u skipped=%u fallback=%u mismatch=%u frames=%u pins=%u "
+            "spillPins=%u qcall=%u ownerScans=%u ownerRoots=%u ownerMoved=%u poll=%u pollReloc=%u pollRoots=%u pollMoved=%u "
+            "native=%u nativeReloc=%u nativeRoots=%u nativeMoved=%u "
+            "alloc=%u allocReloc=%u allocRoots=%u allocMoved=%u stress=%u stressReloc=%u stressRoots=%u stressMoved=%u\n",
+            s.mode, s.owner, s.foreign, s.foreignMoved, s.skipped, s.fallback, s.mismatch, s.frames, s.pins,
+            s.spillPins, s.qcall, s.ownerScans, s.ownerRoots, s.ownerMoved, s.scans[1], s.relocated[1], s.reported[1], s.moved[1],
+            s.scans[2], s.relocated[2], s.reported[2], s.moved[2],
+            s.scans[3], s.relocated[3], s.reported[3], s.moved[3], s.scans[4], s.relocated[4], s.reported[4], s.moved[4]);
 }
 
 NOINLINE void LlvmCollectWithMaps(Thread* thread, uintptr_t* ret, unsigned generation,

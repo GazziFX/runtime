@@ -394,6 +394,16 @@ void Thread::Destroy()
 {
     ASSERT(IsDetached());
 
+#ifdef LLVM_WIN64_GC_ANCHORS
+    if (m_llvmScan)
+    {
+        ASSERT(!m_llvmScan->active);
+        m_llvmScan->~LlvmSuspendedScan();
+        VirtualFree(m_llvmScan, 0, MEM_RELEASE);
+        m_llvmScan = nullptr;
+    }
+#endif
+
 #ifdef TARGET_WINDOWS
     if (m_hOSThread != INVALID_HANDLE_VALUE)
         CloseHandle(m_hOSThread);
@@ -443,7 +453,7 @@ void Thread::GcScanRootsWorker_Wasm(ScanFunc * pfnEnumCallback, ScanContext * pv
 #else
     // NAOT-LLVM: skip scalar slots when precise virtual unwind metadata is present.
 #if defined(TARGET_WINDOWS) && defined(HOST_AMD64)
-    bool physical = TryScanPhysical(this, pShadowStackBottom, pShadowStackTop, pfnEnumCallback, pvCallbackData);
+    auto* physical = TryScanPhysical(this, pShadowStackBottom, pShadowStackTop, pfnEnumCallback, pvCallbackData);
     if (!physical)
 #endif
         EnumLlvmShadowStack(this, pShadowStackBottom, pShadowStackTop, pfnEnumCallback, pvCallbackData);
@@ -457,8 +467,8 @@ void Thread::GcScanRootsWorker_Wasm(ScanFunc * pfnEnumCallback, ScanContext * pv
         // Explicit frames are always enumerated separately from both map formats.
         if (physical && pvCallbackData->promotion)
         {
-            ++t_physicalScan->registrations;
-            t_physicalScan->registeredSlots += pCurGCFrame->m_numObjRefs;
+            ++physical->registrations;
+            physical->registeredSlots += pCurGCFrame->m_numObjRefs;
         }
 #endif
         for (uint32_t i = 0; i < pCurGCFrame->m_numObjRefs; i++)

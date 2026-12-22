@@ -705,12 +705,22 @@ EXTERN_C void QCALLTYPE RhAllocateNewArray(MethodTable* pArrayEEType, uint32_t n
 {
     Thread* pThread = ThreadStore::GetCurrentThread();
 
+#ifdef LLVM_WIN64_GC_ANCHORS
+    auto* top = pThread->GetCurrentTransitionFrame_Llvm();
+#endif
     pThread->DeferTransitionFrame();
     pThread->DisablePreemptiveMode();
 
     ASSERT(!pThread->IsDoNotTriggerGcSet());
 
+#ifdef LLVM_WIN64_GC_ANCHORS
+    // The QCall itself has a live return slot until EnablePreemptiveMode.
+    pThread->PublishLlvmAnchor(top, _AddressOfReturnAddress(), LlvmGcAnchor::Allocation, true);
+#endif
     *pResult = (Array*)GcAllocInternal(pArrayEEType, flags, numElements, pThread);
+#ifdef LLVM_WIN64_GC_ANCHORS
+    pThread->ClearLlvmAnchor();
+#endif
 
     pThread->EnablePreemptiveMode();
 }
@@ -719,12 +729,21 @@ EXTERN_C void QCALLTYPE RhAllocateNewObject(MethodTable* pEEType, uint32_t flags
 {
     Thread* pThread = ThreadStore::GetCurrentThread();
 
+#ifdef LLVM_WIN64_GC_ANCHORS
+    auto* top = pThread->GetCurrentTransitionFrame_Llvm();
+#endif
     pThread->DeferTransitionFrame();
     pThread->DisablePreemptiveMode();
 
     ASSERT(!pThread->IsDoNotTriggerGcSet());
 
+#ifdef LLVM_WIN64_GC_ANCHORS
+    pThread->PublishLlvmAnchor(top, _AddressOfReturnAddress(), LlvmGcAnchor::Allocation, true);
+#endif
     *pResult = GcAllocInternal(pEEType, flags, 0, pThread);
+#ifdef LLVM_WIN64_GC_ANCHORS
+    pThread->ClearLlvmAnchor();
+#endif
 
     pThread->EnablePreemptiveMode();
 }

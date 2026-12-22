@@ -73,6 +73,9 @@ FCIMPL2(void*, RhpGcStressOnce, void* obj, uint8_t* pFlag)
         bool isCooperative = pThread->IsCurrentThreadInCooperativeMode();
         if (isCooperative)
         {
+#ifdef LLVM_WIN64_GC_ANCHORS
+            pThread->PublishLlvmAnchor(pShadowStack, _AddressOfReturnAddress(), LlvmGcAnchor::Stress);
+#endif
             pThread->SetDeferredTransitionFrame((PInvokeTransitionFrame*)pShadowStack);
         }
         else // We can be called in preemptive mode - on an exit from a PInvoke.
@@ -82,6 +85,10 @@ FCIMPL2(void*, RhpGcStressOnce, void* obj, uint8_t* pFlag)
             pThread->DisablePreemptiveMode();
         }
         GCHeapUtilities::GetGCHeap()->GarbageCollect();
+#ifdef LLVM_WIN64_GC_ANCHORS
+        if (isCooperative)
+            pThread->ClearLlvmAnchor();
+#endif
         if (!isCooperative)
         {
             pThread->EnablePreemptiveMode();

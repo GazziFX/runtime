@@ -407,7 +407,14 @@ FCIMPL0(void, RhpGcPoll)
 #endif // FEATURE_WASM_MANAGED_THREADS
     if (ThreadStore::IsTrapThreadsRequested())
     {
+#ifdef LLVM_WIN64_GC_ANCHORS
+        auto* thread = ThreadStore::RawGetCurrentThread();
+        thread->PublishLlvmAnchor(pShadowStack, _AddressOfReturnAddress(), LlvmGcAnchor::Poll);
+#endif
         RhpGcPoll2((PInvokeTransitionFrame*)pShadowStack);
+#ifdef LLVM_WIN64_GC_ANCHORS
+        thread->ClearLlvmAnchor();
+#endif
     }
 #endif
 }

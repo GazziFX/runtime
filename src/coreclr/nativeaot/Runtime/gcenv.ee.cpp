@@ -45,9 +45,19 @@ void GCToEEInterface::SuspendEE(SUSPEND_REASON reason)
 
     FireEtwGCSuspendEEBegin_V1(Info.SuspendEE.Reason, Info.SuspendEE.GcCount, GetClrInstanceId());
 
+#ifdef LLVM_WIN64_GC_ANCHORS
+    uint64_t maps = 0;
+    if (reason == SUSPEND_FOR_GC && !GCHeapUtilities::IsServerHeap() &&
+        !GCHeapUtilities::GetGCHeap()->IsConcurrentGCEnabled())
+        RhConfig::Environment::TryGetIntegerValue("LlvmSuspendedGc", &maps);
+#endif
     GetThreadStore()->LockThreadStore();
     GCHeapUtilities::GetGCHeap()->SetGCInProgress(TRUE);
     GetThreadStore()->SuspendAllThreads(true);
+#ifdef LLVM_WIN64_GC_ANCHORS
+    if (maps == 1 || maps == 2)
+        LlvmPrepareSuspended(static_cast<unsigned>(maps));
+#endif
 
     FireEtwGCSuspendEEEnd_V1(GetClrInstanceId());
 }
@@ -68,9 +78,15 @@ void GCToEEInterface::RestartEE(bool /* bUnused */)
 
     SyncClean::CleanUp();
 
+#ifdef LLVM_WIN64_GC_ANCHORS
+    LlvmFinishSuspended();
+#endif
     GetThreadStore()->ResumeAllThreads(true);
     GCHeapUtilities::GetGCHeap()->SetGCInProgress(FALSE);
     GetThreadStore()->UnlockThreadStore();
+#ifdef LLVM_WIN64_GC_ANCHORS
+    LlvmReportSuspended();
+#endif
 }
 
 void GCToEEInterface::GcStartWork(int condemned, int /*max_gen*/)

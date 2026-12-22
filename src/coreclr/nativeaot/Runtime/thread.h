@@ -132,6 +132,23 @@ struct ee_alloc_context
 };
 
 
+#if defined(TARGET_LLVM) && defined(TARGET_WINDOWS) && defined(HOST_AMD64)
+#define LLVM_WIN64_GC_ANCHORS
+struct LlvmGcAnchor
+{
+    enum Kind : unsigned { None, Poll, Native, Allocation, Stress };
+    void* top;
+    uintptr_t* slot;
+    uintptr_t pc;
+    Kind kind;
+    bool qcall;
+};
+struct LlvmSuspendedScan;
+void LlvmPrepareSuspended(unsigned mode);
+void LlvmFinishSuspended();
+void LlvmReportSuspended();
+#endif
+
 struct RuntimeThreadLocals
 {
     ee_alloc_context        m_eeAllocContext;
@@ -182,6 +199,10 @@ struct RuntimeThreadLocals
 #ifdef FEATURE_GC_STRESS
     uint32_t                m_uRand;                                // current per-thread random number
 #endif // FEATURE_GC_STRESS
+#ifdef LLVM_WIN64_GC_ANCHORS
+    LlvmGcAnchor            m_llvmAnchor; // written only in cooperative mode
+    LlvmSuspendedScan*      m_llvmScan;   // scratch space for the collector
+#endif
 };
 
 struct ReversePInvokeFrame
@@ -195,6 +216,9 @@ struct ReversePInvokeFrame
 class Thread : private RuntimeThreadLocals
 {
     friend class AsmOffsets;
+#ifdef LLVM_WIN64_GC_ANCHORS
+    friend void LlvmPrepareSuspended(unsigned mode);
+#endif
     friend struct SListTraits<Thread>;
     friend class ThreadStore;
     IN_DAC(friend class ClrDataAccess;)
@@ -403,6 +427,16 @@ public:
         return m_pTransitionFrame;
     }
     void*               GetShadowStackBottom();
+#ifdef LLVM_WIN64_GC_ANCHORS
+    void PublishLlvmAnchor(void* top, void* slot, LlvmGcAnchor::Kind kind, bool qcall = false)
+    {
+        auto* ret = static_cast<uintptr_t*>(slot);
+        m_llvmAnchor = {top, ret, *ret, kind, qcall};
+    }
+    void ClearLlvmAnchor() { m_llvmAnchor.kind = LlvmGcAnchor::None; }
+    const LlvmGcAnchor& GetLlvmAnchor() const { return m_llvmAnchor; }
+    LlvmSuspendedScan*& LlvmScan() { return m_llvmScan; }
+#endif
     void*               GetShadowStackTop(PInvokeTransitionFrame* pTransitionFrame);
     void*               InlineTryFastReversePInvoke_Wasm(size_t alignment);
     void*               ReversePInvokeAttachOrTrapThread_Wasm(size_t alignment);

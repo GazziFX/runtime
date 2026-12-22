@@ -103,6 +103,11 @@ FORCEINLINE void* Thread::InlineTryFastReversePInvoke_Wasm(size_t alignment)
     if (!InlineTryFastReversePInvoke(pFrame))
         return nullptr; // Need to suspend the thread.
 
+#ifdef LLVM_WIN64_GC_ANCHORS
+    // Drop the outer native anchor only after the trap check succeeded.
+    // On return to native code without a fresh anchor, pin conservatively.
+    ClearLlvmAnchor();
+#endif
     return pShadowStack;
 }
 
@@ -124,6 +129,9 @@ NOINLINE void* Thread::ReversePInvokeAttachOrTrapThread_Wasm(size_t alignment)
     // The shadow stack at this point may not have been allocated yet, so we need to use a local RPI frame.
     ReversePInvokeFrame localFrame;
     ReversePInvokeAttachOrTrapThread(&localFrame);
+#ifdef LLVM_WIN64_GC_ANCHORS
+    ClearLlvmAnchor();
+#endif
 
     void* pShadowStack = GetAlignedShadowStackTop(this, localFrame.m_savedPInvokeTransitionFrame, alignment);
     *GetReversePInvokeFrame(pShadowStack) = localFrame;
@@ -170,7 +178,11 @@ FCIMPLEND
 FCIMPL0(void, RhpPInvoke)
 {
     PInvokeTransitionFrame* pFrame = (PInvokeTransitionFrame*)pShadowStack;
-    ThreadStore::RawGetCurrentThread()->InlinePInvoke(pFrame);
+    auto* thread = ThreadStore::RawGetCurrentThread();
+#ifdef LLVM_WIN64_GC_ANCHORS
+    thread->PublishLlvmAnchor(pShadowStack, _AddressOfReturnAddress(), LlvmGcAnchor::Native);
+#endif
+    thread->InlinePInvoke(pFrame);
 }
 FCIMPLEND
 
@@ -181,7 +193,11 @@ FCIMPL0(void, RhpPInvokeReturn)
     // 2. With threading, it costs a single additional load (of the TLS base global).
     // So not caching the current thread in the PI frame doesn't cost us anything.
     PInvokeTransitionFrame* pFrame = (PInvokeTransitionFrame*)pShadowStack;
-    ThreadStore::RawGetCurrentThread()->InlinePInvokeReturn(pFrame);
+    auto* thread = ThreadStore::RawGetCurrentThread();
+    thread->InlinePInvokeReturn(pFrame);
+#ifdef LLVM_WIN64_GC_ANCHORS
+    thread->ClearLlvmAnchor();
+#endif
 }
 FCIMPLEND
 

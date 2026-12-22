@@ -47,11 +47,26 @@ extern "C" void F_CALL_CONV RhpPInvokeReturn(PInvokeTransitionFrame* pFrame);
 extern bool g_FinalizationRequestPending;
 void FinalizeFinalizableObjects();
 
-static Object* AllocateObject(void* pShadowStack, MethodTable* pEEType, uint32_t uFlags, uintptr_t numElements)
+// Capture the return slot in the outer FCALL, never in the GC slow path.
+#ifdef LLVM_WIN64_GC_ANCHORS
+#define ALLOCATION_CALLER _AddressOfReturnAddress()
+#else
+#define ALLOCATION_CALLER nullptr
+#endif
+static Object* AllocateObject(void* pShadowStack, MethodTable* pEEType, uint32_t uFlags, uintptr_t numElements,
+                              void* caller = nullptr)
 {
     // Save the current shadow stack before calling into GC; we may need to scan it for live references.
     PInvokeTransitionFrame* pFrame = (PInvokeTransitionFrame*)pShadowStack;
+#ifdef LLVM_WIN64_GC_ANCHORS
+    auto* thread = ThreadStore::RawGetCurrentThread();
+    if (caller)
+        thread->PublishLlvmAnchor(pShadowStack, caller, LlvmGcAnchor::Allocation);
+#endif
     Object* obj = (Object*)RhpGcAlloc(pEEType, uFlags, numElements, pFrame);
+#ifdef LLVM_WIN64_GC_ANCHORS
+    thread->ClearLlvmAnchor();
+#endif
 
 #if defined(TARGET_LLVM) && !defined(FEATURE_LLVM_MANAGED_THREADS)
     if (g_FinalizationRequestPending)
@@ -136,18 +151,18 @@ FCIMPL1(Object*, RhpNewFast, MethodTable* pEEType)
         return pObject;
     }
 
-    return AllocateObject(pShadowStack, pEEType, 0, 0);
+    return AllocateObject(pShadowStack, pEEType, 0, 0, ALLOCATION_CALLER);
 }
 FCIMPLEND
 
 FCIMPL1(Object*, RhpNewFinalizable, MethodTable* pEEType)
 {
     ASSERT(pEEType->HasFinalizer());
-    return AllocateObject(pShadowStack, pEEType, GC_ALLOC_FINALIZE, 0);
+    return AllocateObject(pShadowStack, pEEType, GC_ALLOC_FINALIZE, 0, ALLOCATION_CALLER);
 }
 FCIMPLEND
 
-FCIMPL2(Array*, RhpNewArrayFast, MethodTable* pArrayEEType, intptr_t numElements)
+static Array* NewArray(void* pShadowStack, MethodTable* pArrayEEType, intptr_t numElements, void* caller)
 {
     Thread* pCurThread = ThreadStore::GetCurrentThread();
     gc_alloc_context* acontext = pCurThread->GetAllocContext();
@@ -164,7 +179,7 @@ FCIMPL2(Array*, RhpNewArrayFast, MethodTable* pArrayEEType, intptr_t numElements
     if (numElements > 0x10000)
     {
         // Overflow here should result in an OOM. Let the slow path take care of it.
-        return (Array*)AllocateObject(pShadowStack, pArrayEEType, 0, numElements);
+        return (Array*)AllocateObject(pShadowStack, pArrayEEType, 0, numElements, caller);
     }
 #endif // !HOST_64BIT
 
@@ -185,21 +200,26 @@ FCIMPL2(Array*, RhpNewArrayFast, MethodTable* pArrayEEType, intptr_t numElements
         return pObject;
     }
 
-    return (Array*)AllocateObject(pShadowStack, pArrayEEType, 0, numElements);
+    return (Array*)AllocateObject(pShadowStack, pArrayEEType, 0, numElements, caller);
+}
+
+FCIMPL2(Array*, RhpNewArrayFast, MethodTable* pArrayEEType, intptr_t numElements)
+{
+    return NewArray(pShadowStack, pArrayEEType, numElements, ALLOCATION_CALLER);
 }
 FCIMPLEND
 
 FCIMPL2(Array*, RhpNewPtrArrayFast, MethodTable* pArrayEEType, intptr_t numElements)
 {
     // RhpNewArrayFast reads the component size from the array type.
-    return (Array*)RhpNewArrayFast(pShadowStack, pArrayEEType, numElements);
+    return NewArray(pShadowStack, pArrayEEType, numElements, ALLOCATION_CALLER);
 }
 FCIMPLEND
 
 FCIMPL2(String*, RhNewString, MethodTable* pArrayEEType, intptr_t numElements)
 {
     // The string base size includes space for the terminating character.
-    return (String*)RhpNewArrayFast(pShadowStack, pArrayEEType, numElements);
+    return (String*)NewArray(pShadowStack, pArrayEEType, numElements, ALLOCATION_CALLER);
 }
 FCIMPLEND
 
