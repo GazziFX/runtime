@@ -30,12 +30,17 @@ static bool IsStackFault(Thread* thread, uintptr_t address)
     void* high;
     thread->GetStackBounds(&low, &high);
     uintptr_t limit = reinterpret_cast<uintptr_t>(low);
+#ifdef LLVM_NATIVE_FRAMES
+    constexpr size_t guardRange = 64 * 1024;
+    return address - (limit - guardRange) < 2 * guardRange;
+#else
     uintptr_t shadowEnd = reinterpret_cast<uintptr_t>(thread->GetShadowStackBottom()) +
         (reinterpret_cast<uintptr_t>(high) - limit);
     // A native frame may cross the low guard page before its first access.
     // The shadow stack grows upwards and ends in a page-aligned guard.
     constexpr size_t guardRange = 64 * 1024;
     return address - (limit - guardRange) < 2 * guardRange || address - shadowEnd < guardRange;
+#endif
 }
 
 #ifdef HOST_WINDOWS

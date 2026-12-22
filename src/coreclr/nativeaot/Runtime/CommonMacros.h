@@ -226,7 +226,7 @@ typedef uint8_t CODE_LOCATION;
 #define FCDECL_RENAME(_rettype, ...)
 #define FCIMPL_RENAME(_rettype, ...)
 
-#ifdef TARGET_LLVM
+#if defined(TARGET_LLVM) && !defined(LLVM_NATIVE_FRAMES)
 //
 // The managed calling convention of LLVM targets uses an additional argument - the shadow stack.
 //

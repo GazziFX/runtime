@@ -23,7 +23,11 @@ struct DispatchCell
 };
 
 // Looks up the dispatch cache and, on a miss, resolves the target and updates the cell / cache.
+#ifdef LLVM_NATIVE_FRAMES
+extern "C" PCODE F_CALL_CONV RhpResolveInterfaceMethod(Object* pObject, DispatchCell* pCell);
+#else
 extern "C" PCODE F_CALL_CONV RhpResolveInterfaceMethod(void* pShadowStack, Object* pObject, DispatchCell* pCell);
+#endif
 
 // The cache of "System.Runtime.CachedInterfaceDispatch": a "GenericCache<Key, nint>" registered by
 // "RhpRegisterDispatchCache". Probing it here, as the assembly stubs of the other platforms do, spares sites that
@@ -122,7 +126,11 @@ FCIMPL2(PCODE, RhpResolveInterfaceDispatch, Object* pObject, DispatchCell* pCell
         return pCachedCode;
     }
 
+#ifdef LLVM_NATIVE_FRAMES
+    return RhpResolveInterfaceMethod(pObject, pCell);
+#else
     return RhpResolveInterfaceMethod(pShadowStack, pObject, pCell);
+#endif
 }
 FCIMPLEND
 

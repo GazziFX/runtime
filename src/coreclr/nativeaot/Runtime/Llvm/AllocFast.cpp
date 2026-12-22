@@ -39,7 +39,11 @@ extern "C" void* RhpGcAlloc(MethodTable* pEEType, uint32_t uFlags, uintptr_t num
 
 // Note that the emulated exception handling model requires us to call all managed methods that may/will throw
 // only in the tail-like position so that control can immediately return to the caller in case of an exception.
+#ifdef LLVM_NATIVE_FRAMES
+extern "C" void F_CALL_CONV RhExceptionHandling_FailedAllocation(MethodTable* pEEType, bool isOverflow);
+#else
 extern "C" void F_CALL_CONV RhExceptionHandling_FailedAllocation(void* pShadowStack, MethodTable* pEEType, bool isOverflow);
+#endif
 
 // Automatic finalization.
 extern "C" void F_CALL_CONV RhpPInvoke(PInvokeTransitionFrame* pFrame);
@@ -52,6 +56,11 @@ void FinalizeFinalizableObjects();
 #define ALLOCATION_CALLER _AddressOfReturnAddress()
 #else
 #define ALLOCATION_CALLER nullptr
+#endif
+#ifdef LLVM_NATIVE_FRAMES
+#define ALLOCATION_TRANSITION (reinterpret_cast<uintptr_t*>(_AddressOfReturnAddress()) + 1)
+#else
+#define ALLOCATION_TRANSITION pShadowStack
 #endif
 static Object* AllocateObject(void* pShadowStack, MethodTable* pEEType, uint32_t uFlags, uintptr_t numElements,
                               void* caller = nullptr)
@@ -96,7 +105,11 @@ static Object* AllocateObject(void* pShadowStack, MethodTable* pEEType, uint32_t
 
     if (obj == nullptr)
     {
+#ifdef LLVM_NATIVE_FRAMES
+        RhExceptionHandling_FailedAllocation(pEEType, false);
+#else
         RhExceptionHandling_FailedAllocation(pShadowStack, pEEType, /* isOverflow */ false);
+#endif
     }
 
     return obj;
@@ -104,7 +117,11 @@ static Object* AllocateObject(void* pShadowStack, MethodTable* pEEType, uint32_t
 
 static void ThrowOverflowException(void* pShadowStack, MethodTable* pEEType)
 {
+#ifdef LLVM_NATIVE_FRAMES
+    RhExceptionHandling_FailedAllocation(pEEType, true);
+#else
     RhExceptionHandling_FailedAllocation(pShadowStack, pEEType, /* isOverflow */ true);
+#endif
 }
 
 struct gc_alloc_context
@@ -151,14 +168,14 @@ FCIMPL1(Object*, RhpNewFast, MethodTable* pEEType)
         return pObject;
     }
 
-    return AllocateObject(pShadowStack, pEEType, 0, 0, ALLOCATION_CALLER);
+    return AllocateObject(ALLOCATION_TRANSITION, pEEType, 0, 0, ALLOCATION_CALLER);
 }
 FCIMPLEND
 
 FCIMPL1(Object*, RhpNewFinalizable, MethodTable* pEEType)
 {
     ASSERT(pEEType->HasFinalizer());
-    return AllocateObject(pShadowStack, pEEType, GC_ALLOC_FINALIZE, 0, ALLOCATION_CALLER);
+    return AllocateObject(ALLOCATION_TRANSITION, pEEType, GC_ALLOC_FINALIZE, 0, ALLOCATION_CALLER);
 }
 FCIMPLEND
 
@@ -205,21 +222,21 @@ static Array* NewArray(void* pShadowStack, MethodTable* pArrayEEType, intptr_t n
 
 FCIMPL2(Array*, RhpNewArrayFast, MethodTable* pArrayEEType, intptr_t numElements)
 {
-    return NewArray(pShadowStack, pArrayEEType, numElements, ALLOCATION_CALLER);
+    return NewArray(ALLOCATION_TRANSITION, pArrayEEType, numElements, ALLOCATION_CALLER);
 }
 FCIMPLEND
 
 FCIMPL2(Array*, RhpNewPtrArrayFast, MethodTable* pArrayEEType, intptr_t numElements)
 {
     // RhpNewArrayFast reads the component size from the array type.
-    return NewArray(pShadowStack, pArrayEEType, numElements, ALLOCATION_CALLER);
+    return NewArray(ALLOCATION_TRANSITION, pArrayEEType, numElements, ALLOCATION_CALLER);
 }
 FCIMPLEND
 
 FCIMPL2(String*, RhNewString, MethodTable* pArrayEEType, intptr_t numElements)
 {
     // The string base size includes space for the terminating character.
-    return (String*)NewArray(pShadowStack, pArrayEEType, numElements, ALLOCATION_CALLER);
+    return (String*)NewArray(ALLOCATION_TRANSITION, pArrayEEType, numElements, ALLOCATION_CALLER);
 }
 FCIMPLEND
 

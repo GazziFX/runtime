@@ -8,6 +8,10 @@
 #include <new>
 #include "CompactGcInfo.h"
 
+#ifdef LLVM_NATIVE_FRAMES
+extern "C" uint8_t RhpLlvmNativeFramesV4;
+#endif
+
 namespace
 {
     // The test image must explicitly opt in each audited method by address.
@@ -155,21 +159,28 @@ namespace
             unsigned first, end;
             bool approved, independent;
             unsigned locals, updated;
+#ifdef LLVM_NATIVE_FRAMES
+            PTR_OBJECTREF begin, limit;
+#endif
         };
         struct Root
         {
             PTR_OBJECTREF slot;
             bool matched, seen, live;
         };
+#ifndef LLVM_NATIVE_FRAMES
         struct Mirror
         {
             PTR_OBJECTREF shadow;
             PTR_OBJECTREF physical;
         };
+#endif
 
         WalkStorage<Frame, 16> frames;
         WalkStorage<Root, 64> roots;
+#ifndef LLVM_NATIVE_FRAMES
         WalkStorage<Mirror, 64> mirrors;
+#endif
         unsigned frameCount = 0, rootCount = 0, mirrorCount = 0;
         unsigned physical = 0, shadow = 0, matched = 0, paired = 0, shadowOnly = 0;
         unsigned seen = 0, distinct = 0, fallback = 0;
@@ -215,6 +226,11 @@ namespace
                     !tables.Lookup(transitionPC, site) || site.count ||
                     uintptr_t(high) - rsp <= site.frameSize)
                     return false;
+#ifdef LLVM_NATIVE_FRAMES
+                frames[frameCount++] = {site.method, 0, 0, false, false, 0, 0,
+                    reinterpret_cast<PTR_OBJECTREF>(rsp),
+                    reinterpret_cast<PTR_OBJECTREF>(rsp + site.frameSize + sizeof(uintptr_t))};
+#endif
                 ret = reinterpret_cast<uintptr_t*>(rsp + site.frameSize);
             }
             while (thread->IsWithinStackBounds(ret))
@@ -294,9 +310,15 @@ namespace
                         return false;
                 if (!frames.Ensure(size_t(frameCount) + 1, frameCount))
                     return false;
-                frames[frameCount++] = {site.method, first, rootCount, entry || tables.IsApproved(site.method), entry != nullptr, count, 0};
+                auto& frame = frames[frameCount++];
+                frame = {site.method, first, rootCount, entry || tables.IsApproved(site.method), entry != nullptr, count, 0};
+#ifdef LLVM_NATIVE_FRAMES
+                frame.begin = reinterpret_cast<PTR_OBJECTREF>(rsp);
+                frame.limit = reinterpret_cast<PTR_OBJECTREF>(rsp + site.frameSize + sizeof(uintptr_t));
+#endif
                 ret = reinterpret_cast<uintptr_t*>(rsp + site.frameSize);
             }
+#ifndef LLVM_NATIVE_FRAMES
             // Legacy methods can mirror several aliases of one physical root.
             // Their total cannot exceed the active shadow stack's word count.
             if (allow && tables.approved.size)
@@ -306,6 +328,7 @@ namespace
                 if (top < bottom || !mirrors.Ensure((top - bottom) / sizeof(void*), 0))
                     return false;
             }
+#endif
             enableMoves = allow;
             return frameCount != 0;
         }
@@ -316,9 +339,124 @@ namespace
             return value >= g_lowest_address && value <= g_highest_address;
         }
 
+#ifdef LLVM_NATIVE_FRAMES
+        // DynamicInvoke registers typed argument arrays in a dynamic native
+        // allocation. Thread enumerates these slots as object/byref roots
+        // separately, including relocation. Never also report them as pins.
+        void PinRange(PTR_OBJECTREF begin, PTR_OBJECTREF end, ScanFunc* fn, ScanContext* sc)
+        {
+            // Registrations need not be sorted by address. Merge intersecting
+            // ranges without recursion or allocation on the collector thread.
+            while (begin < end)
+            {
+                auto* next = end;
+                auto* after = end;
+                for (auto* r = target->GetExplicitRoots(); r; r = r->m_pNext)
+                {
+                    if (!r->m_numObjRefs)
+                        continue;
+                    auto* first = reinterpret_cast<PTR_OBJECTREF>(r->m_pObjRefs);
+                    auto* limit = first + r->m_numObjRefs;
+                    if (first < next && limit > begin)
+                    {
+                        next = first;
+                        after = limit;
+                    }
+                }
+                if (begin < next)
+                    EnumGcRefsInRegionConservatively(begin, next, fn, sc);
+                begin = after;
+            }
+        }
+
+        // A non-relocating method still has precise LSSA locals. A saved
+        // nonvolatile register can contain an integer address sampled by
+        // its caller. Do not mistake every saved register for a pinned root.
+        // Require the exact return slot from this PC's verified frame size.
+        bool PinNativeLocals(const Frame& frame, ScanFunc* fn, ScanContext* sc)
+        {
+            if (frame.begin == pinnedBegin)
+                return false;
+            auto* start = reinterpret_cast<uintptr_t*>(frame.begin);
+            auto* slot = reinterpret_cast<uintptr_t*>(frame.limit) - 1;
+            auto* runtime = GetRuntimeInstance();
+            if (!runtime)
+                return false;
+            for (auto* p = start; slot - p >= 4; ++p)
+            {
+                if (p[3] != uintptr_t(&RhpLlvmNativeFramesV4) || p[1] != uintptr_t(p) ||
+                    p[2] != uintptr_t(slot) || !*p)
+                    continue;
+                if (*p < AbsoluteFrameSizeLimit)
+                    return *p <= size_t(p - start) + 1;
+                for (auto* e = runtime->GetTypeManagerList().GetHead(); e; e = e->m_pNext)
+                {
+                    UnwindSections sections;
+                    sections.Init(e->m_pTypeManager);
+                    size_t words;
+                    uintptr_t method = 0;
+                    const uint8_t* map;
+                    if (!ReadFrame(*p, sections.Available(*p), words, map, method) ||
+                        words > size_t(p - start) + 1)
+                        continue;
+                    auto* locals = reinterpret_cast<PTR_OBJECTREF>(p + 1 - words);
+                    for (size_t j = 0; j < words; ++j)
+                        if (map[j / 8] & (1u << (j & 7)))
+                            EnumGcRefConservatively(locals + j, fn, sc);
+                    return true;
+                }
+            }
+            return false;
+        }
+#endif
+
         void Promote(PTR_OBJECTREF bottom, PTR_OBJECTREF top, ScanFunc* fn, ScanContext* sc)
         {
             ++promotions;
+#ifdef LLVM_NATIVE_FRAMES
+            // top is the machine SP published at the transition. Skip only
+            // ranges whose complete live set is proven by the PC and layout.
+            // This also covers nested unmanaged callbacks and unmapped tails.
+            auto* next = top;
+            localFrames = localLive = physical = 0;
+            for (unsigned f = 0; f < frameCount; ++f)
+            {
+                auto& frame = frames[f];
+                if (frame.begin < next || frame.limit > bottom)
+                    RhFailFast();
+                if (next != frame.begin)
+                    PinRange(next, frame.begin, fn, sc);
+                next = frame.limit;
+                if (!frame.independent)
+                {
+                    if (!PinNativeLocals(frame, fn, sc))
+                        PinRange(frame.begin, frame.limit, fn, sc);
+                    else
+                        for (unsigned i = frame.first; i < frame.end; ++i)
+                            if (InHeap(roots[i].slot))
+                            {
+                                EnumGcRefConservatively(roots[i].slot, fn, sc);
+                                ++spillPins;
+                            }
+                    continue;
+                }
+                ++localFrames;
+                for (unsigned i = frame.first; i < frame.end; ++i)
+                {
+                    auto& root = roots[i];
+                    root.live = InHeap(root.slot);
+                    if (root.live)
+                    {
+                        ++physical;
+                        ++localLive;
+                        if (!enableMoves)
+                            EnumGcRefConservatively(root.slot, fn, sc);
+                    }
+                }
+            }
+            if (next < bottom)
+                PinRange(next, bottom, fn, sc);
+#else
             if (pinnedBegin)
                 EnumGcRefsInRegionConservatively(pinnedBegin, pinnedEnd, fn, sc);
             bool consistent = true;
@@ -484,6 +622,7 @@ namespace
                         for (unsigned i = frames[f].first; i < frames[f].end; ++i)
                             if (roots[i].live)
                                 EnumGcRefConservatively(roots[i].slot, fn, sc);
+#endif
         }
 
         void Scan(PTR_OBJECTREF bottom, PTR_OBJECTREF top, ScanFunc* fn, ScanContext* sc)
@@ -526,6 +665,7 @@ namespace
                     }
                 }
             }
+#ifndef LLVM_NATIVE_FRAMES
             // Never enumerate the shadow aliases a second time. Rebuild them
             // after the GC has updated all the physical references in place.
             if (!sc->promotion)
@@ -537,6 +677,7 @@ namespace
                     *m.shadow = *m.physical;
                 }
             }
+#endif
         }
     };
 
@@ -608,7 +749,11 @@ void LlvmPrepareSuspended(unsigned mode)
             auto rva = a.pc - uintptr_t(&__ImageBase);
             stats.ownerRva = rva <= UINT32_MAX ? static_cast<unsigned>(rva) : 0;
         }
+#ifdef LLVM_NATIVE_FRAMES
+        if (a.top != thread->GetTransitionFrame() ||
+#else
         if (a.top != thread->GetShadowStackTop(thread->GetTransitionFrame()) ||
+#endif
             !thread->IsWithinStackBounds(a.slot) || (uintptr_t(a.slot) & 7) ||
             (a.kind != LlvmGcAnchor::Native && *a.slot != a.pc))
         {
@@ -700,6 +845,7 @@ void LlvmReportSuspended()
             s.scans[3], s.relocated[3], s.reported[3], s.moved[3], s.scans[4], s.relocated[4], s.reported[4], s.moved[4]);
 }
 
+#ifndef LLVM_NATIVE_FRAMES
 // A mixed program needs a legacy view only while executing an old callee.
 // The transition adapter supplies its real return *slot* (not a guessed
 // address or a TLS cursor). All descriptors are verified against final PCs,
@@ -828,6 +974,7 @@ extern "C" NOINLINE void* RhpLlvmLegacyTopV3(uintptr_t* first)
     return top;
 }
 
+#endif
 NOINLINE void LlvmCollectWithMaps(Thread* thread, uintptr_t* ret, unsigned generation,
                                   unsigned mode, UInt32_BOOL lowMemory, bool move)
 {
@@ -836,7 +983,11 @@ NOINLINE void LlvmCollectWithMaps(Thread* thread, uintptr_t* ret, unsigned gener
     LARGE_INTEGER start{}, stop{}, frequency{};
     constexpr unsigned Repeats = 32;
     PhysicalScan scan;
+#ifdef LLVM_NATIVE_FRAMES
+    scan.anchor = reinterpret_cast<PTR_OBJECTREF>(thread->GetCurrentTransitionFrame_Llvm());
+#else
     scan.anchor = (PTR_OBJECTREF)thread->GetShadowStackTop(thread->GetCurrentTransitionFrame_Llvm());
+#endif
     thread->DeferTransitionFrame();
     thread->DisablePreemptiveMode();
     bool ready = !t_physicalScan && scan.Walk(thread, ret, move);

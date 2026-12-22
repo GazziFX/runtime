@@ -1,0 +1,196 @@
+// Licensed to the .NET Foundation under one or more agreements.
+// The .NET Foundation licenses this file to you under the MIT license.
+
+// Win64 v4. LSSA supplies the local layout, not a separate stack. All
+// references to an addressable method (including data and aliases) retain
+// its original symbol. Only managed edges lose argument zero. An unmanaged
+// calli can have the same IR type and must retain its first real parameter.
+static void nativeFrames(Module& m, PhysicalLocals& locals)
+{
+    auto& ctx = m.getContext();
+    unsigned edges = 0, indirect = 0, invokes = 0, filters = 0, reverse = 0, parents = 0;
+    unsigned bodies = 0, globals = 0;
+    SmallVector<Function*, 64> definitions;
+    SmallVector<CallBase*, 128> calls;
+    SmallPtrSet<Function*, 32> declarations;
+    // ILCompiler also emits forwarding thunks into data bitcode (generic
+    // lookup, dispatch, delegate constructors, unboxing, static bases).
+    // These are not JIT bodies. Prove the private p0 forwarding convention
+    // and reject any use as storage or an ordinary argument.
+    bool data = m.getSourceFileName() == "ILC data";
+    for (auto& f : m)
+    {
+        if (f.isDeclaration())
+            continue;
+        if (data)
+        {
+            if (f.arg_empty() || f.getArg(0)->getName() != "p0" || !f.getArg(0)->getType()->isPointerTy())
+                fail("unknown data thunk: " + f.getName());
+            for (auto& u : f.getArg(0)->uses())
+            {
+                auto* cb = dyn_cast<CallBase>(u.getUser());
+                if (!cb || !cb->isArgOperand(&u) || cb->getArgOperandNo(&u) != 0)
+                    fail("non-forwarding data thunk: " + f.getName());
+                cb->addFnAttr(Attribute::get(ctx, "dotnet.managed-edge"));
+            }
+            f.addFnAttr("dotnet.native-size", "0");
+            f.addParamAttr(0, Attribute::get(ctx, "dotnet.shadow"));
+        }
+        if (f.hasFnAttribute("dotnet.native-size") || f.hasFnAttribute("dotnet.native-filter"))
+            definitions.push_back(&f);
+        else if (f.hasFnAttribute("dotnet.parent-context"))
+            ++parents;
+        else if (f.getAttributes().hasParamAttr(0, "dotnet.shadow"))
+            fail("unversioned shadow definition: " + f.getName());
+        for (auto& i : instructions(f))
+        {
+            auto* call = dyn_cast<CallBase>(&i);
+            if (call && call->getAttributes().hasFnAttr("dotnet.managed-edge"))
+                calls.push_back(call);
+        }
+    }
+
+    for (auto* cb : calls)
+    {
+        if (cb->arg_empty() || cb->getArgOperand(0)->getType() != PointerType::getUnqual(ctx) ||
+            cb->getFunctionType()->isVarArg() || isa<CallBrInst>(cb))
+            fail("invalid managed edge in " + cb->getFunction()->getName());
+        auto* target = cb->getCalledOperand();
+        if (auto* f = dyn_cast<Function>(target))
+        {
+            if (f->isDeclaration())
+                declarations.insert(f);
+        }
+        else if (!isa<GlobalAlias>(target))
+            ++indirect;
+        SmallVector<Value*, 8> args;
+        for (unsigned j = 1; j < cb->arg_size(); ++j)
+            args.push_back(cb->getArgOperand(j));
+        auto* ty = nativeType(cb->getFunctionType());
+        SmallVector<OperandBundleDef, 2> bundles;
+        cb->getOperandBundlesAsDefs(bundles);
+        IRBuilder<> b(cb);
+        CallBase* next;
+        if (auto* iv = dyn_cast<InvokeInst>(cb))
+        {
+            next = b.CreateInvoke(ty, target, iv->getNormalDest(), iv->getUnwindDest(), args, bundles);
+            ++invokes;
+        }
+        else
+        {
+            auto* c = b.CreateCall(ty, target, args, bundles);
+            c->setTailCallKind(CallInst::TCK_NoTail);
+            next = c;
+        }
+        next->setCallingConv(cb->getCallingConv());
+        auto attrs = nativeAttrs(ctx, cb->getAttributes(), cb->arg_size());
+        AttrBuilder fn(ctx, cb->getAttributes().getFnAttrs());
+        fn.removeAttribute("dotnet.managed-edge");
+        fn.removeAttribute(Attribute::AllocSize);
+        next->setAttributes(attrs.addFnAttributes(ctx, fn));
+        next->copyMetadata(*cb);
+        next->setDebugLoc(cb->getDebugLoc());
+        next->takeName(cb);
+        cb->replaceAllUsesWith(next);
+        cb->eraseFromParent();
+        ++edges;
+    }
+
+    auto* cookie = m.getOrInsertGlobal("RhpLlvmNativeFramesV4", Type::getInt8Ty(ctx));
+    for (auto* f : declarations)
+        definitions.push_back(f);
+    for (auto* f : definitions)
+    {
+        bool callback = f->hasFnAttribute("dotnet.reverse-entry");
+        bool filter = f->hasFnAttribute("dotnet.native-filter");
+        if (!f->isDeclaration())
+        {
+            unsigned bytes = 0;
+            if (!filter && (f->getFnAttribute("dotnet.native-size").getValueAsString().getAsInteger(10, bytes)
+                         || (bytes & 7) || bytes > 0x1000000))
+                fail("invalid native allocation: " + f->getName());
+            IRBuilder<> b(&*f->getEntryBlock().getFirstInsertionPt());
+            // A filter receives the original frame as an explicit first
+            // argument after lowering. It has no LSSA locals of its own.
+            auto* frame = b.CreateAlloca(ArrayType::get(b.getInt8Ty(), bytes + 24), nullptr, "native.locals");
+            frame->setAlignment(Align(16));
+            if (bytes)
+            {
+                auto at = [&](unsigned offset) { return b.CreateConstGEP1_64(b.getInt8Ty(), frame, offset); };
+                auto* ret = b.CreateIntrinsic(Intrinsic::addressofreturnaddress, {b.getPtrTy()}, {});
+                auto* token = at(bytes - 8);
+                b.CreateStore(b.getInt64(0), token, true);
+                b.CreateStore(token, at(bytes), true);
+                b.CreateStore(ret, at(bytes + 8), true);
+                b.CreateStore(cookie, at(bytes + 16), true);
+            }
+            if (callback)
+            {
+                CallInst* enter = nullptr;
+                for (auto& i : instructions(f))
+                    if (auto* c = dyn_cast<CallInst>(&i))
+                        if (auto* callee = c->getCalledFunction(); callee && callee->getName() == "RhpReversePInvoke")
+                        {
+                            if (enter)
+                                fail("multiple reverse entries: " + f->getName());
+                            enter = c;
+                        }
+                if (!enter || bytes < 8)
+                    fail("missing reverse entry: " + f->getName());
+                IRBuilder<> at(enter);
+                auto attach = m.getOrInsertFunction("RhpLlvmEnterNativeFrame", b.getVoidTy(), b.getPtrTy());
+                auto* call = at.CreateCall(attach, {frame});
+                call->addFnAttr(Attribute::get(ctx, "gc-leaf-function"));
+                enter->replaceAllUsesWith(frame);
+                enter->eraseFromParent();
+                ++reverse;
+                continue;
+            }
+            if (!filter && !f->getAttributes().hasParamAttr(0, "dotnet.shadow"))
+                fail("missing layout parameter: " + f->getName());
+            f->getArg(0)->replaceAllUsesWith(frame);
+            filters += filter;
+            ++bodies;
+            globals += !f->hasLocalLinkage();
+        }
+        if (f->arg_empty() || !f->getArg(0)->getType()->isPointerTy() || f->isVarArg())
+            fail("unexpected v4 declaration: " + f->getName());
+        auto* fn = Function::Create(nativeType(f->getFunctionType()), f->getLinkage(), f->getAddressSpace(), "", &m);
+        fn->copyAttributesFrom(f);
+        fn->copyMetadata(f, 0);
+        fn->takeName(f);
+        auto attrs = nativeAttrs(ctx, f->getAttributes(), f->arg_size());
+        AttrBuilder fnAttrs(ctx, f->getAttributes().getFnAttrs());
+        fnAttrs.removeAttribute(Attribute::AllocSize);
+        fn->setAttributes(attrs.addFnAttributes(ctx, fnAttrs));
+        if (!f->isDeclaration())
+        {
+            fn->addFnAttr("dotnet.win64-v4");
+            f->setSubprogram(nullptr);
+            for (unsigned j = 1; j < f->arg_size(); ++j)
+                f->getArg(j)->replaceAllUsesWith(fn->getArg(j-1));
+            fn->splice(fn->end(), f);
+            if (auto* block = locals.homes.lookup(f))
+            {
+                locals.homes.erase(f);
+                locals.homes[fn] = block;
+            }
+        }
+        f->replaceAllUsesWith(fn);
+        f->eraseFromParent();
+    }
+    if (auto* old = m.getFunction("RhpReversePInvoke"); old && old->use_empty())
+        old->eraseFromParent();
+    if (m.getNamedValue("RhpShadowStackLimit") || m.getNamedValue("RhpGetCurrentThreadShadowStackBottom") ||
+        m.getNamedValue("RhpHasSufficientShadowStack") || m.getNamedValue("RhpReversePInvoke"))
+        fail("legacy compiler or CoreLib in native image");
+    for (auto& f : m)
+        for (auto& i : instructions(f))
+            if (auto* cb = dyn_cast<CallBase>(&i))
+                if (auto* dest = cb->getCalledFunction(); dest && !dest->isVarArg() &&
+                    cb->arg_size() != dest->arg_size())
+                    fail("v4 signature mismatch in " + f.getName() + " -> " + dest->getName());
+    errs() << "v4 methods=" << bodies << " external=" << globals << " managed=" << edges
+           << " indirect=" << indirect << " invokes=" << invokes << " filters=" << filters
+           << " parents=" << parents << " reverse=" << reverse << "\n";
+}

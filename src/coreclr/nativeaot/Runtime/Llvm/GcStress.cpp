@@ -73,6 +73,9 @@ FCIMPL2(void*, RhpGcStressOnce, void* obj, uint8_t* pFlag)
         bool isCooperative = pThread->IsCurrentThreadInCooperativeMode();
         if (isCooperative)
         {
+#ifdef LLVM_NATIVE_FRAMES
+            void* pShadowStack = reinterpret_cast<uintptr_t*>(_AddressOfReturnAddress()) + 1;
+#endif
 #ifdef LLVM_WIN64_GC_ANCHORS
             pThread->PublishLlvmAnchor(pShadowStack, _AddressOfReturnAddress(), LlvmGcAnchor::Stress);
 #endif

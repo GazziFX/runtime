@@ -296,8 +296,11 @@ struct PhysicalLocals
             entry.CreateMemSet(frame, entry.getInt8(0), count * 8, Align(8), true);
             // Keep only a native address for legacy suspension, allocation GC
             // and JitGcStress. No managed reference is stored in this region.
-            entry.CreateMemSet(shadow, entry.getInt8(0), count * 8, Align(8), true);
-            entry.CreateStore(frame, shadow, true);
+            if (!f.hasFnAttribute("dotnet.native-size"))
+            {
+                entry.CreateMemSet(shadow, entry.getInt8(0), count * 8, Align(8), true);
+                entry.CreateStore(frame, shadow, true);
+            }
             f.addFnAttr("dotnet.physical-locals", std::to_string(count));
         }
         else

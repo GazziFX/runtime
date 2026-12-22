@@ -30,6 +30,7 @@
 
   <PropertyGroup>
     <DefineConstants>SYSTEM_PRIVATE_CORELIB;$(DefineConstants)</DefineConstants>
+    <DefineConstants Condition="'$(LlvmNativeFrames)' == 'true' and '$(NativeAotLlvm)' == 'true' and '$(TargetOS)' == 'windows' and '$(TargetArchitecture)' == 'x64'">$(DefineConstants);LLVM_NATIVE_FRAMES</DefineConstants>
     <SkipCommonResourcesIncludes>true</SkipCommonResourcesIncludes>
     <FeatureNativeAot>true</FeatureNativeAot>
     <RuntimeBasePath>..\..\Runtime.Base\src\</RuntimeBasePath>

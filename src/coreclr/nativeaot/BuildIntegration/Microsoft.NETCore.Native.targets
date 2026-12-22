@@ -240,6 +240,7 @@ The .NET Foundation licenses this file to you under the MIT license.
     <!-- Experimental physical frame maps are produced after the final IR optimizations. -->
     <LlvmRewriteStatepoints Condition="'$(LlvmCompactGcInfo)' == 'true' and '$(LlvmRewriteStatepoints)' == ''">true</LlvmRewriteStatepoints>
     <LlvmNativeLeafAbi Condition="'$(LlvmNativeDirectAbi)' == 'true' and '$(LlvmNativeLeafAbi)' == ''">true</LlvmNativeLeafAbi>
+    <LlvmAutomaticGcFrames Condition="'$(LlvmNativeFrames)' == 'true' and '$(LlvmAutomaticGcFrames)' == ''">true</LlvmAutomaticGcFrames>
     <LlvmNativeGcMaps Condition="'$(LlvmRewriteStatepoints)' == 'true' and '$(LlvmNativeGcMaps)' == ''">true</LlvmNativeGcMaps>
     <IlcLlvmLto Condition="'$(LlvmRewriteStatepoints)' != 'true' and '$(IlcLlvmLto)' == '' and '$(_targetOS)' == 'win' and '$(_targetArchitecture)' == 'x64' and '$(Optimize)' == 'true' and '$(NativeLib)' != 'Static' and Exists('$(IlcLlvmLldLink)')">thin</IlcLlvmLto>
     <_IlcNativeLlvmLto Condition="'$(IlcLlvmLto)' != '' and '$(NativeLib)' != 'Static'">true</_IlcNativeLlvmLto>
@@ -281,6 +282,8 @@ The .NET Foundation licenses this file to you under the MIT license.
         Text="LlvmNativeLeafAbi requires LlvmAutomaticGcFrames on Win64." />
     <Error Condition="'$(LlvmNativeDirectAbi)' == 'true' and ('$(LlvmNativeLeafAbi)' != 'true' or '$(LlvmCompactGcInfo)' != 'true')"
         Text="LlvmNativeDirectAbi requires LlvmNativeLeafAbi and LlvmCompactGcInfo." />
+    <Error Condition="'$(LlvmNativeFrames)' == 'true' and ('$(LlvmNativeLeafAbi)' == 'true' or '$(LlvmNativeDirectAbi)' == 'true' or '$(LlvmAutomaticGcFrames)' != 'true' or '$(LlvmCompactGcInfo)' != 'true' or '$(RuntimeIdentifier)' != 'win-x64')"
+        Text="LlvmNativeFrames requires win-x64, automatic frames and compact GCInfo, and excludes the legacy leaf and direct ABIs." />
     <Error Condition="'$(LlvmCompactGcInfo)' == 'true' and '$(LlvmRewriteStatepoints)' != 'true'"
         Text="LlvmCompactGcInfo requires LlvmRewriteStatepoints." />
     <Error Condition="'$(LlvmRewriteStatepoints)' == 'true' and
@@ -525,6 +528,7 @@ The .NET Foundation licenses this file to you under the MIT license.
       <!-- 0x80 opts into the closed-world Win64 leaf ABI before module serialization. -->
       <IlcArg Condition="'$(LlvmNativeLeafAbi)' == 'true' and '$(LlvmNativeDirectAbi)' != 'true'" Include="--codegenopt:JitLlvmCompact=80" />
       <IlcArg Condition="'$(LlvmNativeDirectAbi)' == 'true'" Include="--codegenopt:JitLlvmCompact=180" />
+      <IlcArg Condition="'$(LlvmNativeFrames)' == 'true'" Include="--codegenopt:JitLlvmCompact=200" />
       <IlcArg Condition="'$(NativeCodeGen)' == 'llvm' and '$(LlvmNativeGcMaps)' != ''" Include="--codegenopt:LlvmNativeGcMaps=$(LlvmNativeGcMaps)" />
       <IlcArg Condition="'$(NativeCodeGen)' == 'llvm'" Include="--codegenopt:LlvmExceptionHandlingModel=$(IlcLlvmExceptionHandlingModel)" />
       <!-- NAOT-LLVM: ILC derives the triple of WebAssembly from the target OS, the compile and link steps read it back from the target.txt it writes. -->
@@ -720,6 +724,7 @@ The .NET Foundation licenses this file to you under the MIT license.
       <_LeafInputs Condition="'$(_LeafModules)' != ''">@(LlvmObjects->'%(FullPath)')</_LeafInputs>
       <_LeafAbiArg Condition="'$(_LeafModules)' != ''">--leaf-abi &quot;$(_LeafModules)&quot;</_LeafAbiArg>
       <_LeafAbiArg Condition="'$(LlvmNativeDirectAbi)' == 'true'">--direct-abi &quot;$(_LeafModules)&quot;</_LeafAbiArg>
+      <_LeafAbiArg Condition="'$(LlvmNativeFrames)' == 'true'">--native-frames</_LeafAbiArg>
       <_CompileLlvmArgsFile>$(NativeIntermediateOutputPath)$(TargetName).clang.txt</_CompileLlvmArgsFile>
       <!-- NAOT-LLVM: link-time optimization of the modules of the methods, see "IlcLlvmLto". -->
       <_CompileLlvmLtoArgs Condition="'$(_IlcNativeLlvmLto)' == 'true'">-flto=$(IlcLlvmLto)</_CompileLlvmLtoArgs>

@@ -528,7 +528,11 @@ namespace System.Runtime
 
             public static void* GetLimit()
             {
+#if LLVM_NATIVE_FRAMES
+                return null;
+#else
                 return InternalCalls.RhpGetCurrentThreadShadowStackBottom();
+#endif
             }
 
             [MethodImpl(MethodImplOptions.NoInlining)]
@@ -548,6 +552,9 @@ namespace System.Runtime
 
             public static PreciseVirtualUnwindFrame* GetPrevious(PreciseVirtualUnwindFrame* pFrame, void* pFrameLimit)
             {
+#if LLVM_NATIVE_FRAMES
+                return (PreciseVirtualUnwindFrame*)InternalCalls.RhpLlvmNextNativeFrame(pFrame);
+#else
                 Debug.Assert(pFrame > pFrameLimit);
 
                 uint shadowFrameSize;
@@ -567,6 +574,7 @@ namespace System.Runtime
                 }
 
                 return (PreciseVirtualUnwindFrame*)pPreviousFrame;
+#endif
             }
 
             public static void* GetEHInfo(PreciseVirtualUnwindFrame* pFrame)

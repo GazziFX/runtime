@@ -38,6 +38,83 @@ extern "C" void __cdecl RhpLlvmUnusedAsmHelper()
 #pragma comment(linker, "/alternatename:RhThrowHwEx=_RhpLlvmUnusedAsmHelper")
 #endif
 
+#ifdef LLVM_NATIVE_FRAMES
+#include "FrameLayout.inl"
+extern "C" { uint8_t RhpLlvmNativeFramesV4 = 4; }
+#pragma detect_mismatch("NativeAotLeafABI", "v4")
+
+// EH and tracing only. No mutable head, frame link, or GC roots. The marker
+// lives next to the unwind token in this function's native alloca. A record
+// names its own address and the actual Win64 return slot of this activation.
+// Validate the token against the image before exposing it to managed EH.
+uintptr_t* LlvmFindNativeFrame(Thread* thread, uintptr_t* start, uintptr_t* method)
+{
+    void *low, *high;
+    thread->GetStackBounds(&low, &high);
+    auto* end = static_cast<uintptr_t*>(high);
+    if (uintptr_t(start) < uintptr_t(low) || start >= end || (uintptr_t(start) & 7))
+        return nullptr;
+    auto* runtime = GetRuntimeInstance();
+    if (!runtime)
+        return nullptr;
+    for (auto* p = start; end - p >= 4; ++p)
+    {
+        if (p[3] != uintptr_t(&RhpLlvmNativeFramesV4) || p[1] != uintptr_t(p) ||
+            (p[2] & 15) != 8 || p[2] < uintptr_t(p + 4) || p[2] >= uintptr_t(high) || !*p)
+            continue;
+        if (*p < AbsoluteFrameSizeLimit)
+        {
+            if (*p > size_t(p - start) + 1)
+                continue;
+            *method = 0;
+            return p;
+        }
+        for (auto* e = runtime->GetTypeManagerList().GetHead(); e; e = e->m_pNext)
+        {
+            UnwindSections sections;
+            sections.Init(e->m_pTypeManager);
+            size_t slots;
+            const uint8_t* map;
+            *method = 0;
+            if (ReadFrame(*p, sections.Available(*p), slots, map, *method) && slots <= size_t(p - start) + 1)
+                return p;
+        }
+    }
+    return nullptr;
+}
+
+FCIMPL0(NOINLINE void*, RhpGetLastPreciseVirtualUnwindFrame)
+{
+    uintptr_t method;
+    return LlvmFindNativeFrame(ThreadStore::RawGetCurrentThread(),
+        reinterpret_cast<uintptr_t*>(_AddressOfReturnAddress()) + 1, &method);
+}
+FCIMPLEND
+
+FCIMPL1(void*, RhpLlvmNextNativeFrame, uintptr_t* current)
+{
+    uintptr_t method;
+    return LlvmFindNativeFrame(ThreadStore::RawGetCurrentThread(),
+        reinterpret_cast<uintptr_t*>(current[2]) + 1, &method);
+}
+FCIMPLEND
+
+// The reverse stub owns its transition in its Win64 activation. This works
+// before thread attachment and preserves the previous transition on reentry.
+FCIMPL_NO_SS(void, RhpLlvmEnterNativeFrame, ReversePInvokeFrame* frame)
+{
+    auto* thread = ThreadStore::RawGetCurrentThread();
+    if (thread->IsDoNotTriggerGcSet())
+    {
+        frame->m_savedPInvokeTransitionFrame = thread->GetCurrentTransitionFrame_Llvm();
+        return;
+    }
+    if (!thread->GetCurrentTransitionFrame_Llvm() || !thread->InlineTryFastReversePInvoke(frame))
+        thread->ReversePInvokeAttachOrTrapThread(frame);
+    thread->ClearLlvmAnchor();
+}
+FCIMPLEND
+#else
 void* Thread::GetShadowStackBottom()
 {
     ASSERT(m_pShadowStackBottom != nullptr);
@@ -156,12 +233,14 @@ FCIMPL_NO_SS(void*, RhpReversePInvokeAndPushSparseVirtualUnwindFrame, size_t ali
 }
 FCIMPLEND
 
+#endif
 FCIMPL_NO_SS(void, RhpReversePInvokeReturn, ReversePInvokeFrame* pFrame)
 {
     ThreadStore::RawGetCurrentThread()->InlineReversePInvokeReturn(pFrame);
 }
 FCIMPLEND
 
+#ifndef LLVM_NATIVE_FRAMES
 FCIMPL_NO_SS(void, RhpReversePInvokeReturnAndPopSparseVirtualUnwindFrame, ReversePInvokeFrame* pFrame)
 {
     InlinePopSparseVirtualUnwindFrame(GetSparseVirtualUnwindFrame(pFrame));
@@ -169,8 +248,12 @@ FCIMPL_NO_SS(void, RhpReversePInvokeReturnAndPopSparseVirtualUnwindFrame, Revers
 }
 FCIMPLEND
 
+#endif
 FCIMPL0(void, RhpPInvoke)
 {
+#ifdef LLVM_NATIVE_FRAMES
+    void* pShadowStack = reinterpret_cast<uintptr_t*>(_AddressOfReturnAddress()) + 1;
+#endif
     PInvokeTransitionFrame* pFrame = (PInvokeTransitionFrame*)pShadowStack;
     auto* thread = ThreadStore::RawGetCurrentThread();
 #ifdef LLVM_WIN64_GC_ANCHORS
@@ -182,6 +265,9 @@ FCIMPLEND
 
 FCIMPL0(void, RhpPInvokeReturn)
 {
+#ifdef LLVM_NATIVE_FRAMES
+    void* pShadowStack = reinterpret_cast<uintptr_t*>(_AddressOfReturnAddress()) + 1;
+#endif
     // WASM TLS is cheap:
     // 1. Without threading, it is free.
     // 2. With threading, it costs a single additional load (of the TLS base global).
@@ -195,8 +281,10 @@ FCIMPL0(void, RhpPInvokeReturn)
 }
 FCIMPLEND
 
+#ifndef LLVM_NATIVE_FRAMES
 FCIMPL0(void*, RhpGetCurrentThreadShadowStackBottom)
 {
     return ThreadStore::RawGetCurrentThread()->GetShadowStackBottom();
 }
 FCIMPLEND
+#endif

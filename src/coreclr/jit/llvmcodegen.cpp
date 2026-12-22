@@ -1213,6 +1213,28 @@ void Llvm::annotateFunctions()
             continue;
         }
 
+        if (m_context->NativeGcMaps && (CompactOptions() & 0x200))
+        {
+            // This layout is consumed only by the Win64 native-frame pass.
+            // Filters use the parent's explicit context, as do finally blocks.
+            if (funcIdx == ROOT_FUNC_IDX)
+            {
+                llvmFunc->addFnAttr("dotnet.native-size", std::to_string(getShadowFrameSize(funcIdx)));
+                if (_compiler->opts.IsReversePInvoke())
+                    llvmFunc->addFnAttr("dotnet.reverse-entry");
+            }
+            else if (_compiler->funGetFunc(funcIdx)->funKind == FUNC_FILTER)
+                llvmFunc->addFnAttr("dotnet.native-filter");
+            else
+                llvmFunc->addFnAttr("dotnet.parent-context");
+            llvmFunc->addFnAttr(llvm::Attribute::NoInline);
+            // Until native lowering the front end still describes each
+            // callee's locals at the end of its caller's LSSA range. LLVM
+            // tail recursion elimination would carry that advanced address
+            // into a loop, past the single fixed native alloca.
+            llvmFunc->addFnAttr("disable-tail-calls", "true");
+        }
+
         if (m_context->NativeGcMaps && !_compiler->opts.IsReversePInvoke())
         {
             llvmFunc->setGC("coreclr");
@@ -3212,6 +3234,8 @@ static Value* callbackTlsAddress(Function* fn, Value* symbol)
 //
 void Llvm::emitShadowStackOverflowCheck(Value* shadowStack, unsigned alignment, bool mayStartAboveLimit)
 {
+    if (m_context->NativeGcMaps && (CompactOptions() & 0x200))
+        return; // Real allocas use the Windows x64 stack probe.
     unsigned frameSize = getShadowFrameSize(ROOT_FUNC_IDX);
     if ((frameSize == 0) || (JitConfig.JitStackOverflowChecks() == 0))
     {
@@ -3942,6 +3966,8 @@ void Llvm::buildCall(GenTreeCall* call)
         _builder.CreateStore(_builder.CreateLoad(_builder.getInt128Ty(), ffr), sveFfrTransfer(_builder));
     }
     llvm::CallBase* callValue = emitCallOrInvoke(llvmFuncCallee, AsRef(argVec), callSiteFacts);
+    if (m_context->NativeGcMaps && (CompactOptions() & 0x200) && callHasShadowStackArg(call))
+        callValue->addFnAttr(llvm::Attribute::get(m_context->Context, "dotnet.managed-edge"));
     if (m_context->NativeGcMaps && !call->IsUnmanaged())
     {
         // Indirect and cross-module calls need the same byref distinction
@@ -5833,6 +5859,8 @@ llvm::CallBase* Llvm::emitHelperCall(
         }
 
         call = emitCallOrInvoke(helperLlvmFunc, AsRef(args), callSiteFacts);
+        if (m_context->NativeGcMaps && (CompactOptions() & 0x200))
+            call->addFnAttr(llvm::Attribute::get(m_context->Context, "dotnet.managed-edge"));
     }
     else
     {

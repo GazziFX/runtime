@@ -29,7 +29,15 @@
 #include "GcEnum.h"
 #if defined(TARGET_LLVM) && !defined(TARGET_WASM) && !defined(DACCESS_COMPILE)
 // NAOT-LLVM: native LLVM methods describe GC slots in their shadow frame metadata.
+#ifdef LLVM_NATIVE_FRAMES
+#include "Llvm/LocalRootTable.h"
+#include "Llvm/FrameLayout.inl"
+void DestroyLlvmExceptionStack();
+void InitializeLlvmExceptionStack();
+extern "C" { thread_local void* RhpNativeStackLimit = nullptr; }
+#else
 #include "Llvm/ShadowStackGc.inl"
+#endif
 #if defined(TARGET_WINDOWS) && defined(HOST_AMD64)
 #include "Llvm/PhysicalStackGc.inl"
 #endif
@@ -330,7 +338,11 @@ void Thread::Construct()
 
     ASSERT(m_pGCFrameRegistrations == NULL);
 
-#ifdef TARGET_LLVM
+#ifdef LLVM_NATIVE_FRAMES
+    InitializeLlvmExceptionStack();
+    size_t reserve = (uintptr_t(m_pStackHigh) - uintptr_t(m_pStackLow)) / 4;
+    RhpNativeStackLimit = static_cast<uint8_t*>(m_pStackLow) + (reserve < 65536 ? reserve : 65536);
+#elif defined(TARGET_LLVM)
     InitializeShadowStack();
 #endif // TARGET_LLVM
 
@@ -414,7 +426,9 @@ void Thread::Destroy()
     StressLog::ThreadDetach(ptsl);
 #endif // STRESS_LOG
 
-#ifdef TARGET_LLVM
+#ifdef LLVM_NATIVE_FRAMES
+    DestroyLlvmExceptionStack();
+#elif defined(TARGET_LLVM)
     if (m_pShadowStackBottom != nullptr)
     {
 #ifdef TARGET_WASM
@@ -439,6 +453,19 @@ void Thread::Destroy()
 #ifdef TARGET_LLVM
 void Thread::GcScanRootsWorker_Wasm(ScanFunc * pfnEnumCallback, ScanContext * pvCallbackData)
 {
+#ifdef LLVM_NATIVE_FRAMES
+    void* low;
+    void* high;
+    GetStackBounds(&low, &high);
+    auto* transition = GetTransitionFrame();
+    auto* start = reinterpret_cast<PTR_OBJECTREF>(transition == TOP_OF_STACK_MARKER ? high : transition);
+    if (uintptr_t(start) < uintptr_t(low) || uintptr_t(start) > uintptr_t(high) || (uintptr_t(start) & 7))
+        RhFailFast();
+    auto* end = reinterpret_cast<PTR_OBJECTREF>(high);
+    auto* physical = TryScanPhysical(this, end, start, pfnEnumCallback, pvCallbackData);
+    if (!physical && pvCallbackData->promotion && start != end)
+        EnumGcRefsInRegionConservatively(start, end, pfnEnumCallback, pvCallbackData);
+#else
     PTR_OBJECTREF pShadowStackBottom = (PTR_OBJECTREF)GetShadowStackBottom();
     PTR_OBJECTREF pShadowStackTop = (PTR_OBJECTREF)GetShadowStackTop(GetTransitionFrame());
 #ifdef TARGET_WASM
@@ -457,6 +484,7 @@ void Thread::GcScanRootsWorker_Wasm(ScanFunc * pfnEnumCallback, ScanContext * pv
     if (!physical)
 #endif
         EnumLlvmShadowStack(this, pShadowStackBottom, pShadowStackTop, pfnEnumCallback, pvCallbackData);
+#endif
 #endif
 
     // TODO-LLVM-Upstream: unify this method with the general "GcScanRootsWorker" below.

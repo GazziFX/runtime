@@ -189,7 +189,10 @@ struct RuntimeThreadLocals
     uint8_t*                m_redirectionContextBuffer;             // storage for redirection context, allocated on demand
 #endif //FEATURE_SUSPEND_REDIRECTION
 
-#ifdef TARGET_LLVM
+#ifdef LLVM_NATIVE_FRAMES
+    // Keep the offsets used by shared GC objects stable across both ABIs.
+    uintptr_t               m_reservedLlvmSlot;
+#elif defined(TARGET_LLVM)
     uint8_t*                m_pShadowStackBottom;
 #endif // TARGET_LLVM
 #ifdef FEATURE_WASM_MANAGED_THREADS
@@ -402,6 +405,9 @@ public:
     NATIVE_CONTEXT* GetInterruptedContext();
 
     void PushGCFrameRegistration(GCFrameRegistration* pRegistration);
+#ifdef LLVM_NATIVE_FRAMES
+    GCFrameRegistration* GetExplicitRoots() const { return m_pGCFrameRegistrations; }
+#endif
     void PopGCFrameRegistration(GCFrameRegistration* pRegistration);
 
 #ifdef FEATURE_SUSPEND_REDIRECTION
@@ -418,15 +424,19 @@ public:
 #endif
 
 #ifdef TARGET_LLVM
+#ifndef LLVM_NATIVE_FRAMES
     // NAOT-LLVM: shadow stack storage and guard pages have the lifetime of the thread.
     void                InitializeShadowStack();
     void                DestroyShadowStack();
+#endif
     // NAOT-LLVM: the frame of the P/Invoke the current thread is in, or null in cooperative mode.
     PInvokeTransitionFrame* GetCurrentTransitionFrame_Llvm()
     {
         return m_pTransitionFrame;
     }
+#ifndef LLVM_NATIVE_FRAMES
     void*               GetShadowStackBottom();
+#endif
 #ifdef LLVM_WIN64_GC_ANCHORS
     void PublishLlvmAnchor(void* top, void* slot, LlvmGcAnchor::Kind kind, bool qcall = false)
     {
@@ -437,9 +447,11 @@ public:
     const LlvmGcAnchor& GetLlvmAnchor() const { return m_llvmAnchor; }
     LlvmSuspendedScan*& LlvmScan() { return m_llvmScan; }
 #endif
+#ifndef LLVM_NATIVE_FRAMES
     void*               GetShadowStackTop(PInvokeTransitionFrame* pTransitionFrame);
     void*               InlineTryFastReversePInvoke_Wasm(size_t alignment);
     void*               ReversePInvokeAttachOrTrapThread_Wasm(size_t alignment);
+#endif
 #endif // TARGET_LLVM
 #ifdef FEATURE_WASM_MANAGED_THREADS
     // NAOT-LLVM: see wasm/ProcessWideBarrier.cpp.

@@ -10,6 +10,7 @@
 #include "rhassert.h"
 #include "thread.h"
 
+#ifndef LLVM_NATIVE_FRAMES
 // Each thread has two stacks: the native (LLVM) stack, which grows down and holds native frames, the data of
 // "localloc" and locals that are not GC references, and the shadow stack, which grows up and holds the GC
 // references, so that the GC can scan it. Code generated for managed methods checks both against these limits
@@ -117,6 +118,7 @@ void Thread::DestroyShadowStack()
     m_pShadowStackBottom = nullptr;
 }
 #endif // !HOST_WASM
+#endif // !LLVM_NATIVE_FRAMES
 
 extern "C" NOINLINE void F_CALL_CONV RhpFailFastForStackOverflow()
 {
@@ -138,6 +140,7 @@ extern "C" NOINLINE void RhpCheckNativeStack()
 }
 #endif // HOST_WASM
 
+#ifndef LLVM_NATIVE_FRAMES
 // Whether the shadow stack has enough room left for "RuntimeHelpers.EnsureSufficientExecutionStack". The
 // native stack is checked by the managed code.
 FCIMPL0(FC_BOOL_RET, RhpHasSufficientShadowStack)
@@ -152,3 +155,4 @@ FCIMPL0(FC_BOOL_RET, RhpHasSufficientShadowStack)
     FC_RETURN_BOOL(remaining >= SUFFICIENT_SHADOW_STACK_SIZE);
 }
 FCIMPLEND
+#endif

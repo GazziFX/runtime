@@ -144,6 +144,7 @@ static void prepareLeafAbi(Module& m, StringRef files, bool direct)
 }
 
 #include "DirectAbi.h"
+#include "NativeFrames.h"
 
 // The importer can type a non-GC static base as a byref for stress.
 // The helper's result is dead here and the base denotes image data.
@@ -169,7 +170,7 @@ static void normalizeStaticStress(Function& f)
 }
 
 static void rewrite(StringRef input, StringRef output, StringRef manifest = {}, bool automatic = false,
-                    StringRef leafModules = {}, bool direct = false)
+                    StringRef leafModules = {}, bool direct = false, bool native = false)
 {
     LLVMContext ctx;
     auto buffer = check(errorOrToExpected(MemoryBuffer::getFile(input)));
@@ -179,7 +180,10 @@ static void rewrite(StringRef input, StringRef output, StringRef manifest = {}, 
     if (!triple.isOSWindows() || triple.getArch() != Triple::x86_64 || verifyModule(m, &errs()))
         fail("expected verified Windows x64 bitcode");
 
-    if (automatic)
+    if (native)
+        m.getOrInsertNamedMetadata("llvm.linker.options")->addOperand(
+            MDNode::get(ctx, {MDString::get(ctx, "/FAILIFMISMATCH:NativeAotLeafABI=v4")}));
+    else if (automatic)
         prepareLeafAbi(m, leafModules, direct);
     linkAllBuiltinGCs();
     LoopAnalysisManager loops;
@@ -211,7 +215,7 @@ static void rewrite(StringRef input, StringRef output, StringRef manifest = {}, 
         if (f.isDeclaration() || !f.hasGC() || f.getGC() != "coreclr")
             continue;
         auto& tli = functions.getResult<TargetLibraryAnalysis>(f);
-        if (direct)
+        if (direct || native)
             normalizeStaticStress(f);
         if (automatic)
         {
@@ -231,10 +235,10 @@ static void rewrite(StringRef input, StringRef output, StringRef manifest = {}, 
         }
         else
             locals.prepare(f);
-        if (direct && m.getFunction("GC_Collect"))
+        if ((direct || native) && m.getFunction("GC_Collect"))
             locals.protectCollectionByrefs(f);
         StringRef why = shadowReason(f, locals);
-        if (direct && why == "opaque")
+        if ((direct || native) && why == "opaque")
             PhysicalLocals::mapPinnedAllocator(f);
         if (!why.empty())
         {
@@ -255,10 +259,13 @@ static void rewrite(StringRef input, StringRef output, StringRef manifest = {}, 
                 if (auto* cast = dyn_cast<AddrSpaceCastInst>(&i))
                     if (cast->getDestAddressSpace() == 1)
                         fail("unprotected address space cast in " + f.getName());
-    if (direct)
+    if (direct || native)
     {
         functions.clear();
-        lowerDirectAbi(m, locals);
+        if (native)
+            nativeFrames(m, locals);
+        else
+            lowerDirectAbi(m, locals);
     }
     for (Function& f : m)
     {
@@ -455,11 +462,12 @@ static void compile(int argc, char** argv)
     const std::string rewritten = (input + ".sp").str();
     bool automatic = argc >= 7 && StringRef(argv[6]) == "--auto-frames";
     bool direct = automatic && argc >= 9 && StringRef(argv[7]) == "--direct-abi";
+    bool native = automatic && argc >= 8 && StringRef(argv[7]) == "--native-frames";
     bool leaves = direct || (automatic && argc >= 9 && StringRef(argv[7]) == "--leaf-abi");
     bool physical = argc >= 8 && StringRef(argv[6]) == "--physical-locals";
     auto run = [&](StringRef source, StringRef dest, ArrayRef<StringRef> flags) {
         SmallVector<StringRef, 32> args{clang, "-x", "ir", source, "-o", dest};
-        for (int i = leaves ? 9 : physical ? 8 : automatic ? 7 : 6; i < argc; i++)
+        for (int i = leaves ? 9 : physical || native ? 8 : automatic ? 7 : 6; i < argc; i++)
             args.push_back(argv[i]);
         args.append(flags.begin(), flags.end());
         auto exe = check(errorOrToExpected(sys::findProgramByName(clang)));
@@ -470,7 +478,7 @@ static void compile(int argc, char** argv)
     // The second invocation performs machine code generation only. In particular
     // there must be no more inlining or ordinary IR optimization after RS4GC.
     run(input, optimized, {"-emit-llvm"});
-    rewrite(optimized, rewritten, physical ? argv[7] : "", automatic, leaves ? argv[8] : "", direct);
+    rewrite(optimized, rewritten, physical ? argv[7] : "", automatic, leaves ? argv[8] : "", direct, native);
     // Machine tail duplication can clone a shared resume/rethrow site
     // under the same ID. Preserve the one-to-one mapping verified below.
     run(rewritten, object, {"-Xclang", "-disable-llvm-passes", "-mllvm", "-disable-early-taildup",

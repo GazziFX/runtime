@@ -30,8 +30,10 @@ FCIMPL0(SparseVirtualUnwindFrame**, RhpGetLastSparseVirtualUnwindFrameRef)
 }
 FCIMPLEND
 
+#ifndef LLVM_NATIVE_FRAMES
 FCIMPL0(void*, RhpGetLastPreciseVirtualUnwindFrame)
 {
     return static_cast<uint8_t*>(pShadowStack) - sizeof(void*);
 }
 FCIMPLEND
+#endif
