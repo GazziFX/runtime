@@ -494,6 +494,12 @@ private:
 public:
     Llvm(Compiler* compiler);
 
+    int CompactOptions() const
+    {
+        const auto& triple = m_context->Module.getTargetTriple();
+        return triple.isOSWindows() && triple.getArch() == llvm::Triple::x86_64 ? JitConfig.JitLlvmCompact() : 0;
+    }
+
     static void ConfigureDiagnosticOutput();
     bool EnableVerboseDump();
 

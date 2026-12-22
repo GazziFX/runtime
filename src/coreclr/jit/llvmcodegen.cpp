@@ -1034,7 +1034,7 @@ void Llvm::Compile()
             }
         }
     }
-    if (m_context->GuardGcPolls)
+    if (m_context->GuardGcPolls && !(CompactOptions() & 8))
     {
         guardGcPolls(root);
     }
@@ -1294,6 +1294,11 @@ void Llvm::annotateFunctions()
             {
                 assert(!llvmFunc->hasFnAttribute(llvm::Attribute::OptimizeNone));
                 llvmFunc->addFnAttr(llvm::Attribute::OptimizeForSize);
+            }
+
+            if ((CompactOptions() & 1) && llvmFunc->hasOptSize())
+            {
+                llvmFunc->addFnAttr(llvm::Attribute::MinSize);
             }
 
             if ((_compiler->info.compFlags & CORINFO_FLG_FORCEINLINE) != 0)

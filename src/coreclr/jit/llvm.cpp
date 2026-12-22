@@ -1410,6 +1410,61 @@ static void SelectManagedCallingConvention(SingleThreadedCompilationContext** co
         }
     }
 
+    // After object emission ILC has excluded exported methods, delegates,
+    // vtables and other address-taken methods. Only specialize a direct,
+    // scalar leaf with a proven unused, ordinary hidden parameter. The nest
+    // slot is outside Win64's four positional arguments (R10). Passing undef
+    // for this unused slot frees RCX without changing the LLVM function type.
+    llvm::StringSet<> leaves;
+    if ((JitConfig.JitLlvmCompact() & 64) && count > 0 && contexts[0]->Module.getTargetTriple().isOSWindows() &&
+        contexts[0]->Module.getTargetTriple().getArch() == llvm::Triple::x86_64)
+    {
+        for (int i = 0; i < count; i++)
+        {
+            for (Function& fn : contexts[i]->Module)
+            {
+                if (!fn.isDeclaration() && candidates.contains(fn.getName()) && fn.arg_size() == 3 &&
+                    fn.getReturnType()->isIntegerTy(32) && fn.getArg(0)->getType()->isPointerTy() &&
+                    fn.getArg(0)->use_empty() && fn.getArg(1)->getType()->isIntegerTy(32) &&
+                    fn.getArg(2)->getType()->isIntegerTy(32) && !fn.hasPersonalityFn())
+                {
+                    leaves.insert(fn.getName());
+                }
+            }
+        }
+        // Check all declarations and call sites before mutating any of them.
+        for (int i = 0; i < count; i++)
+        {
+            for (Function& fn : contexts[i]->Module)
+            {
+                if (!leaves.contains(fn.getName()))
+                    continue;
+                auto ordinary = [](llvm::AttributeList attrs) {
+                    for (llvm::Attribute a : attrs.getParamAttrs(0))
+                        if (!a.hasAttribute(llvm::Attribute::Alignment))
+                            return false;
+                    return !attrs.hasParamAttrs(1) && !attrs.hasParamAttrs(2);
+                };
+                if (fn.arg_size() != 3 || !fn.getReturnType()->isIntegerTy(32) ||
+                    !fn.getArg(0)->getType()->isPointerTy() || !fn.getArg(1)->getType()->isIntegerTy(32) ||
+                    !fn.getArg(2)->getType()->isIntegerTy(32) || !ordinary(fn.getAttributes()))
+                {
+                    leaves.erase(fn.getName());
+                    continue;
+                }
+                for (auto* user : fn.users())
+                {
+                    auto* call = llvm::cast<llvm::CallBase>(user);
+                    if (call->getFunctionType() != fn.getFunctionType() || !ordinary(call->getAttributes()))
+                    {
+                        leaves.erase(fn.getName());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     for (int i = 0; i < count; i++)
     {
         for (Function& function : contexts[i]->Module)
@@ -1417,6 +1472,16 @@ static void SelectManagedCallingConvention(SingleThreadedCompilationContext** co
             if (candidates.contains(function.getName()))
             {
                 function.setCallingConv(llvm::CallingConv::Fast);
+                if (leaves.contains(function.getName()))
+                {
+                    function.addParamAttr(0, llvm::Attribute::Nest);
+                    for (auto* user : function.users())
+                    {
+                        auto* call = llvm::cast<llvm::CallBase>(user);
+                        call->addParamAttr(0, llvm::Attribute::Nest);
+                        call->setArgOperand(0, llvm::UndefValue::get(function.getArg(0)->getType()));
+                    }
+                }
                 function.setVisibility(llvm::GlobalValue::HiddenVisibility);
                 for (llvm::User* user : function.users())
                 {

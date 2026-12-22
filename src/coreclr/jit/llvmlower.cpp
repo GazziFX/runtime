@@ -705,7 +705,9 @@ void Llvm::InsertEntryGcPoll()
     }
 
     JITDUMP("Inserting a GC poll on entry: %u call sites%s\n", callCount, isRecursive ? ", recursive" : "");
-    if (_compiler->opts.OptimizationEnabled())
+    // Never elide the poll. In compact builds use the call form: the
+    // Win64 Runtime tests RhpTrapThreads in RhpGcPoll itself.
+    if (_compiler->opts.OptimizationEnabled() && !(CompactOptions() & 8))
     {
         // Check the trap flag inline, like the loop polls, rather than call the poll helper on every entry:
         // a new first block ends in the check, which runs before the rest of the method.

@@ -786,9 +786,30 @@ public:
         ir.CreateRetVoid();
     }
 
+    // Keep the original Runtime ABI and EH edge. Mark the call, not the
+    // declaration: LTO may import the definition from a different module.
+    void shareHelper(StringRef name)
+    {
+        if (Function* fn = module.getFunction(name))
+        {
+            for (llvm::Use& use : fn->uses())
+            {
+                auto* call = llvm::dyn_cast<llvm::CallBase>(use.getUser());
+                if (call != nullptr && call->isCallee(&use) && !call->hasFnAttr(llvm::Attribute::AlwaysInline))
+                    call->addFnAttr(llvm::Attribute::NoInline);
+            }
+        }
+    }
+
     void emit()
     {
-        dispatch();
+        const auto& triple = module.getTargetTriple();
+        int compact = (triple.isOSWindows() && triple.getArch() == llvm::Triple::x86_64)
+                          ? JitConfig.JitLlvmCompact() : 0;
+        if (compact & 16)
+            shareHelper("RhpResolveInterfaceDispatch");
+        else
+            dispatch();
 #ifdef TARGET_64BIT
         if (module.getTargetTriple().isOSWindows() && module.getTargetTriple().isX86())
         {
@@ -802,19 +823,38 @@ public:
             // The inline element store needs the inline barrier even where nothing else calls it.
             module.getOrInsertFunction("RhpAssignRef", FunctionType::get(ir.getVoidTy(), {ptr, ptr}, false));
         }
-        barrier("RhpAssignRef", false);
-        barrier("RhpCheckedAssignRef", true);
-        arrayElementStore();
+        if (compact & 2)
+        {
+            shareHelper("RhpAssignRef");
+            shareHelper("RhpCheckedAssignRef");
+            shareHelper("S_P_CoreLib_System_Runtime_TypeCast__StelemRef");
+        }
+        else
+        {
+            barrier("RhpAssignRef", false);
+            barrier("RhpCheckedAssignRef", true);
+            arrayElementStore();
+        }
         // The Windows x86 runtime uses fastcall for the GC wait helper.
         if (!(module.getTargetTriple().isOSWindows() && (TARGET_POINTER_SIZE == 4)))
         {
             transition("RhpPInvoke", false);
             transition("RhpPInvokeReturn", true);
         }
-        allocation("RhpNewFast", false);
-        allocation("RhpNewArrayFast", true);
-        allocation("RhpNewPtrArrayFast", true);
-        allocation("RhNewString", true);
+        if (compact & 4)
+        {
+            shareHelper("RhpNewFast");
+            shareHelper("RhpNewArrayFast");
+            shareHelper("RhpNewPtrArrayFast");
+            shareHelper("RhNewString");
+        }
+        else
+        {
+            allocation("RhpNewFast", false);
+            allocation("RhpNewArrayFast", true);
+            allocation("RhpNewPtrArrayFast", true);
+            allocation("RhNewString", true);
+        }
         passThread();
     }
 };

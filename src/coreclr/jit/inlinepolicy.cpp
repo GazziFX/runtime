@@ -8,6 +8,9 @@
 
 #include "inlinepolicy.h"
 #include "sm.h"
+#ifdef TARGET_LLVM
+#include "llvm.h"
+#endif
 
 //------------------------------------------------------------------------
 // getPolicy: Factory method for getting an InlinePolicy
@@ -614,6 +617,11 @@ void DefaultPolicy::NoteInt(InlineObservation obs, int value)
 
             unsigned alwaysInlineSize = InlineStrategy::ALWAYS_INLINE_SIZE;
             unsigned maxCodeSize      = m_RootCompiler->m_inlineStrategy->GetMaxInlineILSize();
+#ifdef TARGET_LLVM
+            // Keep tiny wrappers and forced intrinsics, and measure discretionary expansion separately.
+            if (m_RootCompiler->m_llvm->CompactOptions() & 32)
+                maxCodeSize = min(maxCodeSize, alwaysInlineSize);
+#endif
             if (m_InsideThrowBlock)
             {
                 // Inline only small code in BBJ_THROW blocks, e.g. <= 8 bytes of IL
