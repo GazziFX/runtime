@@ -1,0 +1,250 @@
+// Licensed to the .NET Foundation under one or more agreements.
+// The .NET Foundation licenses this file to you under the MIT license.
+
+#include "llvm/Analysis/TargetLibraryInfo.h"
+#include "llvm/Bitcode/BitcodeReader.h"
+#include "llvm/Bitcode/BitcodeWriter.h"
+#include "llvm/IR/BuiltinGCs.h"
+#include "llvm/IR/InstIterator.h"
+#include "llvm/IR/IntrinsicInst.h"
+#include "llvm/IR/Statepoint.h"
+#include "llvm/IR/Verifier.h"
+#include "llvm/Passes/PassBuilder.h"
+#include "llvm/Support/FileSystem.h"
+#include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Transforms/Scalar/RewriteStatepointsForGC.h"
+#include "llvm/Transforms/Utils/Local.h"
+
+#include "llvm/IR/SafepointIRVerifier.h"
+#include "llvm/Support/Program.h"
+#include <fstream>
+#include <map>
+#include <set>
+
+using namespace llvm;
+
+static ExitOnError check("ilc-statepoints: ");
+
+[[noreturn]] static void fail(const Twine& why)
+{
+    errs() << "ilc-statepoints: " << why << "\n";
+    exit(1);
+}
+
+static StringRef shadowReason(Function& f)
+{
+    // Do not feed Windows funclets to a rewriter expecting landingpad tokens.
+    if (f.hasPersonalityFn())
+        return "eh";
+    for (Instruction& i : instructions(f))
+    {
+        if (isa<InvokeInst, CatchSwitchInst, CatchPadInst, CleanupPadInst>(i))
+            return "eh";
+        // A raw address or integer does not identify a relocatable base.
+        if (auto* cast = dyn_cast<CastInst>(&i))
+        {
+            if (isa<AddrSpaceCastInst, IntToPtrInst>(cast) && cast->getType()->getPointerAddressSpace() == 1)
+                return "opaque";
+            if (isa<PtrToIntInst>(cast) && cast->getSrcTy()->getPointerAddressSpace() == 1)
+                return "opaque";
+        }
+        if (auto* allocation = dyn_cast<AllocaInst>(&i))
+        {
+            if (!allocation->isStaticAlloca())
+                return "dynamic-alloca";
+        }
+        if (isa<CallBrInst>(i))
+            return "callbr";
+        if (auto* cb = dyn_cast<CallBase>(&i))
+        {
+            if (cb->isMustTailCall())
+                return "musttail";
+            if (cb->isInlineAsm())
+                return "asm";
+        }
+    }
+    return {};
+}
+
+static void rewrite(StringRef input, StringRef output)
+{
+    LLVMContext ctx;
+    auto buffer = check(errorOrToExpected(MemoryBuffer::getFile(input)));
+    auto module = check(parseBitcodeFile(buffer->getMemBufferRef(), ctx));
+    Module& m = *module;
+    const auto& triple = m.getTargetTriple();
+    if (!triple.isOSWindows() || triple.getArch() != Triple::x86_64 || verifyModule(m, &errs()))
+        fail("expected verified Windows x64 bitcode");
+
+    linkAllBuiltinGCs();
+    LoopAnalysisManager loops;
+    FunctionAnalysisManager functions;
+    CGSCCAnalysisManager scc;
+    ModuleAnalysisManager modules;
+    PassBuilder builder;
+    builder.registerLoopAnalyses(loops);
+    builder.registerFunctionAnalyses(functions);
+    builder.registerCGSCCAnalyses(scc);
+    builder.registerModuleAnalyses(modules);
+    builder.crossRegisterProxies(loops, functions, scc, modules);
+
+    std::map<uint64_t, std::string> required;
+    std::map<std::string, unsigned> skipped;
+    unsigned included = 0;
+    uint64_t id = 1;
+    for (Function& f : m)
+    {
+        if (f.isDeclaration() || !f.hasGC() || f.getGC() != "coreclr")
+            continue;
+        StringRef why = shadowReason(f);
+        if (!why.empty())
+        {
+            ++skipped[why.str()];
+            f.addFnAttr("dotnet.shadow-only", why);
+            f.clearGC();
+            continue;
+        }
+        ++included;
+        auto& tli = functions.getResult<TargetLibraryAnalysis>(f);
+        for (Instruction& i : instructions(f))
+        {
+            auto* call = dyn_cast<CallInst>(&i);
+            if (!call || callsGCLeafFunction(call, tli))
+                continue;
+            call->addFnAttr(Attribute::get(ctx, "statepoint-id", std::to_string(id)));
+            required.emplace(id++, f.getName().str());
+        }
+    }
+    ModulePassManager passes;
+    passes.addPass(RewriteStatepointsForGC());
+    passes.addPass(createModuleToFunctionPassAdaptor(SafepointIRVerifierPass()));
+    passes.run(m, modules);
+    if (verifyModule(m, &errs()))
+        fail("invalid rewritten IR");
+    unsigned relocates = 0;
+    unsigned sites = 0;
+    for (Function& f : m)
+    {
+        for (Instruction& i : instructions(f))
+        {
+            if (auto* sp = dyn_cast<GCStatepointInst>(&i))
+            {
+                auto where = required.find(sp->getID());
+                if (where == required.end() || where->second != f.getName())
+                    fail("unexpected statepoint in " + f.getName());
+                required.erase(where);
+                ++sites;
+            }
+            if (isa<GCRelocateInst>(i))
+                ++relocates;
+        }
+    }
+    if (!required.empty())
+        fail("missing rewrite in " + required.begin()->second);
+    errs() << input << " eligible=" << included << " sites=" << sites << " relocates=" << relocates;
+    for (auto& it : skipped)
+        errs() << " shadow-" << it.first << "=" << it.second;
+    errs() << "\n";
+    std::error_code ec;
+    raw_fd_ostream os(output, ec, sys::fs::OF_None);
+    if (ec)
+        fail(ec.message());
+    WriteBitcodeToFile(m, os);
+    os.close();
+    if (os.has_error())
+        fail("cannot write rewritten module");
+}
+
+#include "ValidateStackMaps.h"
+
+static Sites readSites(StringRef bitcode)
+{
+    LLVMContext ctx;
+    auto buffer = check(errorOrToExpected(MemoryBuffer::getFile(bitcode)));
+    auto m = check(parseBitcodeFile(buffer->getMemBufferRef(), ctx));
+    return expectedSites(*m);
+}
+
+static void fixObject(StringRef object, StringRef rewritten)
+{
+    Audit audit;
+    audit.verify(object, readSites(rewritten), nullptr);
+    if (!audit.fixes.empty())
+    {
+        std::fstream file(object.str(), std::ios::in | std::ios::out | std::ios::binary);
+        for (auto [offset, pc] : audit.fixes)
+        {
+            file.seekp(offset);
+            file.write(reinterpret_cast<const char*>(&pc), sizeof(pc));
+        }
+        file.close();
+        if (!file)
+            fail("cannot update return PCs");
+        errs() << object << " corrected-return-PCs=" << audit.fixes.size() << "\n";
+    }
+}
+
+static void compile(int argc, char** argv)
+{
+    const StringRef input(argv[1]);
+    const StringRef object(argv[3]);
+    const StringRef clang(argv[5]);
+    const std::string optimized = (input + ".opt").str();
+    const std::string rewritten = (input + ".sp").str();
+    auto run = [&](StringRef source, StringRef dest, ArrayRef<StringRef> flags) {
+        SmallVector<StringRef, 32> args{clang, "-x", "ir", source, "-o", dest};
+        for (int i = 6; i < argc; i++)
+            args.push_back(argv[i]);
+        args.append(flags.begin(), flags.end());
+        auto exe = check(errorOrToExpected(sys::findProgramByName(clang)));
+        if (sys::ExecuteAndWait(exe, args) != 0)
+            fail("Clang failed for " + source);
+    };
+
+    // The second invocation performs machine code generation only. In particular
+    // there must be no more inlining or ordinary IR optimization after RS4GC.
+    run(input, optimized, {"-emit-llvm"});
+    rewrite(optimized, rewritten);
+    run(rewritten, object, {"-Xclang", "-disable-llvm-passes"});
+    fixObject(object, rewritten);
+}
+
+int main(int argc, char** argv)
+{
+    if (argc == 4 && StringRef(argv[1]) == "--verify")
+    {
+        Image image(argv[2], true);
+        auto list = check(errorOrToExpected(MemoryBuffer::getFile(argv[3])));
+        Audit audit;
+        StringRef lines = list->getBuffer();
+        while (!lines.empty())
+        {
+            auto [line, rest] = lines.split('\n');
+            lines = rest;
+            line = line.trim();
+            if (line.empty())
+                continue;
+            auto [object, rewritten] = line.split('|');
+            audit.verify(object, readSites(rewritten), &image);
+        }
+        if (!audit.sites || !image.rebased.empty() || audit.cursor != image.bytes(".llvm_st").data.size())
+            fail("empty or incomplete linked stack map");
+        outs() << "Verified Win64 frames=" << audit.functions << " sites=" << audit.sites
+               << " pairs=" << audit.pairs << " derived=" << audit.derived << " bytes=" << audit.cursor << "\n";
+        return 0;
+    }
+    if (argc >= 6 && StringRef(argv[2]) == "-o" && StringRef(argv[4]) == "--clang")
+    {
+        compile(argc, argv);
+        return 0;
+    }
+    if (argc == 4 && StringRef(argv[1]) == "--fix")
+    {
+        fixObject(argv[2], argv[3]);
+        return 0;
+    }
+    if (argc != 4 || StringRef(argv[2]) != "-o")
+        fail("expected input.bc -o output.bc");
+    rewrite(argv[1], argv[3]);
+    return 0;
+}

@@ -237,7 +237,9 @@ The .NET Foundation licenses this file to you under the MIT license.
     <!-- NAOT-LLVM: Link-time optimization of the modules of native LLVM applications (IlcLlvmLto, "thin" or "full") lets LLVM
          inline and optimize across them. clang writes bitcode objects, and the linker of LLVM generates the code. It is on by
          default for optimized Windows x64 applications, whose linker comes with clang. A static library has no link step. -->
-    <IlcLlvmLto Condition="'$(IlcLlvmLto)' == '' and '$(_targetOS)' == 'win' and '$(_targetArchitecture)' == 'x64' and '$(Optimize)' == 'true' and '$(NativeLib)' != 'Static' and Exists('$(IlcLlvmLldLink)')">thin</IlcLlvmLto>
+    <!-- Experimental physical frame maps are produced after the final IR optimizations. -->
+    <LlvmNativeGcMaps Condition="'$(LlvmRewriteStatepoints)' == 'true' and '$(LlvmNativeGcMaps)' == ''">true</LlvmNativeGcMaps>
+    <IlcLlvmLto Condition="'$(LlvmRewriteStatepoints)' != 'true' and '$(IlcLlvmLto)' == '' and '$(_targetOS)' == 'win' and '$(_targetArchitecture)' == 'x64' and '$(Optimize)' == 'true' and '$(NativeLib)' != 'Static' and Exists('$(IlcLlvmLldLink)')">thin</IlcLlvmLto>
     <_IlcNativeLlvmLto Condition="'$(IlcLlvmLto)' != '' and '$(NativeLib)' != 'Static'">true</_IlcNativeLlvmLto>
   </PropertyGroup>
 
@@ -273,6 +275,11 @@ The .NET Foundation licenses this file to you under the MIT license.
 
   <!-- The properties below need to be defined only after we've found the correct runtime package reference -->
   <Target Name="SetupProperties" DependsOnTargets="$(IlcSetupPropertiesDependsOn)">
+    <Error Condition="'$(LlvmRewriteStatepoints)' == 'true' and
+        ('$(_IlcNativeLlvm)' != 'true' or '$(_targetOS)' != 'win' or '$(_targetArchitecture)' != 'x64'
+         or ('$(LlvmNativeGcMaps)' != 'true' and '$(LlvmNativeGcMaps)' != '1')
+         or '$(NativeLib)' == 'Static' or '$(IlcLlvmLto)' != '')"
+        Text="LlvmRewriteStatepoints requires Windows x64 LLVM, LlvmNativeGcMaps, an EXE or DLL and no LTO." />
     <!-- NAOT-LLVM: Link-time optimization of WebAssembly applications (IlcLlvmLto). -->
     <Error Condition="'$(IlcLlvmLto)' != '' and '$(IlcLlvmLto)' != 'full' and '$(IlcLlvmLto)' != 'thin'"
       Text="IlcLlvmLto must be 'full' or 'thin', or empty to compile without link-time optimization." />
@@ -505,6 +512,8 @@ The .NET Foundation licenses this file to you under the MIT license.
       <IlcArg Condition="$(IlcOrderFile) != ''" Include="--order:$(IlcOrderFile)" />
       <IlcArg Condition="$(IlcOrderFile) != ''" Include="--method-layout:explicit" />
 
+      <!-- Explicit checks keep null and division slow paths visible to statepoint lowering. -->
+      <IlcArg Condition="'$(LlvmRewriteStatepoints)' == 'true'" Include="--codegenopt:JitLlvmImplicitChecks=0" />
       <IlcArg Condition="'$(NativeCodeGen)' == 'llvm' and '$(LlvmNativeGcMaps)' != ''" Include="--codegenopt:LlvmNativeGcMaps=$(LlvmNativeGcMaps)" />
       <IlcArg Condition="'$(NativeCodeGen)' == 'llvm'" Include="--codegenopt:LlvmExceptionHandlingModel=$(IlcLlvmExceptionHandlingModel)" />
       <!-- NAOT-LLVM: ILC derives the triple of WebAssembly from the target OS, the compile and link steps read it back from the target.txt it writes. -->
@@ -692,17 +701,21 @@ The .NET Foundation licenses this file to you under the MIT license.
       <_CompileLlvmArgs Condition="'$(NativeDebugSymbols)' == 'true' and '$(_targetOS)' == 'win'">$(_CompileLlvmArgs) -g -gcodeview</_CompileLlvmArgs>
       <_CompileLlvmArgs Condition="'$(NativeDebugSymbols)' == 'true' and '$(_targetOS)' != 'win'">$(_CompileLlvmArgs) -g</_CompileLlvmArgs>
       <!-- ILC leaves unchanged modules alone, so a change of the compiler or its arguments has to be an input too. -->
+      <IlcLlvmStatepointTool Condition="'$(LlvmRewriteStatepoints)' == 'true' and '$(IlcLlvmStatepointTool)' == ''">$(IlcToolsPath)/ilc-statepoints.exe</IlcLlvmStatepointTool>
+      <_StatepointCompiler Condition="'$(LlvmRewriteStatepoints)' == 'true'">$(IlcLlvmStatepointTool)</_StatepointCompiler>
       <_CompileLlvmArgsFile>$(NativeIntermediateOutputPath)$(TargetName).clang.txt</_CompileLlvmArgsFile>
       <!-- NAOT-LLVM: link-time optimization of the modules of the methods, see "IlcLlvmLto". -->
       <_CompileLlvmLtoArgs Condition="'$(_IlcNativeLlvmLto)' == 'true'">-flto=$(IlcLlvmLto)</_CompileLlvmLtoArgs>
     </PropertyGroup>
 
-    <WriteLinesToFile File="$(_CompileLlvmArgsFile)" Lines="$(IlcLlvmClang) $(_CompileLlvmArgs) $(_CompileLlvmLtoArgs)" Overwrite="true" WriteOnlyWhenDifferent="true" />
+    <Error Condition="'$(LlvmRewriteStatepoints)' == 'true' and !Exists('$(_StatepointCompiler)')"
+           Text="LlvmRewriteStatepoints needs ilc-statepoints.exe in IlcToolsPath or an explicit IlcLlvmStatepointTool." />
+    <WriteLinesToFile File="$(_CompileLlvmArgsFile)" Lines="$(IlcLlvmClang) $(_CompileLlvmArgs) $(_CompileLlvmLtoArgs)$(_StatepointCompiler)" Overwrite="true" WriteOnlyWhenDifferent="true" />
   </Target>
 
   <!-- Only the modules which are newer than their object are compiled: MSBuild reduces "LlvmObjects" to those. -->
   <Target Name="CompileLlvmNativeObjects"
-      Inputs="@(LlvmObjects);$(_CompileLlvmArgsFile)"
+      Inputs="@(LlvmObjects);$(_CompileLlvmArgsFile);$(_StatepointCompiler)"
       Outputs="@(LlvmObjects->'%(NativeObject)')"
       DependsOnTargets="InitializeTheListOfLlvmObjects;_WriteCompileLlvmNativeArgs"
       Condition="'$(_IlcNativeLlvm)' == 'true'">
@@ -717,7 +730,9 @@ The .NET Foundation licenses this file to you under the MIT license.
                           Condition="$([System.Text.RegularExpressions.Regex]::IsMatch('%(Filename)', '^$([System.Text.RegularExpressions.Regex]::Escape($(TargetName)))\.(data|debug)(\.[0-9]+)?$'))" />
       <_LlvmLtoObjects Include="@(LlvmObjects)" Exclude="@(_LlvmNativeObjects)" />
     </ItemGroup>
-    <CompileLlvmModules Condition="'$(_IlcNativeLlvmLto)' != 'true'" Modules="@(LlvmObjects)" Compiler="$(IlcLlvmClang)" Arguments="$(_CompileLlvmArgs)" />
+    <CompileLlvmModules Condition="'$(LlvmRewriteStatepoints)' == 'true'" Modules="@(LlvmObjects)"
+        Compiler="$(_StatepointCompiler)" Arguments="--clang &quot;$(IlcLlvmClang)&quot; $(_CompileLlvmArgs)" />
+    <CompileLlvmModules Condition="'$(_IlcNativeLlvmLto)' != 'true' and '$(LlvmRewriteStatepoints)' != 'true'" Modules="@(LlvmObjects)" Compiler="$(IlcLlvmClang)" Arguments="$(_CompileLlvmArgs)" />
     <CompileLlvmModules Condition="'$(_IlcNativeLlvmLto)' == 'true'" Modules="@(_LlvmLtoObjects)" Compiler="$(IlcLlvmClang)" Arguments="$(_CompileLlvmArgs) $(_CompileLlvmLtoArgs)" />
     <CompileLlvmModules Condition="'$(_IlcNativeLlvmLto)' == 'true'" Modules="@(_LlvmNativeObjects)" Compiler="$(IlcLlvmClang)" Arguments="$(_CompileLlvmArgs)" />
   </Target>
@@ -730,6 +745,13 @@ The .NET Foundation licenses this file to you under the MIT license.
       <!-- The linker may leave an existing import library unchanged when only the implementation changes. -->
       <_LinkNativeOutputs Condition="'$(_targetOS)' == 'win' and '$(NativeLib)' == 'Shared' and '$(NativeImportLibrary)' != '' and !Exists('$(NativeImportLibrary)')">$(NativeBinary);$(NativeImportLibrary)</_LinkNativeOutputs>
     </PropertyGroup>
+  </Target>
+
+  <!-- Also check incremental links. The list preserves the object order in link.rsp. -->
+  <Target Name="_ValidateLlvmStatepoints" AfterTargets="LinkNativeSingle" Condition="'$(LlvmRewriteStatepoints)' == 'true'">
+    <WriteLinesToFile File="$(NativeIntermediateOutputPath)statepoints.list"
+        Lines="@(LlvmObjects->'%(NativeObject)|%(Identity).sp')" Overwrite="true" WriteOnlyWhenDifferent="true" />
+    <Exec Command="&quot;$(_StatepointCompiler)&quot; --verify &quot;$(NativeBinary)&quot; &quot;$(NativeIntermediateOutputPath)statepoints.list&quot;" />
   </Target>
 
   <Target Name="LinkNativeSingle" Condition="'$(_targetOS)' != 'browser' and '$(_targetOS)' != 'wasi'"
@@ -768,6 +790,8 @@ The .NET Foundation licenses this file to you under the MIT license.
       <CustomLinkerArg Include="-Wl,-u,DotNetRuntimeContractDescriptor" Condition="'$(_targetOS)' != 'win' and '$(_IsApplePlatform)' != 'true' and '$(_targetArchitecture)' != 'wasm' and '$(DebuggerSupport)' != 'false'" />
       <CustomLinkerArg Include="-Wl,-dead_strip" Condition="'$(_IsApplePlatform)' == 'true'" />
       <CustomLinkerArg Include="@(LinkerArg)" />
+      <!-- A physical PC identifies one frame. Do not fold frames before checking their maps. -->
+      <CustomLinkerArg Condition="'$(LlvmRewriteStatepoints)' == 'true'" Include="/OPT:NOICF" />
     </ItemGroup>
     <ItemGroup Condition="'$(_targetOS)' != 'win' and '$(_IsApplePlatform)' != 'true' and '$(_targetArchitecture)' != 'wasm'">
       <CustomLinkerArg Include="-Wl,--discard-all" />
