@@ -287,9 +287,22 @@ static std::map<unsigned, unsigned> returnPCs(StringRef code)
 // relocates, but a distinct interior pointer needs a separate slot and
 // interior pointers sharing a base must still share it after lowering.
 using RootPairs = std::set<std::pair<unsigned, unsigned>>;
-using RootShape = std::multiset<std::pair<unsigned, bool>>;
+using Widths = std::map<unsigned, unsigned>;
+using RootShape = std::multiset<std::tuple<unsigned, bool, unsigned>>;
 
-static RootShape shape(const RootPairs& pairs)
+// SLP can combine live GC pointers. Only accept two full pointer lanes
+// proven by gc.relocate, never infer a vector from padding in a spill.
+static unsigned rootWidth(Type* ty)
+{
+    if (ty->isPointerTy())
+        return 8;
+    if (auto* vector = dyn_cast<FixedVectorType>(ty))
+        if (vector->getNumElements() == 2 && vector->getElementType()->isPointerTy())
+            return 16;
+    fail("unsupported GC root type");
+}
+
+static RootShape shape(const RootPairs& pairs, const Widths& widths)
 {
     std::map<unsigned, unsigned> bases;
     std::set<unsigned> derived;
@@ -305,7 +318,7 @@ static RootShape shape(const RootPairs& pairs)
         bool self = pairs.count({base, base}) != 0;
         if (!self && derived.count(base))
             fail("derived slot used as another base");
-        result.emplace(count, self);
+        result.emplace(count, self, widths.at(base));
     }
     return result;
 }
@@ -331,9 +344,16 @@ static Sites expectedSites(Module& m)
             if (auto* sp = dyn_cast<GCStatepointInst>(&i))
             {
                 RootPairs pairs;
+                Widths widths;
                 for (auto* user : sp->users())
                     if (auto* reloc = dyn_cast<GCRelocateInst>(user))
+                    {
+                        unsigned width = rootWidth(reloc->getBasePtr()->getType());
+                        if (width != rootWidth(reloc->getDerivedPtr()->getType()))
+                            fail("inconsistent gc.relocate vector width");
+                        widths.emplace(reloc->getBasePtrIndex(), width);
                         pairs.emplace(reloc->getBasePtrIndex(), reloc->getDerivedPtrIndex());
+                    }
                 // The driver reserves deopt for pairs of SEH spill addresses.
                 // Keep spill slots distinct from normal gc.relocate indices.
                 DenseMap<Value*, unsigned> indices;
@@ -343,7 +363,10 @@ static Sites expectedSites(Module& m)
                 {
                     if (!isa<InvokeInst>(i) || !isa<AllocaInst>(arg.get()))
                         fail("unexpected deopt operand");
+                    if (rootWidth(cast<AllocaInst>(arg.get())->getAllocatedType()) != 8)
+                        fail("unsupported vector in WinEH spill");
                     unsigned index = indices.try_emplace(arg.get(), next++).first->second;
+                    widths.emplace(index, 8);
                     if (++exceptional % 2)
                         base = index;
                     else if (!pairs.emplace(base, index).second)
@@ -351,7 +374,7 @@ static Sites expectedSites(Module& m)
                 }
                 if (exceptional % 2)
                     fail("odd number of WinEH slots");
-                ExpectedSite item{f.getName().str(), static_cast<unsigned>(pairs.size()), shape(pairs),
+                ExpectedSite item{f.getName().str(), static_cast<unsigned>(pairs.size()), shape(pairs, widths),
                                   exceptional, isa<InvokeInst>(i)};
                 if (!expected.emplace(sp->getID(), item).second)
                     fail("duplicate site ID");
@@ -371,7 +394,7 @@ struct Audit
     std::map<uint64_t, uint32_t> fixes;
     std::set<uint64_t> indirect;
     std::set<uint64_t> clearDeopt;
-    uint64_t invokes = 0, exceptional = 0;
+    uint64_t invokes = 0, exceptional = 0, vectors = 0;
     ScopeFixes scopeFixes;
     size_t rawBytes = 0;
     void verify(StringRef object, Sites expected, Image* pe, bool pack = false)
@@ -522,6 +545,7 @@ struct Audit
                 if (pack || indexed)
                     compact.records.push_back({start, static_cast<uint32_t>(frameSize), start + pc, {}});
                 RootPairs slots;
+                Widths widths;
                 next += 16;
                 unsigned eh = where->second.exceptional;
                 unsigned deopt = raw.u32(next + 2*12 + 8);
@@ -547,20 +571,34 @@ struct Audit
                         indirect.insert(section + next);
                     if (raw.u8(next) == 1)
                         fail("register root requires a saved register context in " + name);
-                    if (raw.u8(next) != (direct ? 2 : 3) || raw.u16(next+2) != 8 || raw.u16(next+4) != 7 ||
-                        offset < 32 || (offset % 8) || offset + 8 > frameSize)
+                    unsigned width = raw.u16(next+2);
+                    if (raw.u8(next) != (direct ? 2 : 3) || (width != 8 && width != 16) ||
+                        (k < 3 + eh && width != 8) || raw.u16(next+4) != 7 ||
+                        offset < 32 || (offset % 8) || offset + width > frameSize)
                         fail("invalid RSP root slot in " + name);
-                    if (pack || indexed)
-                        compact.records.back().slots.push_back(static_cast<unsigned>(offset));
+                    auto [it, inserted] = widths.emplace(static_cast<unsigned>(offset), width);
+                    if (!inserted && it->second != width)
+                        fail("inconsistent GC spill width in " + name);
                     if (k % 2 == 0)
                     {
                         unsigned base = raw.u32(next - 12 + 8);
-                        if (!slots.emplace(base, static_cast<unsigned>(offset)).second)
-                            fail("duplicate physical pair in " + name);
+                        if (widths.at(base) != width || !slots.emplace(base, static_cast<unsigned>(offset)).second)
+                            fail("invalid physical pair in " + name);
+                        // Preserve the corresponding base of each derived lane.
+                        if (pack || indexed)
+                            for (unsigned lane = 0; lane < width; lane += 8)
+                            {
+                                compact.records.back().slots.push_back(base + lane);
+                                compact.records.back().slots.push_back(static_cast<unsigned>(offset) + lane);
+                            }
+                        vectors += width == 16;
                         derived += base != offset;
                     }
                 }
-                if (shape(slots) != where->second.roots)
+                for (auto [offset, width] : widths)
+                    if (width == 16 && widths.count(offset + 8))
+                        fail("overlapping vector root in " + name);
+                if (shape(slots, widths) != where->second.roots)
                     fail("base/derived mismatch in " + name);
                 expected.erase(where);
                 next = alignTo(next, 8);

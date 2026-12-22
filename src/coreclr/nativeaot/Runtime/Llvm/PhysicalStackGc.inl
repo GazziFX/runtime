@@ -167,6 +167,7 @@ namespace
         unsigned frameCount = 0, rootCount = 0, mirrorCount = 0;
         unsigned physical = 0, shadow = 0, matched = 0, paired = 0, shadowOnly = 0;
         unsigned seen = 0, distinct = 0, fallback = 0;
+        unsigned registrations = 0, registeredSlots = 0;
         uint32_t firstMiss = 0;
         unsigned promotions = 0, relocations = 0, reported = 0, moved = 0, copied = 0;
         bool enableMoves = false;
@@ -196,7 +197,7 @@ namespace
                 uint32_t derived = 0;
                 for (unsigned j = 0; j < site.count; ++j)
                 {
-                    uint32_t offset;
+                    uint32_t offset, width = 8;
                     if (tables.indexed)
                     {
                         if (j & 1)
@@ -208,20 +209,26 @@ namespace
                     {
                         size_t loc = site.locations + j * 12;
                         offset = tables.maps.Read<uint32_t>(loc + 8);
-                        if (tables.maps.Read<uint8_t>(loc) != 3 || tables.maps.Read<uint16_t>(loc+2) != 8 ||
+                        width = tables.maps.Read<uint16_t>(loc+2);
+                        if (tables.maps.Read<uint8_t>(loc) != 3 || (width != 8 && width != 16) ||
                             tables.maps.Read<uint16_t>(loc+4) != 7 || offset < 32 || (offset & 7) ||
-                            offset > site.frameSize - 8)
+                            offset > site.frameSize - width)
                             return false;
                     }
-                    auto slot = reinterpret_cast<PTR_OBJECTREF>(rsp + offset);
-                    unsigned i = first;
-                    while (i < rootCount && roots[i].slot != slot)
-                        ++i;
-                    if (i == rootCount)
+                    // LGC1 already expands an SLP pair into scalar slots.
+                    // Plain StackMaps still describe the entire vector.
+                    for (uint32_t lane = 0; lane < width; lane += 8)
                     {
-                        if (rootCount == MaxRoots)
-                            return false;
-                        roots[rootCount++] = {slot, false, false};
+                        auto slot = reinterpret_cast<PTR_OBJECTREF>(rsp + offset + lane);
+                        unsigned i = first;
+                        while (i < rootCount && roots[i].slot != slot)
+                            ++i;
+                        if (i == rootCount)
+                        {
+                            if (rootCount == MaxRoots)
+                                return false;
+                            roots[rootCount++] = {slot, false, false};
+                        }
                     }
                 }
                 frames[frameCount++] = {site.method, first, rootCount, tables.IsApproved(site.method)};
@@ -453,7 +460,8 @@ NOINLINE void LlvmCollectWithMaps(Thread* thread, uintptr_t* ret, unsigned gener
 
     fprintf(stderr, "LLVMGC mode=%u frames=%u paired=%u physical=%u shadow=%u matched=%u shadowOnly=%u "
                     "promotions=%u relocations=%u reported=%u mirrors=%u moved=%u copied=%u "
-                    "distinct=%u seen=%u fallback=%u missRva=%u\n",
+                    "distinct=%u seen=%u fallback=%u missRva=%u registrations=%u registeredSlots=%u\n",
             move ? 2 : 1, scan.frameCount, scan.paired, scan.physical, scan.shadow, scan.matched, scan.shadowOnly,
-            scan.promotions, scan.relocations, scan.reported, scan.mirrorCount, scan.moved, scan.copied, scan.distinct, scan.seen, scan.fallback, scan.firstMiss);
+            scan.promotions, scan.relocations, scan.reported, scan.mirrorCount, scan.moved, scan.copied, scan.distinct, scan.seen, scan.fallback, scan.firstMiss,
+            scan.registrations, scan.registeredSlots);
 }

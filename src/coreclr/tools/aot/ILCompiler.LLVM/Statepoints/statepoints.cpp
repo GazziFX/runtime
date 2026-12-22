@@ -308,7 +308,7 @@ int main(int argc, char** argv)
                    << " gaps=" << 2*audit.sites << "\n";
         outs() << "Verified Win64 frames=" << audit.functions << " sites=" << audit.sites
                << " pairs=" << audit.pairs << " derived=" << audit.derived << " bytes=" << audit.cursor
-               << " invoke=" << audit.invokes << " eh-pairs=" << audit.exceptional << "\n";
+               << " vectors=" << audit.vectors << " invoke=" << audit.invokes << " eh-pairs=" << audit.exceptional << "\n";
         return 0;
     }
     if (argc >= 6 && StringRef(argv[2]) == "-o" && StringRef(argv[4]) == "--clang")
