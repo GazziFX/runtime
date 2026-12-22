@@ -276,6 +276,8 @@ The .NET Foundation licenses this file to you under the MIT license.
 
   <!-- The properties below need to be defined only after we've found the correct runtime package reference -->
   <Target Name="SetupProperties" DependsOnTargets="$(IlcSetupPropertiesDependsOn)">
+    <Error Condition="'$(LlvmNativeLeafAbi)' == 'true' and '$(LlvmAutomaticGcFrames)' != 'true'"
+        Text="LlvmNativeLeafAbi requires LlvmAutomaticGcFrames on Win64." />
     <Error Condition="'$(LlvmCompactGcInfo)' == 'true' and '$(LlvmRewriteStatepoints)' != 'true'"
         Text="LlvmCompactGcInfo requires LlvmRewriteStatepoints." />
     <Error Condition="'$(LlvmRewriteStatepoints)' == 'true' and
@@ -517,6 +519,8 @@ The .NET Foundation licenses this file to you under the MIT license.
 
       <!-- Explicit checks keep null and division slow paths visible to statepoint lowering. -->
       <IlcArg Condition="'$(LlvmRewriteStatepoints)' == 'true'" Include="--codegenopt:JitLlvmImplicitChecks=0" />
+      <!-- 0x80 opts into the closed-world Win64 leaf ABI before module serialization. -->
+      <IlcArg Condition="'$(LlvmNativeLeafAbi)' == 'true'" Include="--codegenopt:JitLlvmCompact=80" />
       <IlcArg Condition="'$(NativeCodeGen)' == 'llvm' and '$(LlvmNativeGcMaps)' != ''" Include="--codegenopt:LlvmNativeGcMaps=$(LlvmNativeGcMaps)" />
       <IlcArg Condition="'$(NativeCodeGen)' == 'llvm'" Include="--codegenopt:LlvmExceptionHandlingModel=$(IlcLlvmExceptionHandlingModel)" />
       <!-- NAOT-LLVM: ILC derives the triple of WebAssembly from the target OS, the compile and link steps read it back from the target.txt it writes. -->
@@ -708,6 +712,9 @@ The .NET Foundation licenses this file to you under the MIT license.
       <_StatepointCompiler Condition="'$(LlvmRewriteStatepoints)' == 'true'">$(IlcLlvmStatepointTool)</_StatepointCompiler>
       <_PhysicalLocalsArg Condition="'$(LlvmPhysicalLocals)' != ''">--physical-locals &quot;$(LlvmPhysicalLocals)&quot;</_PhysicalLocalsArg>
       <_FrameSelection Condition="'$(LlvmAutomaticGcFrames)' == 'true'">--auto-frames</_FrameSelection>
+      <_LeafModules Condition="'$(LlvmNativeLeafAbi)' == 'true'">$(NativeIntermediateOutputPath)leaf-modules.list</_LeafModules>
+      <_LeafInputs Condition="'$(_LeafModules)' != ''">@(LlvmObjects->'%(FullPath)')</_LeafInputs>
+      <_LeafAbiArg Condition="'$(_LeafModules)' != ''">--leaf-abi &quot;$(_LeafModules)&quot;</_LeafAbiArg>
       <_CompileLlvmArgsFile>$(NativeIntermediateOutputPath)$(TargetName).clang.txt</_CompileLlvmArgsFile>
       <!-- NAOT-LLVM: link-time optimization of the modules of the methods, see "IlcLlvmLto". -->
       <_CompileLlvmLtoArgs Condition="'$(_IlcNativeLlvmLto)' == 'true'">-flto=$(IlcLlvmLto)</_CompileLlvmLtoArgs>
@@ -718,12 +725,14 @@ The .NET Foundation licenses this file to you under the MIT license.
     <Error Condition="'$(LlvmAutomaticGcFrames)' == 'true' and ('$(LlvmPhysicalLocals)' != '' or '$(LlvmRewriteStatepoints)' != 'true')" Text="Automatic GC frames require statepoints and cannot be combined with a frame manifest." />
     <Error Condition="'$(LlvmPhysicalLocals)' != '' and ('$(LlvmRewriteStatepoints)' != 'true' or '$(_IlcNativeLlvmLto)' == 'true' or !Exists('$(LlvmPhysicalLocals)'))"
            Text="LlvmPhysicalLocals requires a frame manifest, LlvmRewriteStatepoints and non-LTO code generation." />
-    <WriteLinesToFile File="$(_CompileLlvmArgsFile)" Lines="$(IlcLlvmClang) $(_CompileLlvmArgs) $(_CompileLlvmLtoArgs)$(_StatepointCompiler) $(_PhysicalLocalsArg) $(_FrameSelection)" Overwrite="true" WriteOnlyWhenDifferent="true" />
+    <!-- Stack trace relocations depend on decisions in every method module. -->
+    <WriteLinesToFile Condition="'$(_LeafModules)' != ''" File="$(_LeafModules)" Lines="@(LlvmObjects->'%(FullPath)')" Overwrite="true" WriteOnlyWhenDifferent="true" />
+    <WriteLinesToFile File="$(_CompileLlvmArgsFile)" Lines="$(IlcLlvmClang) $(_CompileLlvmArgs) $(_CompileLlvmLtoArgs)$(_StatepointCompiler) $(_PhysicalLocalsArg) $(_FrameSelection) $(_LeafAbiArg)" Overwrite="true" WriteOnlyWhenDifferent="true" />
   </Target>
 
   <!-- Only the modules which are newer than their object are compiled: MSBuild reduces "LlvmObjects" to those. -->
   <Target Name="CompileLlvmNativeObjects"
-      Inputs="@(LlvmObjects);$(_CompileLlvmArgsFile);$(_StatepointCompiler);$(LlvmPhysicalLocals)"
+      Inputs="@(LlvmObjects);$(_CompileLlvmArgsFile);$(_StatepointCompiler);$(LlvmPhysicalLocals);$(_LeafModules);$(_LeafInputs)"
       Outputs="@(LlvmObjects->'%(NativeObject)')"
       DependsOnTargets="InitializeTheListOfLlvmObjects;_WriteCompileLlvmNativeArgs"
       Condition="'$(_IlcNativeLlvm)' == 'true'">
@@ -739,7 +748,7 @@ The .NET Foundation licenses this file to you under the MIT license.
       <_LlvmLtoObjects Include="@(LlvmObjects)" Exclude="@(_LlvmNativeObjects)" />
     </ItemGroup>
     <CompileLlvmModules Condition="'$(LlvmRewriteStatepoints)' == 'true'" Modules="@(LlvmObjects)"
-        Compiler="$(_StatepointCompiler)" Arguments="--clang &quot;$(IlcLlvmClang)&quot; $(_PhysicalLocalsArg) $(_FrameSelection) $(_CompileLlvmArgs)" />
+        Compiler="$(_StatepointCompiler)" Arguments="--clang &quot;$(IlcLlvmClang)&quot; $(_PhysicalLocalsArg) $(_FrameSelection) $(_LeafAbiArg) $(_CompileLlvmArgs)" />
     <CompileLlvmModules Condition="'$(_IlcNativeLlvmLto)' != 'true' and '$(LlvmRewriteStatepoints)' != 'true'" Modules="@(LlvmObjects)" Compiler="$(IlcLlvmClang)" Arguments="$(_CompileLlvmArgs)" />
     <CompileLlvmModules Condition="'$(_IlcNativeLlvmLto)' == 'true'" Modules="@(_LlvmLtoObjects)" Compiler="$(IlcLlvmClang)" Arguments="$(_CompileLlvmArgs) $(_CompileLlvmLtoArgs)" />
     <CompileLlvmModules Condition="'$(_IlcNativeLlvmLto)' == 'true'" Modules="@(_LlvmNativeObjects)" Compiler="$(IlcLlvmClang)" Arguments="$(_CompileLlvmArgs)" />

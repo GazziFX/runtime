@@ -1350,6 +1350,8 @@ static void ImportLlvmLeaves(SingleThreadedCompilationContext** contexts, int co
     }
 }
 
+#include "llvmleafabi.h"
+
 // ILC has excluded native entrypoints and addresses exposed by the data modules. A method
 // declared in several JIT modules must still keep the platform convention if any module
 // takes its address. No module is being compiled or serialized during these passes.
@@ -1490,6 +1492,13 @@ static void SelectManagedCallingConvention(SingleThreadedCompilationContext** co
                 }
             }
         }
+    }
+
+    if ((JitConfig.JitLlvmCompact() & 0x80) && count > 0 && contexts[0]->NativeGcMaps &&
+        contexts[0]->Module.getTargetTriple().isOSWindows() &&
+        contexts[0]->Module.getTargetTriple().getArch() == llvm::Triple::x86_64)
+    {
+        SelectScalarLeafAbi(contexts, count, candidates);
     }
 
     const char* imports = JitConfig.JitLlvmImport();

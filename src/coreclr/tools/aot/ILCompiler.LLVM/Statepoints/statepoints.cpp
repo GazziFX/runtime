@@ -73,7 +73,68 @@ static StringRef shadowReason(Function& f, const PhysicalLocals& locals, bool pr
 }
 
 
-static void rewrite(StringRef input, StringRef output, StringRef manifest = {}, bool automatic = false)
+// The data modules are written before closed-world convention selection.
+// Only stack trace addresses can still name a private direct definition.
+// Fail rather than redirecting a vtable, callback or ordinary call.
+static bool traceAddressOnly(Value* value, GlobalVariable* trace)
+{
+    if (value == trace)
+        return true;
+    if (value->use_empty())
+        return false;
+    for (auto* u : value->users())
+        if (!isa<Constant>(u) || (isa<GlobalValue>(u) && u != trace) || !traceAddressOnly(u, trace))
+            return false;
+    return true;
+}
+
+static void prepareLeafAbi(Module& m, StringRef files)
+{
+    auto& ctx = m.getContext();
+    auto* tag = MDString::get(ctx, files.empty() ? "/FAILIFMISMATCH:NativeAotLeafABI=shadow" :
+                                                   "/FAILIFMISMATCH:NativeAotLeafABI=v1");
+    m.getOrInsertNamedMetadata("llvm.linker.options")->addOperand(MDNode::get(ctx, {tag}));
+    auto* trace = m.getGlobalVariable("_stacktrace_methodRVA_to_token_mapping", true);
+    if (files.empty() || !trace)
+        return;
+
+    auto list = check(errorOrToExpected(MemoryBuffer::getFile(files)));
+    StringRef lines = list->getBuffer();
+    lines.consume_front("\xef\xbb\xbf");
+    while (!lines.empty())
+    {
+        auto [path, rest] = lines.split('\n');
+        lines = rest;
+        path = path.trim();
+        if (path.empty())
+            continue;
+        LLVMContext other;
+        auto buffer = check(errorOrToExpected(MemoryBuffer::getFile(path)));
+        auto code = check(getLazyBitcodeModule(buffer->getMemBufferRef(), other));
+        for (auto& f : *code)
+        {
+            if (f.isDeclaration() || !f.hasFnAttribute("dotnet.native-leaf"))
+                continue;
+            StringRef original = f.getName();
+            if (!original.consume_front("__naot_leaf_v1_"))
+                fail("unversioned native leaf");
+            auto* old = m.getFunction(original);
+            if (!old || old->use_empty())
+                continue;
+            if (!old->isDeclaration() || old->arg_size() != f.arg_size() + 1 ||
+                !old->getArg(0)->getType()->isPointerTy() || !traceAddressOnly(old, trace) ||
+                m.getNamedValue(f.getName()))
+                fail("unexpected address of a native leaf: " + original);
+            auto* type = FunctionType::get(old->getReturnType(), old->getFunctionType()->params().drop_front(), false);
+            auto* native = Function::Create(type, GlobalValue::ExternalLinkage, f.getName(), m);
+            old->replaceAllUsesWith(native);
+            old->eraseFromParent();
+        }
+    }
+}
+
+static void rewrite(StringRef input, StringRef output, StringRef manifest = {}, bool automatic = false,
+                    StringRef leafModules = {})
 {
     LLVMContext ctx;
     auto buffer = check(errorOrToExpected(MemoryBuffer::getFile(input)));
@@ -83,6 +144,8 @@ static void rewrite(StringRef input, StringRef output, StringRef manifest = {}, 
     if (!triple.isOSWindows() || triple.getArch() != Triple::x86_64 || verifyModule(m, &errs()))
         fail("expected verified Windows x64 bitcode");
 
+    if (automatic)
+        prepareLeafAbi(m, leafModules);
     linkAllBuiltinGCs();
     LoopAnalysisManager loops;
     FunctionAnalysisManager functions;
@@ -306,10 +369,11 @@ static void compile(int argc, char** argv)
     const std::string optimized = (input + ".opt").str();
     const std::string rewritten = (input + ".sp").str();
     bool automatic = argc >= 7 && StringRef(argv[6]) == "--auto-frames";
+    bool leaves = automatic && argc >= 9 && StringRef(argv[7]) == "--leaf-abi";
     bool physical = argc >= 8 && StringRef(argv[6]) == "--physical-locals";
     auto run = [&](StringRef source, StringRef dest, ArrayRef<StringRef> flags) {
         SmallVector<StringRef, 32> args{clang, "-x", "ir", source, "-o", dest};
-        for (int i = physical ? 8 : automatic ? 7 : 6; i < argc; i++)
+        for (int i = leaves ? 9 : physical ? 8 : automatic ? 7 : 6; i < argc; i++)
             args.push_back(argv[i]);
         args.append(flags.begin(), flags.end());
         auto exe = check(errorOrToExpected(sys::findProgramByName(clang)));
@@ -320,7 +384,7 @@ static void compile(int argc, char** argv)
     // The second invocation performs machine code generation only. In particular
     // there must be no more inlining or ordinary IR optimization after RS4GC.
     run(input, optimized, {"-emit-llvm"});
-    rewrite(optimized, rewritten, physical ? argv[7] : "", automatic);
+    rewrite(optimized, rewritten, physical ? argv[7] : "", automatic, leaves ? argv[8] : "");
     // Machine tail duplication can clone a shared resume/rethrow site
     // under the same ID. Preserve the one-to-one mapping verified below.
     run(rewritten, object, {"-Xclang", "-disable-llvm-passes", "-mllvm", "-disable-early-taildup",
