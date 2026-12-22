@@ -1953,6 +1953,27 @@ private:
                     }
                 }
             }
+
+            // Convey LSSA's actual bitmap to the post-optimization pass. A
+            // scalar, padding, a pinned local or another unwind word makes
+            // the entire frame ineligible for the contiguous layout.
+            if (m_llvm->m_context->NativeGcMaps && slots > 0 && slots <= 33 &&
+                m_llvm->m_initialUnwindIndex == Llvm::UNWIND_INDEX_NONE &&
+                !m_llvm->m_preciseVirtualUnwindFrameHasCallSite &&
+                m_llvm->m_shadowFrameAlignment <= TARGET_POINTER_SIZE &&
+                !m_compiler->compLocallocUsed && !m_compiler->compMethodRequiresPInvokeFrame() &&
+                !m_compiler->opts.IsReversePInvoke() &&
+                m_compiler->lvaGetDesc(m_llvm->m_preciseVirtualUnwindFrameLclNum)->GetStackOffset() ==
+                    static_cast<int>((slots - 1) * TARGET_POINTER_SIZE))
+            {
+                bool eligible = true;
+                for (unsigned i = 0; i < slots; ++i)
+                    eligible &= ((m_shadowGcMap[i / 8] >> (i % 8)) & 1) == (i + 1 < slots);
+                for (unsigned i = 0; i < m_compiler->lvaCount; ++i)
+                    eligible &= !m_compiler->lvaGetDesc(i)->lvPinned;
+                if (eligible)
+                    m_llvm->m_physicalFrameWords = slots;
+            }
         }
 
         m_compiler->lvaDoneFrameLayout = Compiler::TENTATIVE_FRAME_LAYOUT;

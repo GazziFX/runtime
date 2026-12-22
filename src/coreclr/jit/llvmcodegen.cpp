@@ -1221,6 +1221,13 @@ void Llvm::annotateFunctions()
                 // Both kinds use AS1. Retain the distinction at managed boundaries,
                 // where a byref need not point at the beginning of a heap object.
                 auto byref = llvm::Attribute::get(m_context->Context, "dotnet.byref");
+                if (_compiler->lvaGetDesc(m_shadowStackLclNum)->lvIsParam)
+                {
+                    llvmFunc->addParamAttr(SHADOW_STACK_ARG_INDEX,
+                                           llvm::Attribute::get(m_context->Context, "dotnet.shadow"));
+                    if (m_physicalFrameWords != 0)
+                        llvmFunc->addFnAttr("dotnet.gc-prefix", std::to_string(m_physicalFrameWords - 1));
+                }
                 if (m_info->compMethodInfo->args.retType == CORINFO_TYPE_BYREF)
                     llvmFunc->addRetAttr(byref);
                 for (unsigned i = 0; i < m_info->compArgsCount; i++)

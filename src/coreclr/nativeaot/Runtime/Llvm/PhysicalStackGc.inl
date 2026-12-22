@@ -100,11 +100,54 @@ namespace
         }
     };
 
+    // Growth is confined to Walk, before installing the TLS scan or entering
+    // the collector. Only indices and machine stack addresses survive growth.
+    template <class T, unsigned InlineCount>
+    class WalkStorage
+    {
+        T inlineStorage[InlineCount];
+        T* data = inlineStorage;
+        unsigned capacity = InlineCount;
+    public:
+        WalkStorage() = default;
+        WalkStorage(const WalkStorage&) = delete;
+        WalkStorage& operator=(const WalkStorage&) = delete;
+        ~WalkStorage()
+        {
+            if (data != inlineStorage)
+                VirtualFree(data, 0, MEM_RELEASE);
+        }
+        T& operator[](unsigned index)
+        {
+            ASSERT(index < capacity);
+            return data[index];
+        }
+        unsigned Capacity() const { return capacity; }
+
+        bool Ensure(size_t needed, unsigned used)
+        {
+            if (needed <= capacity)
+                return true;
+            if (needed > UINT32_MAX || needed > SIZE_MAX / sizeof(T))
+                return false;
+            size_t next = 2 * static_cast<size_t>(capacity);
+            if (next < needed || next > UINT32_MAX || next > SIZE_MAX / sizeof(T))
+                next = needed;
+            auto* p = static_cast<T*>(VirtualAlloc(nullptr, next * sizeof(T), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+            if (!p)
+                return false;
+            if (used)
+                memcpy(p, data, used * sizeof(T));
+            if (data != inlineStorage)
+                VirtualFree(data, 0, MEM_RELEASE);
+            data = p;
+            capacity = static_cast<unsigned>(next);
+            return true;
+        }
+    };
+
     struct PhysicalScan
     {
-        // Fixed scratch space, scoped to one synchronous GC_Collect call.
-        static constexpr unsigned MaxFrames = 48;
-        static constexpr unsigned MaxRoots = 192;
         struct Frame
         {
             uintptr_t method;
@@ -123,9 +166,9 @@ namespace
             PTR_OBJECTREF physical;
         };
 
-        Frame frames[MaxFrames];
-        Root roots[MaxRoots];
-        Mirror mirrors[MaxRoots];
+        WalkStorage<Frame, 16> frames;
+        WalkStorage<Root, 64> roots;
+        WalkStorage<Mirror, 64> mirrors;
         unsigned frameCount = 0, rootCount = 0, mirrorCount = 0;
         unsigned physical = 0, shadow = 0, matched = 0, paired = 0, shadowOnly = 0;
         unsigned seen = 0, distinct = 0, fallback = 0;
@@ -134,7 +177,7 @@ namespace
         unsigned promotions = 0, relocations = 0, reported = 0, moved = 0, copied = 0;
         LocalRootTable locals;
         unsigned localFrames = 0, localLive = 0, localReported = 0, localMoved = 0, homeMoved = 0, localPins = 0;
-        unsigned anchorMiss = 0;
+        unsigned anchorMiss = 0, firstPinned = 0;
         bool enableMoves = false;
         PTR_OBJECTREF anchor = nullptr;
 
@@ -149,7 +192,7 @@ namespace
             void* low;
             void* high;
             thread->GetStackBounds(&low, &high);
-            while (frameCount < MaxFrames && thread->IsWithinStackBounds(ret))
+            while (thread->IsWithinStackBounds(ret))
             {
                 PhysicalMaps::Site site;
                 if (!tables.Lookup(*ret, site))
@@ -190,7 +233,7 @@ namespace
                             ++i;
                         if (i == rootCount)
                         {
-                            if (rootCount == MaxRoots)
+                            if (!roots.Ensure(size_t(rootCount) + 1, rootCount))
                                 return false;
                             roots[rootCount++] = {slot, false, false, false};
                         }
@@ -203,12 +246,21 @@ namespace
                 for (unsigned i = 1; i < count; ++i)
                     if (roots[first + i].slot != roots[first].slot + i)
                         return false;
+                if (!frames.Ensure(size_t(frameCount) + 1, frameCount))
+                    return false;
                 frames[frameCount++] = {site.method, first, rootCount, entry || tables.IsApproved(site.method), entry != nullptr, count, 0};
                 ret = reinterpret_cast<uintptr_t*>(rsp + site.frameSize);
             }
-            enableMoves = allow && frameCount < MaxFrames;
-            if (allow && !enableMoves)
-                ++fallback;
+            // Legacy methods can mirror several aliases of one physical root.
+            // Their total cannot exceed the active shadow stack's word count.
+            if (allow && tables.approved.size)
+            {
+                auto bottom = reinterpret_cast<uintptr_t>(thread->GetShadowStackBottom());
+                auto top = reinterpret_cast<uintptr_t>(anchor);
+                if (top < bottom || !mirrors.Ensure((top - bottom) / sizeof(void*), 0))
+                    return false;
+            }
+            enableMoves = allow;
             return frameCount != 0;
         }
 
@@ -272,7 +324,8 @@ namespace
                     if (!frame)
                     {
                         LocalRootTable::Pin(ThreadStore::RawGetCurrentThread(), entry, walker.Top(), fn, sc);
-                        ++localPins;
+                        if (!localPins++)
+                            firstPinned = static_cast<unsigned>(entry->method - uintptr_t(&__ImageBase));
                     }
                     continue;
                 }
@@ -314,7 +367,7 @@ namespace
                         ++shadowOnly;
                     if (enableMoves && frame && frame->approved)
                     {
-                        if (source && mirrorCount < MaxRoots)
+                        if (source && mirrorCount < mirrors.Capacity())
                         {
                             mirrors[mirrorCount++] = {slot, source};
                             continue;
@@ -488,9 +541,9 @@ NOINLINE void LlvmCollectWithMaps(Thread* thread, uintptr_t* ret, unsigned gener
     fprintf(stderr, "LLVMGC mode=%u frames=%u paired=%u physical=%u shadow=%u matched=%u shadowOnly=%u "
                     "promotions=%u relocations=%u reported=%u mirrors=%u moved=%u copied=%u "
                     "distinct=%u seen=%u fallback=%u missRva=%u registrations=%u registeredSlots=%u "
-                    "localFrames=%u localLive=%u localReported=%u localMoved=%u homeMoved=%u localPins=%u cycles=%u anchorMiss=%u\n",
+                    "localFrames=%u localLive=%u localReported=%u localMoved=%u homeMoved=%u localPins=%u cycles=%u anchorMiss=%u pinnedRva=%u\n",
             move ? 2 : 1, scan.frameCount, scan.paired, scan.physical, scan.shadow, scan.matched, scan.shadowOnly,
             scan.promotions, scan.relocations, scan.reported, scan.mirrorCount, scan.moved, scan.copied, scan.distinct, scan.seen, scan.fallback, scan.firstMiss,
             scan.registrations, scan.registeredSlots, scan.localFrames, scan.localLive, scan.localReported,
-            scan.localMoved, scan.homeMoved, scan.localPins, cycles, scan.anchorMiss);
+            scan.localMoved, scan.homeMoved, scan.localPins, cycles, scan.anchorMiss, scan.firstPinned);
 }

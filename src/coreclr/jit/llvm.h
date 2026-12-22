@@ -481,6 +481,7 @@ private:
     unsigned m_shadowStackLclNum = BAD_VAR_NUM;
     unsigned m_sparseVirtualUnwindFrameLclNum = BAD_VAR_NUM;
     unsigned m_preciseVirtualUnwindFrameLclNum = BAD_VAR_NUM;
+    unsigned m_physicalFrameWords = 0; // GC prefix plus the precise unwind token, if eligible.
     bool m_preciseVirtualUnwindFrameHasCallSite = false;
     unsigned _llvmArgCount = 0;
 

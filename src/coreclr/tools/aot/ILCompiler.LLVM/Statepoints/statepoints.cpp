@@ -39,7 +39,7 @@ static ExitOnError check("ilc-statepoints: ");
 
 #include "PhysicalLocals.h"
 
-static StringRef shadowReason(Function& f, const PhysicalLocals& locals)
+static StringRef shadowReason(Function& f, const PhysicalLocals& locals, bool probe = false)
 {
     if (f.hasPersonalityFn() && !WinEH::supported(f))
         return "eh";
@@ -49,7 +49,7 @@ static StringRef shadowReason(Function& f, const PhysicalLocals& locals)
         if (auto* cast = dyn_cast<CastInst>(&i))
         {
             if (isa<AddrSpaceCastInst, IntToPtrInst>(cast) && cast->getType()->getPointerAddressSpace() == 1 &&
-                !locals.isLocalByref(cast))
+                !locals.isLocalByref(cast, probe ? f.getArg(0) : nullptr))
                 return "opaque";
             if (isa<PtrToIntInst>(cast) && cast->getSrcTy()->getPointerAddressSpace() == 1)
                 return "opaque";
@@ -73,7 +73,7 @@ static StringRef shadowReason(Function& f, const PhysicalLocals& locals)
 }
 
 
-static void rewrite(StringRef input, StringRef output, StringRef manifest = {})
+static void rewrite(StringRef input, StringRef output, StringRef manifest = {}, bool automatic = false)
 {
     LLVMContext ctx;
     auto buffer = check(errorOrToExpected(MemoryBuffer::getFile(input)));
@@ -98,18 +98,36 @@ static void rewrite(StringRef input, StringRef output, StringRef manifest = {})
     std::map<uint64_t, std::string> required;
     std::map<std::string, unsigned> skipped;
     unsigned included = 0;
-    PhysicalLocals locals(manifest);
+    PhysicalLocals locals(manifest, automatic);
     WinEH seh;
     uint64_t id = 1;
     for (Function& f : m)
     {
         if (f.isDeclaration() || !f.hasGC() || f.getGC() != "coreclr")
             continue;
-        locals.prepare(f);
+        auto& tli = functions.getResult<TargetLibraryAnalysis>(f);
+        if (automatic)
+        {
+            unsigned count;
+            if (locals.candidate(&f, count) && shadowReason(f, locals, true).empty())
+            {
+                for (auto& i : instructions(f))
+                {
+                    auto* call = dyn_cast<CallBase>(&i);
+                    if (call && !callsGCLeafFunction(call, tli))
+                    {
+                        locals.prepare(f);
+                        break;
+                    }
+                }
+            }
+        }
+        else
+            locals.prepare(f);
         StringRef why = shadowReason(f, locals);
         if (!why.empty())
         {
-            if (locals.requested.count(f.getName().str()))
+            if (locals.requested.count(f.getName().str()) || locals.homes.count(&f))
                 fail("unsupported physical frame " + f.getName() + ": " + why);
             ++skipped[why.str()];
             f.addFnAttr("dotnet.shadow-only", why);
@@ -119,7 +137,6 @@ static void rewrite(StringRef input, StringRef output, StringRef manifest = {})
         ++included;
         if (f.hasPersonalityFn())
             seh.prepare(f);
-        auto& tli = functions.getResult<TargetLibraryAnalysis>(f);
         for (Instruction& i : instructions(f))
         {
             auto* call = dyn_cast<CallBase>(&i);
@@ -193,6 +210,8 @@ static void rewrite(StringRef input, StringRef output, StringRef manifest = {})
     if (!required.empty())
         fail("missing rewrite in " + required.begin()->second);
     errs() << input << " eligible=" << included << " sites=" << sites << " relocates=" << relocates;
+    if (automatic)
+        errs() << " auto-frames=" << locals.selected;
     errs() << " invoke=" << seh.edges.size() << " eh-relocated=" << seh.spills;
     for (auto& it : skipped)
         errs() << " shadow-" << it.first << "=" << it.second;
@@ -209,11 +228,30 @@ static void rewrite(StringRef input, StringRef output, StringRef manifest = {})
 
 #include "ValidateStackMaps.h"
 
-static Sites readSites(StringRef bitcode)
+static Sites readSites(StringRef bitcode, std::set<std::string>* shared = nullptr)
 {
     LLVMContext ctx;
     auto buffer = check(errorOrToExpected(MemoryBuffer::getFile(bitcode)));
     auto m = check(parseBitcodeFile(buffer->getMemBufferRef(), ctx));
+    if (shared)
+    {
+        for (auto& f : *m)
+        {
+            for (auto& i : instructions(f))
+            {
+                auto* store = dyn_cast<StoreInst>(&i);
+                auto* expr = store ? dyn_cast<ConstantExpr>(store->getValueOperand()) : nullptr;
+                if (!expr || expr->getOpcode() != Instruction::PtrToInt)
+                    continue;
+                auto* token = dyn_cast<GlobalVariable>(expr->getOperand(0));
+                if (!token)
+                    continue;
+                StringRef owner = token->getName();
+                if (owner.consume_front("__unwind_info_") && owner != f.getName())
+                    shared->insert(owner.str());
+            }
+        }
+    }
     return expectedSites(*m);
 }
 
@@ -267,10 +305,11 @@ static void compile(int argc, char** argv)
     const StringRef clang(argv[5]);
     const std::string optimized = (input + ".opt").str();
     const std::string rewritten = (input + ".sp").str();
+    bool automatic = argc >= 7 && StringRef(argv[6]) == "--auto-frames";
     bool physical = argc >= 8 && StringRef(argv[6]) == "--physical-locals";
     auto run = [&](StringRef source, StringRef dest, ArrayRef<StringRef> flags) {
         SmallVector<StringRef, 32> args{clang, "-x", "ir", source, "-o", dest};
-        for (int i = physical ? 8 : 6; i < argc; i++)
+        for (int i = physical ? 8 : automatic ? 7 : 6; i < argc; i++)
             args.push_back(argv[i]);
         args.append(flags.begin(), flags.end());
         auto exe = check(errorOrToExpected(sys::findProgramByName(clang)));
@@ -281,7 +320,7 @@ static void compile(int argc, char** argv)
     // The second invocation performs machine code generation only. In particular
     // there must be no more inlining or ordinary IR optimization after RS4GC.
     run(input, optimized, {"-emit-llvm"});
-    rewrite(optimized, rewritten, physical ? argv[7] : "");
+    rewrite(optimized, rewritten, physical ? argv[7] : "", automatic);
     // Machine tail duplication can clone a shared resume/rethrow site
     // under the same ID. Preserve the one-to-one mapping verified below.
     run(rewritten, object, {"-Xclang", "-disable-llvm-passes", "-mllvm", "-disable-early-taildup",
@@ -291,6 +330,10 @@ static void compile(int argc, char** argv)
 
 int main(int argc, char** argv)
 {
+    bool checkAuto = argc == 5 && StringRef(argv[4]) == "--auto-frames" &&
+                     (StringRef(argv[1]) == "--verify-gc" || StringRef(argv[1]) == "--verify");
+    if (checkAuto)
+        --argc;
     bool checkManifest = argc == 6 && StringRef(argv[4]) == "--physical-locals" &&
                          (StringRef(argv[1]) == "--verify-gc" || StringRef(argv[1]) == "--verify");
     if (checkManifest)
@@ -308,6 +351,7 @@ int main(int argc, char** argv)
         }
         auto list = check(errorOrToExpected(MemoryBuffer::getFile(argv[argc-1])));
         Audit audit;
+        std::set<std::string> shared;
         StringRef lines = list->getBuffer();
         while (!lines.empty())
         {
@@ -317,13 +361,18 @@ int main(int argc, char** argv)
             if (line.empty())
                 continue;
             auto [object, rewritten] = line.split('|');
-            audit.verify(object, readSites(rewritten), image.get(), pack);
+            audit.verify(object, readSites(rewritten, &shared), image.get(), pack);
         }
         if (!audit.sites || (image && (!image->rebased.empty() ||
             audit.cursor != image->bytes(indexed ? ".llvgc" : ".llvm_st").data.size())))
             fail("empty or incomplete linked stack map");
+        for (auto& name : shared)
+            if (audit.declared.count(name))
+                fail("shared physical unwind token " + name);
         if (image)
             audit.verifyLocals(*image);
+        if (checkAuto && audit.declared.empty())
+            fail("no automatic frames: check the Win64 LLVM JIT and GC metadata");
         if (checkManifest && audit.declared != PhysicalLocals(argv[5]).requested)
             fail("linked physical frames differ from manifest");
         if (indexed || pack)
@@ -343,6 +392,11 @@ int main(int argc, char** argv)
     if (argc == 4 && StringRef(argv[1]) == "--fix")
     {
         fixObject(argv[2], argv[3]);
+        return 0;
+    }
+    if (argc == 5 && StringRef(argv[2]) == "-o" && StringRef(argv[4]) == "--auto-frames")
+    {
+        rewrite(argv[1], argv[3], {}, true);
         return 0;
     }
     if (argc == 6 && StringRef(argv[2]) == "-o" && StringRef(argv[4]) == "--physical-locals")

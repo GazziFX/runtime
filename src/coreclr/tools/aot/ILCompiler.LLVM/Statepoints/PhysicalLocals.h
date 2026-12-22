@@ -10,7 +10,10 @@ struct PhysicalLocals
     std::map<std::string, unsigned> requested;
     DenseMap<Function*, AllocaInst*> homes;
 
-    explicit PhysicalLocals(StringRef file)
+    bool automatic;
+    unsigned selected = 0;
+
+    explicit PhysicalLocals(StringRef file, bool autoSelect = false) : automatic(autoSelect)
     {
         if (file.empty())
             return;
@@ -33,16 +36,243 @@ struct PhysicalLocals
             fail("empty physical frame list");
     }
 
+    // Do not infer root kinds from pointer-sized stores. The JIT checks
+    // the original LSSA layout and pinned locals. Recheck all remaining
+    // uses of the shadow argument after Clang's interprocedural passes.
+    static bool candidate(Function* f, unsigned& count)
+    {
+        if (!f || f->isDeclaration() || !f->hasGC() || f->getGC() != "coreclr" ||
+            f->arg_empty() || f->hasPersonalityFn() ||
+            !f->getAttributes().hasParamAttr(0, "dotnet.shadow") ||
+            !f->getArg(0)->getType()->isPointerTy())
+            return false;
+        auto prefix = f->getFnAttribute("dotnet.gc-prefix");
+        return prefix.isValid() && !prefix.getValueAsString().getAsInteger(10, count) && count <= 32;
+    }
+
+    static bool localAccess(Use& use, unsigned remaining, bool automatic)
+    {
+        User* user = use.getUser();
+        if (auto* cb = dyn_cast<CallInst>(user))
+        {
+            if (auto* zero = dyn_cast<MemSetInst>(cb))
+            {
+                auto* len = dyn_cast<ConstantInt>(zero->getLength());
+                return len && len->getZExtValue() <= remaining && matchZero(zero->getValue());
+            }
+            if (!cb->isArgOperand(&use) || !cb->getCalledFunction() || !cb->getType()->isVoidTy())
+                return false;
+            unsigned arg = cb->getArgOperandNo(&use);
+            if (arg != 1 && arg != 3)
+                return false;
+            if (!automatic)
+                return true;
+            auto* callee = cb->getCalledFunction();
+            // The aggregate input or return buffer is a fixed local. Reject
+            // an indirect or capturing callee and an unknown buffer extent.
+            if (arg >= callee->arg_size() || !callee->hasGC() || callee->getGC() != "coreclr" ||
+                !cb->doesNotCapture(arg))
+                return false;
+            auto* param = callee->getArg(arg);
+            uint64_t bytes = std::max(param->getDereferenceableBytes(), param->getDereferenceableOrNullBytes());
+            return bytes && bytes <= remaining;
+        }
+
+        Type* type;
+        if (auto* load = dyn_cast<LoadInst>(user))
+            type = load->getType();
+        else if (auto* store = dyn_cast<StoreInst>(user))
+        {
+            if (use.getOperandNo() != 1)
+                return false;
+            if (matchZero(store->getValueOperand()))
+                return store->getModule()->getDataLayout().getTypeStoreSize(store->getValueOperand()->getType())
+                       .getKnownMinValue() <= remaining;
+            type = store->getValueOperand()->getType();
+        }
+        else
+            return false;
+        unsigned width = 8;
+        if (auto* vector = dyn_cast<FixedVectorType>(type))
+        {
+            type = vector->getElementType();
+            width *= vector->getNumElements();
+        }
+        return !automatic || (width <= remaining && type->isPointerTy() && type->getPointerAddressSpace() == 1);
+    }
+
+    static bool matchZero(Value* v)
+    {
+        auto* c = dyn_cast<Constant>(v);
+        return c && c->isNullValue();
+    }
+
+    // Clang can merge identical outgoing arguments at loop headers. Only
+    // accept a PHI if every path contributes exactly the same boundary.
+    static bool outgoing(GetElementPtrInst* gep, Value* shadow, uint64_t bytes)
+    {
+        auto callArgument = [](Use& use) {
+            auto* call = dyn_cast<CallInst>(use.getUser());
+            return call && call->isArgOperand(&use) && call->getArgOperandNo(&use) == 0;
+        };
+        for (auto& use : gep->uses())
+        {
+            if (callArgument(use))
+                continue;
+            auto* phi = dyn_cast<PHINode>(use.getUser());
+            if (!phi)
+                return false;
+            for (auto& input : phi->incoming_values())
+            {
+                auto* source = dyn_cast<GetElementPtrInst>(input.get());
+                APInt delta(64, 0);
+                if (!source || source->getPointerOperand() != shadow ||
+                    !source->accumulateConstantOffset(gep->getModule()->getDataLayout(), delta) ||
+                    delta != bytes)
+                    return false;
+            }
+            for (auto& next : phi->uses())
+                if (!callArgument(next))
+                    return false;
+        }
+        return true;
+    }
+
+    // An inlined copy still writes the original unwind token but its first
+    // slot is an ordinary GC root. Never interpret such a slot as a native
+    // buffer address. The final audit repeats the check across modules.
+    static bool exclusiveToken(Function& owner, GlobalVariable* unwind)
+    {
+        for (auto* use : unwind->users())
+        {
+            auto* encoded = dyn_cast<ConstantExpr>(use);
+            if (!encoded || encoded->getOpcode() != Instruction::PtrToInt)
+                return false;
+            for (auto* user : encoded->users())
+            {
+                auto* store = dyn_cast<StoreInst>(user);
+                if (!store || store->getFunction() != &owner)
+                    return false;
+            }
+        }
+        return true;
+    }
+
+    // An AS0 copy would be invisible to gc.relocate. Accept only immediate
+    // loads, stores or barrier arguments with no intervening call.
+    static bool noEscapingCasts(Function& f)
+    {
+        for (auto& i : instructions(f))
+        {
+            auto* cast = dyn_cast<AddrSpaceCastInst>(&i);
+            if (!cast || cast->getSrcAddressSpace() != 1)
+                continue;
+            for (auto& use : cast->uses())
+            {
+                auto* user = dyn_cast<Instruction>(use.getUser());
+                if (!user || user->getParent() != i.getParent() || !i.comesBefore(user))
+                    return false;
+                for (auto* p = i.getNextNode(); p != user; p = p->getNextNode())
+                    if (isa<CallBase>(p))
+                        return false;
+                if (auto* call = dyn_cast<CallInst>(user))
+                {
+                    if (!call->getCalledFunction() || !call->isArgOperand(&use) || call->getArgOperandNo(&use))
+                        return false;
+                    auto name = call->getCalledFunction()->getName();
+                    if (name != "RhpAssignRef" && name != "RhpCheckedAssignRef")
+                        return false;
+                }
+                else if (!isa<LoadInst>(user) && !(isa<StoreInst>(user) && use.getOperandNo() == 1))
+                    return false;
+            }
+        }
+        return true;
+    }
+
+    bool analyze(Function& f, GlobalVariable* unwind, unsigned count, SmallVectorImpl<Use*>& local) const
+    {
+        auto* shadow = f.getArg(0);
+        auto* token = ConstantExpr::getPtrToInt(unwind, Type::getInt64Ty(f.getContext()));
+        bool header = false;
+        for (auto& use : shadow->uses())
+        {
+            if (auto* gep = dyn_cast<GetElementPtrInst>(use.getUser()))
+            {
+                APInt delta(64, 0);
+                if (!gep->accumulateConstantOffset(f.getParent()->getDataLayout(), delta) ||
+                    delta.isNegative() || delta.getZExtValue() % 8)
+                    return false;
+                uint64_t offset = delta.getZExtValue();
+                if (offset > count * 8)
+                {
+                    if (automatic && (offset != (count + 1) * 8 || !outgoing(gep, shadow, offset)))
+                        return false;
+                    continue;
+                }
+                if (offset == count * 8)
+                {
+                    for (auto* access : gep->users())
+                    {
+                        auto* store = dyn_cast<StoreInst>(access);
+                        if (!store || store->getPointerOperand() != gep || store->getValueOperand() != token)
+                            return false;
+                        header = true;
+                    }
+                    continue;
+                }
+                if (automatic)
+                {
+                    for (auto& access : gep->uses())
+                    {
+                        auto* cast = dyn_cast<AddrSpaceCastInst>(access.getUser());
+                        if (cast ? !isLocalByref(cast, shadow) :
+                            !localAccess(access, count * 8 - static_cast<unsigned>(offset), true))
+                            return false;
+                    }
+                }
+            }
+            else if (!count)
+            {
+                auto* store = dyn_cast<StoreInst>(use.getUser());
+                if (!store || store->getPointerOperand() != shadow || store->getValueOperand() != token)
+                    return false;
+                header = true;
+                continue;
+            }
+            else if (!localAccess(use, count * 8, automatic))
+                return false;
+            local.push_back(&use);
+        }
+        return header;
+    }
+
     void prepare(Function& f)
     {
-        auto found = requested.find(f.getName().str());
-        if (found == requested.end())
-            return;
+        unsigned count;
+        if (automatic)
+        {
+            if (!candidate(&f, count))
+                return;
+        }
+        else
+        {
+            auto found = requested.find(f.getName().str());
+            if (found == requested.end())
+                return;
+            count = found->second;
+        }
         auto& m = *f.getParent();
         auto* unwind = m.getNamedGlobal(("__unwind_info_" + f.getName()).str());
-        if (!unwind || f.arg_empty() || f.hasPersonalityFn() || !f.getArg(0)->getType()->isPointerTy())
+        SmallVector<Use*, 16> local;
+        if (!unwind || f.arg_empty() || f.hasPersonalityFn() || !f.getArg(0)->getType()->isPointerTy() ||
+            !exclusiveToken(f, unwind) || (automatic && !noEscapingCasts(f)) || !analyze(f, unwind, count, local))
+        {
+            if (automatic)
+                return;
             fail("unsupported physical frame: " + f.getName());
-        unsigned count = found->second;
+        }
+        ++selected;
         auto* shadow = f.getArg(0);
         IRBuilder<> entry(&*f.getEntryBlock().getFirstInsertionPt());
         auto* type = ArrayType::get(entry.getPtrTy(1), count);
@@ -50,64 +280,6 @@ struct PhysicalLocals
         frame->setAlignment(Align(8));
         if (count)
             homes[&f] = frame;
-        bool header = false;
-
-        // Only move the local data, preserving the unwind token and the
-        // outgoing shadow argument for callers that still use the old ABI.
-        SmallVector<Use*, 16> local;
-        for (auto& use : shadow->uses())
-        {
-            auto* user = use.getUser();
-            if (auto* gep = dyn_cast<GetElementPtrInst>(user))
-            {
-                APInt delta(64, 0);
-                if (!gep->accumulateConstantOffset(m.getDataLayout(), delta) ||
-                    delta.isNegative() || delta.getZExtValue() % 8)
-                    fail("ambiguous frame offset in " + f.getName());
-                if (delta.getZExtValue() == count * 8)
-                {
-                    for (auto* access : gep->users())
-                    {
-                        auto* store = dyn_cast<StoreInst>(access);
-                        if (!store || store->getPointerOperand() != gep ||
-                            store->getValueOperand() != ConstantExpr::getPtrToInt(unwind, entry.getInt64Ty()))
-                            fail("wrong unwind slot in " + f.getName());
-                        header = true;
-                    }
-                    continue;
-                }
-                if (delta.getZExtValue() > count * 8)
-                    continue;
-            }
-            else if (!count)
-            {
-                auto* store = dyn_cast<StoreInst>(user);
-                if (!store || store->getPointerOperand() != shadow ||
-                    store->getValueOperand() != ConstantExpr::getPtrToInt(unwind, entry.getInt64Ty()))
-                    fail("unexpected local in forwarding frame " + f.getName());
-                header = true;
-                continue;
-            }
-            else if (auto* cb = dyn_cast<CallInst>(user))
-            {
-                if (auto* zero = dyn_cast<MemSetInst>(cb))
-                {
-                    auto* len = dyn_cast<ConstantInt>(zero->getLength());
-                    if (!len || len->getZExtValue() > count * 8)
-                        fail("oversized frame init in " + f.getName());
-                }
-                else if (!cb->isArgOperand(&use) || (cb->getArgOperandNo(&use) != 1 &&
-                         (cb->getArgOperandNo(&use) != 3 || !cb->getCalledFunction() ||
-                          !requested.count(cb->getCalledFunction()->getName().str()))) ||
-                         !cb->getCalledFunction() || !cb->getType()->isVoidTy())
-                    fail("unsupported shadow argument in " + f.getName());
-            }
-            else if (!isa<LoadInst>(user) && !(isa<StoreInst>(user) && use.getOperandNo() == 1))
-                fail("unsupported frame use in " + f.getName());
-            local.push_back(&use);
-        }
-        if (!header)
-            fail("missing unwind slot in " + f.getName());
         for (auto* use : local)
             use->set(frame);
         for (Instruction& i : instructions(f))
@@ -170,23 +342,26 @@ struct PhysicalLocals
         }
     }
 
-    bool isLocalByref(CastInst* cast) const
+    bool isLocalByref(CastInst* cast, Value* block = nullptr) const
     {
         if (!isa<AddrSpaceCastInst>(cast) || !cast->hasOneUse())
             return false;
-        auto found = homes.find(cast->getFunction());
-        if (found == homes.end())
+        if (!block)
+            block = homes.lookup(cast->getFunction());
+        if (!block)
             return false;
+        unsigned words;
         // A managed byref to a known fixed stack slot needs no moving
         // heap base. The contents of the slot have their own GCInfo pair.
         auto* gep = dyn_cast<GetElementPtrInst>(cast->getOperand(0));
-        if (!gep || gep->getPointerOperand() != found->second)
+        if (!gep || gep->getPointerOperand() != block)
             return false;
         for (auto& use : cast->uses())
         {
             auto* call = dyn_cast<CallInst>(use.getUser());
             if (!call || cast->getNextNode() != call || !call->isArgOperand(&use) ||
-                !call->getCalledFunction() || !requested.count(call->getCalledFunction()->getName().str()) ||
+                !call->getCalledFunction() || (automatic ? !candidate(call->getCalledFunction(), words) :
+                 !requested.count(call->getCalledFunction()->getName().str())) ||
                 !call->getAttributes().hasParamAttr(call->getArgOperandNo(&use), "dotnet.byref"))
                 return false;
         }
