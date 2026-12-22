@@ -46,14 +46,16 @@ struct Image
             if (name == ".pdata" || name == ".text" || name == ".xdata" ||
                 name == ".llvm_stackmaps" || name == ".llvm_st" || name == ".llvgc" ||
                 name == ".llvmbg" || name == ".llvmpc" || name == ".llvmpi" ||
-                name == ".llvmpp" || name == ".llvmps" || (pe && name == ".llvmpf"))
+                name == ".llvmpp" || name == ".llvmps" || name == ".llvmpv" ||
+                name == ".llvmpq" || name == ".llvmpn" || (pe && name == ".llvmpf"))
             {
                 if (!sections.emplace(name.str(), section).second)
                     fail("multiple sections not supported: " + name);
             }
         }
         if (!pe && !sections.count(".llvm_stackmaps") && !sections.count(".llvmpc") &&
-            !sections.count(".llvmpi") && !sections.count(".llvmpp") && !sections.count(".llvmps"))
+            !sections.count(".llvmpi") && !sections.count(".llvmpp") && !sections.count(".llvmps") &&
+            !sections.count(".llvmpv") && !sections.count(".llvmpq") && !sections.count(".llvmpn"))
             return;
         Bytes pdata = bytes(".pdata");
         if (pe)
@@ -437,7 +439,9 @@ struct Audit
         uint32_t target = 0;
     };
     PinnedTable allocators{".llvmpc", nullptr}, pinvoke{".llvmpi", "RhpPInvoke"},
-                polls{".llvmpp", "RhpGcPoll"}, stress{".llvmps", "RhpGcStressOnce"};
+                polls{".llvmpp", "RhpGcPoll"}, stress{".llvmps", "RhpGcStressOnce"},
+                frameStress{".llvmpv", "RhpGcStressFrame"}, framePoll{".llvmpq", "RhpGcPollFrame"},
+                frameNative{".llvmpn", "RhpPInvokeFrame"};
     std::set<uint64_t> transitions;
     struct Boundary { uint64_t method; uint32_t size, home, count; bool entry; };
     std::map<uint64_t, Boundary> linkedBoundaries;
@@ -453,7 +457,7 @@ struct Audit
 
     void verifyLocals(Image& pe)
     {
-        for (auto* t : {&allocators, &pinvoke, &polls, &stress})
+        for (auto* t : {&allocators, &pinvoke, &polls, &stress, &frameStress, &framePoll, &frameNative})
             if (t->cursor != (pe.sections.count(t->section) ? pe.bytes(t->section).data.size() : 0))
                 fail(Twine("incomplete pinned PC table: ") + t->section);
         if (boundaryCursor != (pe.sections.count(".llvmbg") ? pe.bytes(".llvmbg").data.size() : 0))
@@ -600,7 +604,7 @@ struct Audit
         GcInfoBuilder compact;
         bool indexed = pe && pe->sections.count(".llvgc");
         Image obj(object, false);
-        for (auto* t : {&allocators, &pinvoke, &polls, &stress})
+        for (auto* t : {&allocators, &pinvoke, &polls, &stress, &frameStress, &framePoll, &frameNative})
             verifyPinned(obj, pe, pack, *t);
         std::map<uint32_t, size_t> boundaries;
         Bytes bound{};

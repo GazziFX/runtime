@@ -136,13 +136,23 @@ struct ee_alloc_context
 #define LLVM_WIN64_GC_ANCHORS
 struct LlvmGcAnchor
 {
-    enum Kind : unsigned { None, Poll, Native, Allocation, Stress };
+    enum Kind : uint8_t { None, Poll, Native, Allocation, Stress };
     void* top;
     uintptr_t* slot;
     uintptr_t pc;
     Kind kind;
     bool qcall;
+#ifdef LLVM_NATIVE_FRAMES
+    // Keep the 32-byte layout used by shared GC and EH objects. This is
+    // a byte displacement in the current Win64 activation, never a cursor.
+    uint32_t stressOffset;
+    uintptr_t* StressToken() const
+    {
+        return stressOffset ? reinterpret_cast<uintptr_t*>(uintptr_t(top) + stressOffset) : nullptr;
+    }
+#endif
 };
+static_assert(sizeof(LlvmGcAnchor) == 32);
 struct LlvmSuspendedScan;
 void LlvmPrepareSuspended(unsigned mode);
 void LlvmFinishSuspended();
@@ -444,6 +454,14 @@ public:
         m_llvmAnchor = {top, ret, *ret, kind, qcall};
     }
     void ClearLlvmAnchor() { m_llvmAnchor.kind = LlvmGcAnchor::None; }
+#ifdef LLVM_NATIVE_FRAMES
+    void PublishLlvmStressAnchor(void* top, void* slot, LlvmGcAnchor::Kind kind, uintptr_t* token)
+    {
+        PublishLlvmAnchor(top, slot, kind);
+        auto delta = uintptr_t(token) - uintptr_t(top);
+        m_llvmAnchor.stressOffset = delta <= UINT32_MAX ? static_cast<uint32_t>(delta) : 0;
+    }
+#endif
     const LlvmGcAnchor& GetLlvmAnchor() const { return m_llvmAnchor; }
     LlvmSuspendedScan*& LlvmScan() { return m_llvmScan; }
 #endif

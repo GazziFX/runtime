@@ -1,6 +1,74 @@
 // Licensed to the .NET Foundation under one or more agreements.
 // The .NET Foundation licenses this file to you under the MIT license.
 
+// Methods outside RS4GC can have a moving RSP (localloc, realignment),
+// a reverse entry or a musttail edge. In an instrumented method, GC may
+// also be initiated by another thread during a poll or a P/Invoke.
+static void instrumentFrameStress(Function& f, Value* token)
+{
+    if (f.hasGC() || f.hasFnAttribute("dotnet.pinned-stress"))
+        return;
+    auto& m = *f.getParent();
+    auto* layout = m.getNamedGlobal(("__unwind_info_" + f.getName()).str());
+    if (!layout)
+        return;
+    SmallVector<CallBase*, 8> calls;
+    unsigned stress = 0, polls = 0, native = 0;
+    for (auto& i : instructions(f))
+        if (auto* cb = dyn_cast<CallBase>(&i))
+            // The edge already uses v4, but the declaration may still have the
+            // previous signature until the remainder of this pass runs.
+            if (auto* callee = dyn_cast<Function>(cb->getCalledOperand()))
+            {
+                auto n = callee->getName();
+                if (n == "RhpGcStressOnce") ++stress;
+                else if (n == "RhpGcPoll") ++polls;
+                else if (n == "RhpPInvoke") ++native;
+                else continue;
+                calls.push_back(cb);
+            }
+    if (!stress)
+        return;
+    for (auto* cb : calls)
+    {
+        auto name = cb->getCalledOperand()->getName();
+        bool isStress = name == "RhpGcStressOnce";
+        if (cb->arg_size() != (isStress ? 2 : 0) || cb->isMustTailCall() || isa<CallBrInst>(cb))
+            fail("unsupported stress call in " + f.getName());
+        IRBuilder<> b(cb);
+        SmallVector<Value*, 4> args(cb->args());
+        args.push_back(token);
+        args.push_back(layout);
+        SmallVector<Type*, 4> types;
+        for (auto* arg : args)
+            types.push_back(arg->getType());
+        auto* ty = FunctionType::get(cb->getType(), types, false);
+        auto target = m.getOrInsertFunction(isStress ? "RhpGcStressFrame" :
+            name == "RhpGcPoll" ? "RhpGcPollFrame" : "RhpPInvokeFrame", ty);
+        SmallVector<OperandBundleDef, 2> bundles;
+        cb->getOperandBundlesAsDefs(bundles);
+        CallBase* next;
+        if (auto* iv = dyn_cast<InvokeInst>(cb))
+            next = b.CreateInvoke(target, iv->getNormalDest(), iv->getUnwindDest(), args, bundles);
+        else
+        {
+            auto* c = b.CreateCall(target, args, bundles);
+            c->setTailCallKind(CallInst::TCK_NoTail);
+            next = c;
+        }
+        next->setCallingConv(cb->getCallingConv());
+        next->setDebugLoc(cb->getDebugLoc());
+        next->takeName(cb);
+        cb->replaceAllUsesWith(next);
+        cb->eraseFromParent();
+    }
+    PhysicalLocals::reserveCalls(f, stress, ".llvmpv", "dotnet.frame-stress");
+    if (polls)
+        PhysicalLocals::reserveCalls(f, polls, ".llvmpq", "dotnet.frame-poll");
+    if (native)
+        PhysicalLocals::reserveCalls(f, native, ".llvmpn", "dotnet.frame-pinvoke");
+}
+
 // Win64 v4. LSSA supplies the local layout, not a separate stack. All
 // references to an addressable method (including data and aliases) retain
 // its original symbol. Only managed edges lose argument zero. An unmanaged
@@ -123,6 +191,7 @@ static void nativeFrames(Module& m, PhysicalLocals& locals)
                 b.CreateStore(token, at(bytes), true);
                 b.CreateStore(ret, at(bytes + 8), true);
                 b.CreateStore(cookie, at(bytes + 16), true);
+                instrumentFrameStress(*f, token);
             }
             if (callback)
             {

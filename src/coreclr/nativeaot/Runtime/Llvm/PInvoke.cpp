@@ -263,6 +263,20 @@ FCIMPL0(void, RhpPInvoke)
 }
 FCIMPLEND
 
+#ifdef LLVM_NATIVE_FRAMES
+// The return slot from this helper is reused by the native call. Publish
+// the PC and the managed frame's marker before enabling preemption.
+FCIMPL2(void, RhpPInvokeFrame, uintptr_t* token, void* expected)
+{
+    auto* slot = static_cast<uintptr_t*>(_AddressOfReturnAddress());
+    auto* thread = ThreadStore::RawGetCurrentThread();
+    thread->PublishLlvmStressAnchor(slot + 1, slot, LlvmGcAnchor::Native,
+                                   token && *token == uintptr_t(expected) ? token : nullptr);
+    thread->InlinePInvoke(reinterpret_cast<PInvokeTransitionFrame*>(slot + 1));
+}
+FCIMPLEND
+#endif
+
 FCIMPL0(void, RhpPInvokeReturn)
 {
 #ifdef LLVM_NATIVE_FRAMES

@@ -389,6 +389,22 @@ FCIMPLEND
 
 EXTERN_C void FASTCALL RhpGcPoll2(PInvokeTransitionFrame* pFrame);
 
+#ifdef LLVM_NATIVE_FRAMES
+FCIMPL2(NOINLINE void, RhpGcPollFrame, uintptr_t* token, void* expected)
+{
+    if (ThreadStore::IsTrapThreadsRequested())
+    {
+        auto* slot = static_cast<uintptr_t*>(_AddressOfReturnAddress());
+        auto* thread = ThreadStore::RawGetCurrentThread();
+        thread->PublishLlvmStressAnchor(slot + 1, slot, LlvmGcAnchor::Poll,
+                                       token && *token == uintptr_t(expected) ? token : nullptr);
+        RhpGcPoll2(reinterpret_cast<PInvokeTransitionFrame*>(slot + 1));
+        thread->ClearLlvmAnchor();
+    }
+}
+FCIMPLEND
+#endif
+
 #ifdef FEATURE_LLVM_OUTLINE_GCPOLL
 FCIMPL0(NOINLINE void, RhpGcPoll)
 #else

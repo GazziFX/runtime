@@ -544,7 +544,8 @@ int main(int argc, char** argv)
                << " locals=" << audit.localPairs << " vectors=" << audit.vectors << " invoke=" << audit.invokes << " eh-pairs=" << audit.exceptional
                << " boundaries=" << audit.boundaryCursor / 32 << " pinned-sites=" << audit.allocators.sites
                << " transition-sites=" << audit.pinvoke.sites << " poll-sites=" << audit.polls.sites
-               << " stress-sites=" << audit.stress.sites << "\n";
+               << " stress-sites=" << audit.stress.sites << " frame-stress-sites=" << audit.frameStress.sites
+               << " frame-poll-sites=" << audit.framePoll.sites << " frame-native-sites=" << audit.frameNative.sites << "\n";
         return 0;
     }
     if (argc >= 6 && StringRef(argv[2]) == "-o" && StringRef(argv[4]) == "--clang")

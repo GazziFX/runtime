@@ -40,7 +40,13 @@ static bool IsGcStressSiteClaimed(uint8_t* pFlag)
 #endif
 }
 
+#ifdef LLVM_NATIVE_FRAMES
+// Capture the return slot in the entry itself. The common path need not be
+// inlined and cannot mistake its own return address for a managed PC.
+static void* StressAt(void* obj, uint8_t* pFlag, void* caller, uintptr_t* token)
+#else
 FCIMPL2(void*, RhpGcStressOnce, void* obj, uint8_t* pFlag)
+#endif
 {
     if (IsGcStressSiteClaimed(pFlag))
     {
@@ -74,9 +80,9 @@ FCIMPL2(void*, RhpGcStressOnce, void* obj, uint8_t* pFlag)
         if (isCooperative)
         {
 #ifdef LLVM_NATIVE_FRAMES
-            void* pShadowStack = reinterpret_cast<uintptr_t*>(_AddressOfReturnAddress()) + 1;
-#endif
-#ifdef LLVM_WIN64_GC_ANCHORS
+            void* pShadowStack = static_cast<uintptr_t*>(caller) + 1;
+            pThread->PublishLlvmStressAnchor(pShadowStack, caller, LlvmGcAnchor::Stress, token);
+#elif defined(LLVM_WIN64_GC_ANCHORS)
             pThread->PublishLlvmAnchor(pShadowStack, _AddressOfReturnAddress(), LlvmGcAnchor::Stress);
 #endif
             pThread->SetDeferredTransitionFrame((PInvokeTransitionFrame*)pShadowStack);
@@ -109,6 +115,24 @@ FCIMPL2(void*, RhpGcStressOnce, void* obj, uint8_t* pFlag)
     PalSetLastError(lastErrorOnEntry);
     return obj;
 }
+#ifdef LLVM_NATIVE_FRAMES
+FCIMPL2(void*, RhpGcStressOnce, void* obj, uint8_t* pFlag)
+{
+    // A tail jump would remove the PE unwind entry used by the verifier.
+    void* volatile result = StressAt(obj, pFlag, _AddressOfReturnAddress(), nullptr);
+    return result;
+}
+FCIMPLEND
+
+FCIMPL4(void*, RhpGcStressFrame, void* obj, uint8_t* pFlag, uintptr_t* token, void* expected)
+{
+    // expected is a relocation emitted by the compiler, never a stack value.
+    // A missing/uninitialized layout must take the original safe path.
+    void* volatile result = StressAt(obj, pFlag, _AddressOfReturnAddress(),
+                                     token && *token == uintptr_t(expected) ? token : nullptr);
+    return result;
+}
+#endif
 FCIMPLEND
 
 FCIMPL_NO_SS(Object*, RhpCheckObj, Object* obj)
