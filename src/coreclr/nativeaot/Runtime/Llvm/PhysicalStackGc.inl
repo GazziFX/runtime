@@ -5,6 +5,7 @@
 // Included in thread.cpp after ShadowStackGc.inl. Never allocate, log, take a
 // lock or call an OS unwinder in the root callback.
 #include <cstdio>
+#include "CompactGcInfo.h"
 
 extern "C" IMAGE_DOS_HEADER __ImageBase;
 
@@ -34,7 +35,7 @@ namespace
             auto* section = IMAGE_FIRST_SECTION(nt);
             for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++section)
             {
-                if (memcmp(section->Name, name, 8) != 0)
+                if (strncmp(reinterpret_cast<const char*>(section->Name), name, sizeof(section->Name)) != 0)
                     continue;
                 size_t limit = nt->OptionalHeader.SizeOfImage;
                 if (section->VirtualAddress < limit && section->Misc.VirtualSize <= limit - section->VirtualAddress)
@@ -52,6 +53,7 @@ namespace
     struct PhysicalMaps
     {
         MapBytes maps, approved;
+        bool indexed = false;
 
         bool IsApproved(uintptr_t method) const
         {
@@ -69,6 +71,7 @@ namespace
             size_t frameSize;
             size_t locations;
             unsigned count;
+            LlvmGcInfo::Record record;
         };
 
         // Consecutive v3 tables emitted by ilc-statepoints, in link order.
@@ -76,6 +79,17 @@ namespace
         // supported. Stop at a gap to avoid guessing the caller PC.
         bool Lookup(uintptr_t pc, Site& site) const
         {
+            if (indexed)
+            {
+                uintptr_t base = reinterpret_cast<uintptr_t>(&__ImageBase);
+                if (pc - base > UINT32_MAX ||
+                    !LlvmGcInfo::Lookup(maps.data, maps.size, static_cast<uint32_t>(pc - base), site.record))
+                    return false;
+                site.method = base + site.record.method;
+                site.frameSize = site.record.frameSize;
+                site.count = site.record.pairs * 2;
+                return true;
+            }
             size_t cursor = 0;
             while (maps.Contains(cursor, 16))
             {
@@ -111,7 +125,7 @@ namespace
                         {
                             if (maps.Read<uint32_t>(pos + 32) != 0)
                                 return false;
-                            site = {start, size, pos + 36, n - 3};
+                            site = {start, size, pos + 36, n - 3, {}};
                             return true;
                         }
                         pos = next + 8;
@@ -158,10 +172,13 @@ namespace
         bool enableMoves = false;
         PTR_OBJECTREF anchor = nullptr;
 
-        bool Walk(Thread* thread, uintptr_t* ret, bool allow)
+        NOINLINE bool Walk(Thread* thread, uintptr_t* ret, bool allow)
         {
             PhysicalMaps tables;
-            tables.maps.Find(".llvm_st");
+            tables.maps.Find(".llvgc");
+            tables.indexed = tables.maps.data != nullptr;
+            if (!tables.indexed)
+                tables.maps.Find(".llvm_st");
             tables.approved.Find(".llvmmv");
             void* low;
             void* high;
@@ -176,14 +193,26 @@ namespace
                     size_t(reinterpret_cast<uint8_t*>(high) - rsp) <= site.frameSize)
                     return false;
                 unsigned first = rootCount;
+                uint32_t derived = 0;
                 for (unsigned j = 0; j < site.count; ++j)
                 {
-                    size_t loc = site.locations + j * 12;
-                    uint32_t offset = tables.maps.Read<uint32_t>(loc + 8);
-                    if (tables.maps.Read<uint8_t>(loc) != 3 || tables.maps.Read<uint16_t>(loc+2) != 8 ||
-                        tables.maps.Read<uint16_t>(loc+4) != 7 || offset < 32 || (offset & 7) ||
-                        offset > site.frameSize - 8)
-                        return false;
+                    uint32_t offset;
+                    if (tables.indexed)
+                    {
+                        if (j & 1)
+                            offset = derived;
+                        else if (!site.record.Pair(offset, derived))
+                            return false;
+                    }
+                    else
+                    {
+                        size_t loc = site.locations + j * 12;
+                        offset = tables.maps.Read<uint32_t>(loc + 8);
+                        if (tables.maps.Read<uint8_t>(loc) != 3 || tables.maps.Read<uint16_t>(loc+2) != 8 ||
+                            tables.maps.Read<uint16_t>(loc+4) != 7 || offset < 32 || (offset & 7) ||
+                            offset > site.frameSize - 8)
+                            return false;
+                    }
                     auto slot = reinterpret_cast<PTR_OBJECTREF>(rsp + offset);
                     unsigned i = first;
                     while (i < rootCount && roots[i].slot != slot)
@@ -384,11 +413,31 @@ namespace
 NOINLINE void LlvmCollectWithMaps(Thread* thread, uintptr_t* ret, unsigned generation,
                                   unsigned mode, UInt32_BOOL lowMemory, bool move)
 {
+    uint64_t benchmark = 0;
+    RhConfig::Environment::TryGetIntegerValue("LlvmGcWalkBenchmark", &benchmark);
+    LARGE_INTEGER start{}, stop{}, frequency{};
+    constexpr unsigned Repeats = 32;
     PhysicalScan scan;
     scan.anchor = (PTR_OBJECTREF)thread->GetShadowStackTop(thread->GetCurrentTransitionFrame_Llvm());
     thread->DeferTransitionFrame();
     thread->DisablePreemptiveMode();
     bool ready = !t_physicalScan && scan.Walk(thread, ret, move);
+    // Optional warm walks of the exact same suspended caller chain. Only
+    // collect slot addresses here. Promotion and relocation still run once.
+    if (ready && benchmark == 1 && QueryPerformanceFrequency(&frequency))
+    {
+        QueryPerformanceCounter(&start);
+        for (unsigned i = 0; i < Repeats; ++i)
+        {
+            scan.frameCount = scan.rootCount = scan.fallback = 0;
+            if (!scan.Walk(thread, ret, move))
+            {
+                ready = false;
+                break;
+            }
+        }
+        QueryPerformanceCounter(&stop);
+    }
     if (!ready)
         ++scan.fallback;
     if (ready)
@@ -397,6 +446,10 @@ NOINLINE void LlvmCollectWithMaps(Thread* thread, uintptr_t* ret, unsigned gener
     if (ready)
         t_physicalScan = nullptr;
     thread->EnablePreemptiveMode();
+
+    if (ready && frequency.QuadPart > 0)
+        fprintf(stderr, "LLVMWALK frames=%u slots=%u count=%u ticks=%lld frequency=%lld\n",
+                scan.frameCount, scan.rootCount, Repeats, stop.QuadPart - start.QuadPart, frequency.QuadPart);
 
     fprintf(stderr, "LLVMGC mode=%u frames=%u paired=%u physical=%u shadow=%u matched=%u shadowOnly=%u "
                     "promotions=%u relocations=%u reported=%u mirrors=%u moved=%u copied=%u "

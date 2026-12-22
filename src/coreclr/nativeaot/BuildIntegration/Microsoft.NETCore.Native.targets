@@ -238,6 +238,7 @@ The .NET Foundation licenses this file to you under the MIT license.
          inline and optimize across them. clang writes bitcode objects, and the linker of LLVM generates the code. It is on by
          default for optimized Windows x64 applications, whose linker comes with clang. A static library has no link step. -->
     <!-- Experimental physical frame maps are produced after the final IR optimizations. -->
+    <LlvmRewriteStatepoints Condition="'$(LlvmCompactGcInfo)' == 'true' and '$(LlvmRewriteStatepoints)' == ''">true</LlvmRewriteStatepoints>
     <LlvmNativeGcMaps Condition="'$(LlvmRewriteStatepoints)' == 'true' and '$(LlvmNativeGcMaps)' == ''">true</LlvmNativeGcMaps>
     <IlcLlvmLto Condition="'$(LlvmRewriteStatepoints)' != 'true' and '$(IlcLlvmLto)' == '' and '$(_targetOS)' == 'win' and '$(_targetArchitecture)' == 'x64' and '$(Optimize)' == 'true' and '$(NativeLib)' != 'Static' and Exists('$(IlcLlvmLldLink)')">thin</IlcLlvmLto>
     <_IlcNativeLlvmLto Condition="'$(IlcLlvmLto)' != '' and '$(NativeLib)' != 'Static'">true</_IlcNativeLlvmLto>
@@ -275,6 +276,8 @@ The .NET Foundation licenses this file to you under the MIT license.
 
   <!-- The properties below need to be defined only after we've found the correct runtime package reference -->
   <Target Name="SetupProperties" DependsOnTargets="$(IlcSetupPropertiesDependsOn)">
+    <Error Condition="'$(LlvmCompactGcInfo)' == 'true' and '$(LlvmRewriteStatepoints)' != 'true'"
+        Text="LlvmCompactGcInfo requires LlvmRewriteStatepoints." />
     <Error Condition="'$(LlvmRewriteStatepoints)' == 'true' and
         ('$(_IlcNativeLlvm)' != 'true' or '$(_targetOS)' != 'win' or '$(_targetArchitecture)' != 'x64'
          or ('$(LlvmNativeGcMaps)' != 'true' and '$(LlvmNativeGcMaps)' != '1')
@@ -748,14 +751,23 @@ The .NET Foundation licenses this file to you under the MIT license.
   </Target>
 
   <!-- Also check incremental links. The list preserves the object order in link.rsp. -->
-  <Target Name="_ValidateLlvmStatepoints" AfterTargets="LinkNativeSingle" Condition="'$(LlvmRewriteStatepoints)' == 'true'">
+  <Target Name="_PrepareLlvmStackMaps" BeforeTargets="LinkNativeSingle" Condition="'$(LlvmRewriteStatepoints)' == 'true'">
+    <PropertyGroup>
+      <_MapFormat>$(NativeIntermediateOutputPath)statepoints.format</_MapFormat>
+      <_VerifyMaps>--verify</_VerifyMaps>
+      <_VerifyMaps Condition="'$(LlvmCompactGcInfo)' == 'true'">--verify-gc</_VerifyMaps>
+    </PropertyGroup>
+    <WriteLinesToFile File="$(_MapFormat)" Lines="$(_VerifyMaps)" Overwrite="true" WriteOnlyWhenDifferent="true" />
     <WriteLinesToFile File="$(NativeIntermediateOutputPath)statepoints.list"
         Lines="@(LlvmObjects->'%(NativeObject)|%(Identity).sp')" Overwrite="true" WriteOnlyWhenDifferent="true" />
-    <Exec Command="&quot;$(_StatepointCompiler)&quot; --verify &quot;$(NativeBinary)&quot; &quot;$(NativeIntermediateOutputPath)statepoints.list&quot;" />
+  </Target>
+
+  <Target Name="_ValidateLlvmStatepoints" AfterTargets="LinkNativeSingle" Condition="'$(LlvmRewriteStatepoints)' == 'true'">
+    <Exec Command="&quot;$(_StatepointCompiler)&quot; $(_VerifyMaps) &quot;$(NativeBinary)&quot; &quot;$(NativeIntermediateOutputPath)statepoints.list&quot;" />
   </Target>
 
   <Target Name="LinkNativeSingle" Condition="'$(_targetOS)' != 'browser' and '$(_targetOS)' != 'wasi'"
-      Inputs="$(NativeObject);@(NativeLibrary);@(LlvmObjects->'%(NativeObject)')"
+      Inputs="$(NativeObject);@(NativeLibrary);@(LlvmObjects->'%(NativeObject)');$(_MapFormat)"
       Outputs="$(_LinkNativeOutputs)"
       DependsOnTargets="$(LinkNativeDependsOn);_ComputeLinkNativeOutputs">
 
@@ -777,7 +789,8 @@ The .NET Foundation licenses this file to you under the MIT license.
       <CustomLinkerArg Include="&quot;$(NativeObject)&quot;" Condition="'$(_IlcNativeLlvm)' != 'true'" />
       <!-- NAOT-LLVM: all of the clang-compiled objects, also those of the modules that were up to date. Like the object above,
            before the libraries in "LinkerArg": a Unix linker only takes the archive members that earlier inputs need. -->
-      <CustomLinkerArg Include="@(LlvmObjects->'&quot;%(NativeObject)&quot;')" Condition="'$(_IlcNativeLlvm)' == 'true'" />
+      <CustomLinkerArg Include="@(LlvmObjects->'&quot;%(NativeObject)&quot;')" Condition="'$(_IlcNativeLlvm)' == 'true' and '$(LlvmCompactGcInfo)' != 'true'" />
+      <CustomLinkerArg Include="@(LlvmObjects->'&quot;%(NativeObject).gc.obj&quot;')" Condition="'$(LlvmCompactGcInfo)' == 'true'" />
       <CustomLinkerArg Include="-o &quot;$(NativeBinary)&quot;" Condition="'$(_targetOS)' != 'win'" />
       <CustomLinkerArg Include="/OUT:&quot;$(NativeBinary)&quot;" Condition="'$(_targetOS)' == 'win'" />
       <CustomLinkerArg Include="/IMPLIB:&quot;$(NativeImportLibrary)&quot;" Condition="'$(_targetOS)' == 'win' and '$(NativeLib)' == 'Shared' and '$(NativeImportLibrary)' != ''" />
@@ -832,6 +845,8 @@ The .NET Foundation licenses this file to you under the MIT license.
       CustomWarningRegularExpression="$(IlcCppLinkerCustomWarningRegularExpression)" />
     <Exec Command="&quot;$(CppLibCreator)&quot; @(CustomLibArg, ' ')" Condition="'$(_targetOS)' != 'win' and '$(NativeLib)' == 'Static'" EnvironmentVariables="@(_LinkerEnvironmentVariable)" />
 
+    <Exec Condition="'$(LlvmCompactGcInfo)' == 'true'"
+          Command="&quot;$(_StatepointCompiler)&quot; --pack-gc &quot;$(NativeIntermediateOutputPath)statepoints.list&quot;" />
     <WriteLinesToFile File="$(NativeIntermediateOutputPath)link.rsp" Lines="@(CustomLinkerArg)" Overwrite="true" Encoding="utf-8" Condition="'$(_targetOS)' == 'win' and '$(NativeLib)' != 'Static'" />
     <Exec Command="&quot;$(CppLinker)&quot; @&quot;$(NativeIntermediateOutputPath)link.rsp&quot;"
       Condition="'$(_targetOS)' == 'win' and '$(NativeLib)' != 'Static'"

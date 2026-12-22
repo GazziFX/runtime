@@ -275,10 +275,18 @@ static void compile(int argc, char** argv)
 
 int main(int argc, char** argv)
 {
-    if (argc == 4 && StringRef(argv[1]) == "--verify")
+    bool pack = argc == 3 && StringRef(argv[1]) == "--pack-gc";
+    bool indexed = argc == 4 && StringRef(argv[1]) == "--verify-gc";
+    if (pack || indexed || (argc == 4 && StringRef(argv[1]) == "--verify"))
     {
-        Image image(argv[2], true);
-        auto list = check(errorOrToExpected(MemoryBuffer::getFile(argv[3])));
+        std::unique_ptr<Image> image;
+        if (!pack)
+        {
+            image = std::make_unique<Image>(argv[2], true);
+            if (indexed != !!image->sections.count(".llvgc"))
+                fail("unexpected GC map format");
+        }
+        auto list = check(errorOrToExpected(MemoryBuffer::getFile(argv[argc-1])));
         Audit audit;
         StringRef lines = list->getBuffer();
         while (!lines.empty())
@@ -289,10 +297,15 @@ int main(int argc, char** argv)
             if (line.empty())
                 continue;
             auto [object, rewritten] = line.split('|');
-            audit.verify(object, readSites(rewritten), &image);
+            audit.verify(object, readSites(rewritten), image.get(), pack);
         }
-        if (!audit.sites || !image.rebased.empty() || audit.cursor != image.bytes(".llvm_st").data.size())
+        if (!audit.sites || (image && (!image->rebased.empty() ||
+            audit.cursor != image->bytes(indexed ? ".llvgc" : ".llvm_st").data.size())))
             fail("empty or incomplete linked stack map");
+        if (indexed || pack)
+            outs() << (pack ? "Packed" : "Verified") << " GCInfo raw=" << audit.rawBytes
+                   << " compact=" << audit.cursor << " decoded=" << audit.sites
+                   << " gaps=" << 2*audit.sites << "\n";
         outs() << "Verified Win64 frames=" << audit.functions << " sites=" << audit.sites
                << " pairs=" << audit.pairs << " derived=" << audit.derived << " bytes=" << audit.cursor
                << " invoke=" << audit.invokes << " eh-pairs=" << audit.exceptional << "\n";

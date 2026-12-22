@@ -44,7 +44,7 @@ struct Image
         {
             StringRef name = check(section.getName());
             if (name == ".pdata" || name == ".text" || name == ".xdata" ||
-                name == ".llvm_stackmaps" || name == ".llvm_st")
+                name == ".llvm_stackmaps" || name == ".llvm_st" || name == ".llvgc")
             {
                 if (!sections.emplace(name.str(), section).second)
                     fail("multiple sections not supported: " + name);
@@ -59,8 +59,11 @@ struct Image
             if (!dir || dir->Size != pdata.data.size() ||
                 dir->RelativeVirtualAddress != coff->getCOFFSection(sections.at(".pdata"))->VirtualAddress)
                 fail("PE exception directory does not cover .pdata");
-            uint64_t size = bytes(".llvm_st").data.size();
-            uint64_t start = coff->getCOFFSection(sections.at(".llvm_st"))->VirtualAddress;
+            const char* maps = sections.count(".llvgc") ? ".llvgc" : ".llvm_st";
+            if (sections.count(".llvgc") && sections.count(".llvm_st"))
+                fail("mixed GCInfo and StackMaps");
+            uint64_t size = bytes(maps).data.size();
+            uint64_t start = coff->getCOFFSection(sections.at(maps))->VirtualAddress;
             for (auto r : coff->base_relocs())
             {
                 uint32_t address;
@@ -358,6 +361,8 @@ static Sites expectedSites(Module& m)
     return expected;
 }
 
+#include "GcInfoBuilder.h"
+
 struct Audit
 {
     uint64_t functions = 0, sites = 0, pairs = 0, derived = 0;
@@ -368,13 +373,18 @@ struct Audit
     std::set<uint64_t> clearDeopt;
     uint64_t invokes = 0, exceptional = 0;
     ScopeFixes scopeFixes;
-    void verify(StringRef object, Sites expected, Image* pe)
+    size_t rawBytes = 0;
+    void verify(StringRef object, Sites expected, Image* pe, bool pack = false)
     {
+        GcInfoBuilder compact;
+        bool indexed = pe && pe->sections.count(".llvgc");
         Image obj(object, false);
         if (!obj.sections.count(".llvm_stackmaps"))
         {
             if (!expected.empty())
                 fail("missing .llvm_stackmaps in " + object);
+            if (pack)
+                compact.write(obj, object);
             return;
         }
         Bytes raw = obj.bytes(".llvm_stackmaps");
@@ -382,8 +392,19 @@ struct Audit
         unsigned nr = raw.u32(12);
         if (raw.u32(0) != 3 || raw.u32(8) != 0 || nr != expected.size() || nf > nr)
             fail("invalid stack map header or missing record in " + object);
+        rawBytes += raw.data.size();
         Bytes linked;
-        if (pe)
+        LlvmGcInfo::Table table{};
+        if (indexed)
+        {
+            linked = pe->bytes(".llvgc");
+            linked.need(cursor, LlvmGcInfo::Header);
+            if (!table.Open(reinterpret_cast<const uint8_t*>(linked.data.data() + cursor), linked.data.size() - cursor)
+                || table.sites != nr || table.textSize != obj.bytes(".text").data.size())
+                fail("invalid GCInfo table in " + object);
+            verifyLinkedText(obj, *pe, table.textRva);
+        }
+        else if (pe)
         {
             linked = pe->bytes(".llvm_st");
             linked.need(cursor, raw.data.size());
@@ -416,13 +437,15 @@ struct Audit
             unsigned start = static_cast<unsigned>(check(symbol.getValue()));
             unsigned length = 0;
             uint64_t frameSize = raw.u64(p+8);
+            if (frameSize == UINT64_MAX)
+                fail("variable-size frame requires the shadow stack in " + name);
             if (obj.frame(start, length, false) != frameSize)
                 fail("COFF frame size mismatch in " + name);
             auto scopes = obj.scopes(start, length, false);
             text.need(start, length);
             auto calls = returnPCs(text.data.substr(start, length));
             uint64_t va = 0;
-            if (pe)
+            if (pe && !indexed)
             {
                 if (linked.data.slice(compared, p) != raw.data.slice(compared, p))
                     fail("changed linked record");
@@ -440,6 +463,12 @@ struct Audit
                 }
                 if (addr - start != linkedBase)
                     fail("wrong physical function address in " + name);
+            }
+            if (pe)
+            {
+                if (indexed)
+                    va = pe->coff->getImageBase() + table.textRva + start;
+                uint64_t addr = va - pe->coff->getImageBase();
                 uint32_t linkedLength;
                 if (pe->frame(static_cast<uint32_t>(addr), linkedLength, true) != frameSize ||
                     pe->scopes(static_cast<uint32_t>(addr), length, true) != scopes ||
@@ -490,6 +519,8 @@ struct Audit
                 if (num != 3 + 2*where->second.pairs)
                     fail("relocation pair count mismatch in " + name + " locations=" + Twine(num) +
                          " pairs=" + Twine(where->second.pairs));
+                if (pack || indexed)
+                    compact.records.push_back({start, static_cast<uint32_t>(frameSize), start + pc, {}});
                 RootPairs slots;
                 next += 16;
                 unsigned eh = where->second.exceptional;
@@ -514,9 +545,13 @@ struct Audit
                     bool direct = k < 3 + deopt;
                     if (direct)
                         indirect.insert(section + next);
+                    if (raw.u8(next) == 1)
+                        fail("register root requires a saved register context in " + name);
                     if (raw.u8(next) != (direct ? 2 : 3) || raw.u16(next+2) != 8 || raw.u16(next+4) != 7 ||
                         offset < 32 || (offset % 8) || offset + 8 > frameSize)
                         fail("invalid RSP root slot in " + name);
+                    if (pack || indexed)
+                        compact.records.back().slots.push_back(static_cast<unsigned>(offset));
                     if (k % 2 == 0)
                     {
                         unsigned base = raw.u32(next - 12 + 8);
@@ -538,7 +573,27 @@ struct Audit
         }
         if (!expected.empty() || next != raw.data.size())
             fail("unmatched sites or trailing bytes");
-        if (pe && linked.data.substr(compared) != raw.data.substr(compared))
+        if (pack || indexed)
+        {
+            if (!fixes.empty() || !indirect.empty() || !scopeFixes.exclude.empty())
+                fail("GCInfo needs finalized StackMaps");
+            compact.encode(text.data.size());
+            if (indexed)
+            {
+                compact.compare(linked, table.textRva);
+                compact.put(8, table.textRva);
+                if (table.size != compact.bytes.size() || memcmp(table.data, compact.bytes.data(), table.size))
+                    fail("non-canonical linked GCInfo");
+                cursor += table.size;
+            }
+            else
+            {
+                compact.compare({StringRef(reinterpret_cast<const char*>(compact.bytes.data()), compact.bytes.size())}, 0);
+                compact.write(obj, object);
+                cursor += compact.bytes.size();
+            }
+        }
+        else if (pe && linked.data.substr(compared) != raw.data.substr(compared))
             fail("linked stack map differs from COFF");
     }
 };
