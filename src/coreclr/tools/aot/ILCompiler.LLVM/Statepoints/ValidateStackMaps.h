@@ -44,13 +44,14 @@ struct Image
         {
             StringRef name = check(section.getName());
             if (name == ".pdata" || name == ".text" || name == ".xdata" ||
-                name == ".llvm_stackmaps" || name == ".llvm_st" || name == ".llvgc" || (pe && name == ".llvmpf"))
+                name == ".llvm_stackmaps" || name == ".llvm_st" || name == ".llvgc" ||
+                name == ".llvmbg" || name == ".llvmpc" || (pe && name == ".llvmpf"))
             {
                 if (!sections.emplace(name.str(), section).second)
                     fail("multiple sections not supported: " + name);
             }
         }
-        if (!pe && !sections.count(".llvm_stackmaps"))
+        if (!pe && !sections.count(".llvm_stackmaps") && !sections.count(".llvmpc"))
             return;
         Bytes pdata = bytes(".pdata");
         if (pe)
@@ -332,6 +333,7 @@ struct ExpectedSite
     unsigned homes;
     bool independent;
     bool invoke;
+    bool entry, native;
 };
 
 using Sites = std::map<uint64_t, ExpectedSite>;
@@ -362,9 +364,12 @@ static Sites expectedSites(Module& m)
                 unsigned next = std::distance(sp->gc_live_begin(), sp->gc_live_end());
                 unsigned exceptional = 0, base = 0, homes = 0;
                 auto attr = f.getFnAttribute("dotnet.physical-locals");
-                if (attr.isValid())
+                bool entry = f.hasFnAttribute("dotnet.legacy-entry");
+                if (attr.isValid() || entry)
                 {
-                    if (attr.getValueAsString().getAsInteger(10, homes) || !homes || homes > 32 ||
+                    if (entry)
+                        homes = 1;
+                    if ((!entry && attr.getValueAsString().getAsInteger(10, homes)) || !homes || homes > 32 ||
                         !isa<CallInst>(i) || std::distance(sp->deopt_begin(), sp->deopt_end()) != 2 * homes)
                         fail("invalid local descriptor in " + f.getName());
                     Value* first = sp->deopt_begin()->get();
@@ -402,7 +407,7 @@ static Sites expectedSites(Module& m)
                     fail("odd number of WinEH slots");
                 ExpectedSite item{f.getName().str(), static_cast<unsigned>(pairs.size()), shape(pairs, widths),
                                   exceptional, homes, attr.isValid() || f.hasFnAttribute("dotnet.forwarding-frame"),
-                                  isa<InvokeInst>(i)};
+                                  isa<InvokeInst>(i), entry, f.hasFnAttribute("dotnet.native-body")};
                 if (!expected.emplace(sp->getID(), item).second)
                     fail("duplicate site ID");
             }
@@ -419,6 +424,12 @@ struct Audit
     std::set<uint64_t> pcs;
     size_t cursor = 0;
     std::map<uint64_t, uint32_t> fixes;
+    std::map<uint64_t, uint32_t> boundaryFixes;
+    size_t boundaryCursor = 0;
+    size_t pinnedCursor = 0, pinnedSites = 0;
+    struct Boundary { uint64_t method; uint32_t size, home, count; bool entry; };
+    std::map<uint64_t, Boundary> linkedBoundaries;
+    std::map<uint64_t, uint64_t> nativeTokens;
     std::set<uint64_t> indirect;
     std::set<uint64_t> clearDeopt;
     uint64_t invokes = 0, exceptional = 0, vectors = 0;
@@ -430,6 +441,10 @@ struct Audit
 
     void verifyLocals(Image& pe)
     {
+        if (pinnedCursor != (pe.sections.count(".llvmpc") ? pe.bytes(".llvmpc").data.size() : 0))
+            fail("incomplete allocation PC table");
+        if (boundaryCursor != (pe.sections.count(".llvmbg") ? pe.bytes(".llvmbg").data.size() : 0))
+            fail("incomplete native boundary table");
         if (!pe.sections.count(".llvmpf") && physical.empty())
             return;
         Bytes table = pe.bytes(".llvmpf");
@@ -449,6 +464,9 @@ struct Audit
                 pe.rva(static_cast<uint32_t>(version), 1).u8(0) != 1)
                 fail("invalid physical frame descriptor");
             unsigned count = method->second;
+            auto native = nativeTokens.find(method->first);
+            if (native != nativeTokens.end() && native->second != table.u64(p + 8))
+                fail("incorrect native boundary token");
             auto info = pe.rva(static_cast<uint32_t>(token), 1 + (count + 8) / 8);
             if ((info.u8(0) & 63) != count + 1)
                 fail("unexpected physical frame size");
@@ -474,11 +492,103 @@ struct Audit
             fail("missing physical frame relocation");
     }
 
+    void verifyPinned(Image& obj, Image* pe, bool pack)
+    {
+        if (!obj.sections.count(".llvmpc"))
+            return;
+        auto table = obj.bytes(".llvmpc");
+        auto text = obj.bytes(".text");
+        std::map<uint32_t, SmallVector<unsigned, 4>> calls;
+        for (auto r : obj.sections.at(".text").relocations())
+        {
+            if (r.getType() != COFF::IMAGE_REL_AMD64_REL32 ||
+                !PhysicalLocals::allocationHelper(check(r.getSymbol()->getName())))
+                continue;
+            auto offset = static_cast<uint32_t>(r.getOffset());
+            if (!offset || text.u8(offset - 1) != 0xe8)
+                continue;
+            auto fn = obj.ranges.upper_bound(offset);
+            if (fn != obj.ranges.begin())
+            {
+                --fn;
+                if (offset + 4 < fn->second.first)
+                    calls[fn->first].push_back(offset + 4 - fn->first);
+            }
+        }
+        std::map<uint32_t, SmallVector<size_t, 4>> rows;
+        std::set<size_t> seen;
+        for (auto r : obj.sections.at(".llvmpc").relocations())
+        {
+            auto p = r.getOffset();
+            if (p % 16 || r.getType() != COFF::IMAGE_REL_AMD64_ADDR64 || !seen.insert(p).second)
+                fail("invalid allocation record relocation");
+            auto start = check(r.getSymbol()->getValue()) + table.u64(p);
+            if (start > UINT32_MAX)
+                fail("allocation record overflow");
+            rows[static_cast<uint32_t>(start)].push_back(p);
+        }
+        if (seen.size() * 16 != table.data.size())
+            fail("invalid allocation record count");
+        for (auto& [start, positions] : rows)
+        {
+            auto& pcs = calls[start];
+            if (pcs.size() > positions.size())
+                fail("unexpected allocation call duplication");
+            unsigned length = 0;
+            auto frame = pcs.empty() ? 0 : obj.frame(start, length, false);
+            auto decoded = returnPCs(text.data.substr(start, length));
+            for (size_t j = 0; j < positions.size(); ++j)
+            {
+                auto p = positions[j];
+                unsigned pc = j < pcs.size() ? pcs[j] : 0;
+                unsigned size = pc ? frame : 0;
+                if (pc && (!decoded.count(pc) || decoded.at(pc) + 5 != pc))
+                    fail("unconfirmed allocation instruction");
+                pinnedSites += pc != 0;
+                if (!pack && !pe)
+                {
+                    uint64_t offset = table.data.data() - obj.buffer->getBufferStart() + p;
+                    boundaryFixes[offset + 8] = pc;
+                    boundaryFixes[offset + 12] = size;
+                }
+                else if (table.u32(p + 8) != pc || table.u32(p + 12) != size)
+                    fail("inconsistent allocation PC in COFF");
+                if (pe && pc)
+                {
+                    auto data = pe->bytes(".llvmpc");
+                    size_t where = pinnedCursor + p;
+                    uint64_t rva = data.u64(where) - pe->coff->getImageBase();
+                    uint32_t linkedLength;
+                    if (rva > UINT32_MAX || data.u32(where + 8) != pc || data.u32(where + 12) != size ||
+                        pe->frame(static_cast<uint32_t>(rva), linkedLength, true) != size ||
+                        linkedLength != length || returnPCs(pe->rva(static_cast<uint32_t>(rva), length).data) != decoded)
+                        fail("invalid linked allocation PC");
+                }
+            }
+        }
+        if (pe)
+            pinnedCursor += table.data.size();
+    }
+
     void verify(StringRef object, Sites expected, Image* pe, bool pack = false)
     {
         GcInfoBuilder compact;
         bool indexed = pe && pe->sections.count(".llvgc");
         Image obj(object, false);
+        verifyPinned(obj, pe, pack);
+        std::map<uint32_t, size_t> boundaries;
+        Bytes bound{};
+        if (obj.sections.count(".llvmbg"))
+        {
+            bound = obj.bytes(".llvmbg");
+            for (size_t pos = 0; pos < bound.data.size(); pos += 32)
+            {
+                bound.need(pos, 32);
+                if (!pe && !pack && !bound.u32(pos + 20) &&
+                    !boundaries.emplace(bound.u32(pos + 16), pos).second)
+                    fail("duplicate native boundary ID");
+            }
+        }
         if (!obj.sections.count(".llvm_stackmaps"))
         {
             if (!expected.empty())
@@ -581,7 +691,8 @@ struct Audit
             functions++;
             for (uint64_t j = 0; j < count; j++)
             {
-                auto where = expected.find(raw.u64(next));
+                auto id = raw.u64(next);
+                auto where = expected.find(id);
                 if (where == expected.end() || where->second.name != name)
                     fail("incorrect statepoint ID or symbol in " + name);
                 unsigned pc = raw.u32(next+8);
@@ -698,6 +809,25 @@ struct Audit
                         derived += base != offset;
                     }
                 }
+                if (where->second.entry || where->second.native)
+                {
+                    if (id > UINT32_MAX)
+                        fail("native boundary ID overflow");
+                    if (!pe && !pack)
+                    {
+                        auto it = boundaries.find(static_cast<uint32_t>(id));
+                        if (it == boundaries.end())
+                            fail("missing native boundary row");
+                        uint64_t fileOffset = bound.data.data() - obj.buffer->getBufferStart() + it->second;
+                        boundaryFixes[fileOffset + 16] = pc;
+                        boundaryFixes[fileOffset + 20] = static_cast<uint32_t>(frameSize);
+                        boundaryFixes[fileOffset + 24] = homeStart;
+                        boundaries.erase(it);
+                    }
+                    if (pe && !linkedBoundaries.emplace(va + pc, Boundary{va, static_cast<uint32_t>(frameSize),
+                        homeStart, where->second.entry ? 0u : homes, where->second.entry}).second)
+                        fail("duplicate native return address");
+                }
                 for (auto [offset, width] : widths)
                     if (width == 16 && widths.count(offset + 8))
                         fail("overlapping vector root in " + name);
@@ -712,6 +842,33 @@ struct Audit
                 pairs += (num-3)/2;
             }
         }
+        if (!boundaries.empty())
+            fail("unresolved native boundary");
+        if (pe && bound.data.size())
+        {
+            auto linkedRows = pe->bytes(".llvmbg");
+            for (size_t p = 0; p < bound.data.size(); p += 32, boundaryCursor += 32)
+            {
+                auto pos = boundaryCursor;
+                auto method = linkedRows.u64(pos);
+                auto token = linkedRows.u64(pos + 8);
+                auto found = linkedBoundaries.find(method + linkedRows.u32(pos + 16));
+                if (found == linkedBoundaries.end() || found->second.method != method ||
+                    found->second.entry != (token == 0) || found->second.size != linkedRows.u32(pos + 20) ||
+                    found->second.home != linkedRows.u32(pos + 24) || found->second.count != linkedRows.u32(pos + 28) ||
+                    bound.data.substr(p+16,16) != linkedRows.data.substr(pos+16,16))
+                    fail("incorrect linked boundary or frame offset in " + object);
+                if (token)
+                {
+                    auto [it, added] = nativeTokens.emplace(method, token);
+                    if (!added && it->second != token)
+                        fail("inconsistent native boundary tokens");
+                }
+                linkedBoundaries.erase(found);
+            }
+        }
+        if (!linkedBoundaries.empty())
+            fail("missing linked native return address");
         if (!expected.empty() || next != raw.data.size())
             fail("unmatched sites or trailing bytes");
         if (pack || indexed)

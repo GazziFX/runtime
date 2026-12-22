@@ -16,12 +16,6 @@
 
 #include "VirtualUnwind.h"
 
-#if defined(TARGET_WINDOWS) && defined(HOST_AMD64)
-// One-shot handoff, never a GC root or a saved stack top. Each direct call
-// publishes immediately before transfer and the callee snapshots on entry.
-extern "C" { thread_local void* RhpLlvmDirectCursorV2 = nullptr; }
-#endif
-
 #if defined(HOST_X86) && defined(_MSC_VER)
 // The interop thunk helpers in i386/InteropThunksHelpers.asm are fastcall without arguments. Managed code calls
 // them as runtime imports with the C convention; only the decorated names differ.

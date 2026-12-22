@@ -368,6 +368,50 @@ struct PhysicalLocals
         }
     }
 
+    // An opaque conversion precludes relocation. Reserve metadata only
+    // for genuine allocation calls in fixed Win64 frames. The object pass
+    // determines the exact call PCs and validates the final unwind sizes.
+    static bool allocationHelper(StringRef n)
+    {
+        return n == "RhpNewFast" || n == "RhpNewArrayFast" || n == "RhpNewPtrArrayFast" ||
+               n == "RhpNewFinalizable" || n == "RhNewString" || n == "RhAllocateNewObject" ||
+               n == "RhAllocateNewArray";
+    }
+
+    static void mapPinnedAllocator(Function& f)
+    {
+        if (f.arg_empty() || !f.getAttributes().hasParamAttr(0, "dotnet.shadow") ||
+            (f.hasPersonalityFn() && !WinEH::supported(f)))
+            return;
+        unsigned alloc = 0;
+        for (auto& i : instructions(f))
+        {
+            if (auto* a = dyn_cast<AllocaInst>(&i))
+                if (!a->isStaticAlloca() || a->getAlign() > Align(16))
+                    return;
+            if (auto* call = dyn_cast<CallBase>(&i))
+            {
+                if (call->isMustTailCall() || call->isInlineAsm() || isa<CallBrInst>(i))
+                    return;
+                if (auto* callee = call->getCalledFunction())
+                    alloc += allocationHelper(callee->getName());
+            }
+        }
+        if (!alloc)
+            return;
+        auto& m = *f.getParent();
+        auto* zero = ConstantInt::get(Type::getInt32Ty(f.getContext()), 0);
+        auto* row = ConstantStruct::getAnon({&f, zero, zero});
+        auto* type = ArrayType::get(row->getType(), alloc);
+        SmallVector<Constant*, 8> rows(alloc, row);
+        auto* table = new GlobalVariable(m, type, true, GlobalValue::PrivateLinkage,
+                                          ConstantArray::get(type, rows), "pinned.sites");
+        table->setSection(".llvmpc");
+        table->setAlignment(Align(8));
+        appendToCompilerUsed(m, {table});
+        f.addFnAttr("dotnet.pinned-allocator");
+    }
+
     void protectByrefs()
     {
         for (auto [method, block] : homes)

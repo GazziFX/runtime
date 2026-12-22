@@ -184,6 +184,10 @@ namespace
         PTR_OBJECTREF anchor = nullptr;
 
         Thread* target = nullptr;
+        // Only a verified allocation return PC may enter an opaque frame.
+        // Pin that fixed native range as well as its compatibility roots.
+        PTR_OBJECTREF pinnedBegin = nullptr, pinnedEnd = nullptr;
+        bool allocating = false;
 
         NOINLINE bool Walk(Thread* thread, uintptr_t* ret, bool allow, uintptr_t transitionPC = 0)
         {
@@ -217,7 +221,28 @@ namespace
             {
                 PhysicalMaps::Site site;
                 if (!tables.Lookup(*ret, site))
-                    break;
+                {
+                    if (!allocating || frameCount)
+                        break;
+                    struct PinnedCall { uintptr_t method; uint32_t offset, size; };
+                    MapBytes section;
+                    section.Find(".llvmpc");
+                    if (section.size % sizeof(PinnedCall))
+                        return false;
+                    auto* rows = reinterpret_cast<const PinnedCall*>(section.data);
+                    auto* end = rows + section.size / sizeof(PinnedCall);
+                    auto* p = rows;
+                    while (p != end && (!p->offset || p->method + p->offset != *ret))
+                        ++p;
+                    if (p == end || p->size < 40 || (p->size & 15) != 8 || p->offset < 5 ||
+                        reinterpret_cast<uint8_t*>(*ret)[-5] != 0xe8)
+                        break;
+                    site.method = p->method;
+                    site.frameSize = p->size;
+                    site.count = 0;
+                    pinnedBegin = reinterpret_cast<PTR_OBJECTREF>(ret + 1);
+                    pinnedEnd = reinterpret_cast<PTR_OBJECTREF>(uintptr_t(ret + 1) + p->size);
+                }
                 auto* rsp = reinterpret_cast<uint8_t*>(ret + 1);
                 if ((uintptr_t(rsp) & 15) != 0 ||
                     size_t(reinterpret_cast<uint8_t*>(high) - rsp) <= site.frameSize)
@@ -294,6 +319,8 @@ namespace
         void Promote(PTR_OBJECTREF bottom, PTR_OBJECTREF top, ScanFunc* fn, ScanContext* sc)
         {
             ++promotions;
+            if (pinnedBegin)
+                EnumGcRefsInRegionConservatively(pinnedBegin, pinnedEnd, fn, sc);
             bool consistent = true;
             localFrames = localLive = 0;
             seen = distinct = firstMiss = 0;
@@ -549,6 +576,7 @@ namespace
         unsigned mode, skipped, fallback, mismatch, frames, pins, spillPins, qcall;
         unsigned scans[5], relocated[5], reported[5], moved[5];
         unsigned owner, ownerScans, ownerRoots, ownerMoved, foreign, foreignMoved;
+        unsigned ownerRva, ownerWalk, ownerPinned;
     };
     static thread_local SuspensionStats t_stop;
 }
@@ -577,6 +605,8 @@ void LlvmPrepareSuspended(unsigned mode)
         {
             stats.owner = a.kind;
             stats.qcall = a.qcall;
+            auto rva = a.pc - uintptr_t(&__ImageBase);
+            stats.ownerRva = rva <= UINT32_MAX ? static_cast<unsigned>(rva) : 0;
         }
         if (a.top != thread->GetShadowStackTop(thread->GetTransitionFrame()) ||
             !thread->IsWithinStackBounds(a.slot) || (uintptr_t(a.slot) & 7) ||
@@ -603,9 +633,15 @@ void LlvmPrepareSuspended(unsigned mode)
             new(&state->scan) PhysicalScan;
         }
         state->scan.suspended = true;
+        state->scan.allocating = a.kind == LlvmGcAnchor::Allocation;
         state->scan.anchor = (PTR_OBJECTREF)a.top;
         state->active = state->scan.Walk(thread, a.slot, mode == 2, a.kind == LlvmGcAnchor::Native ? a.pc : 0);
         stats.skipped += !state->active;
+        if (thread == owner && state->active)
+        {
+            stats.ownerWalk = state->scan.frameCount;
+            stats.ownerPinned = state->scan.pinnedBegin != nullptr;
+        }
     }
     END_FOREACH_THREAD
 }
@@ -654,13 +690,142 @@ void LlvmReportSuspended()
         return;
     t_stop.mode = 0;
     fprintf(stderr, "LLVMSTOP mode=%u owner=%u foreign=%u foreignMoved=%u skipped=%u fallback=%u mismatch=%u frames=%u pins=%u "
-            "spillPins=%u qcall=%u ownerScans=%u ownerRoots=%u ownerMoved=%u poll=%u pollReloc=%u pollRoots=%u pollMoved=%u "
+            "ownerRva=%u ownerWalk=%u ownerPinned=%u spillPins=%u qcall=%u ownerScans=%u ownerRoots=%u ownerMoved=%u poll=%u pollReloc=%u pollRoots=%u pollMoved=%u "
             "native=%u nativeReloc=%u nativeRoots=%u nativeMoved=%u "
             "alloc=%u allocReloc=%u allocRoots=%u allocMoved=%u stress=%u stressReloc=%u stressRoots=%u stressMoved=%u\n",
             s.mode, s.owner, s.foreign, s.foreignMoved, s.skipped, s.fallback, s.mismatch, s.frames, s.pins,
-            s.spillPins, s.qcall, s.ownerScans, s.ownerRoots, s.ownerMoved, s.scans[1], s.relocated[1], s.reported[1], s.moved[1],
+            s.ownerRva, s.ownerWalk, s.ownerPinned, s.spillPins, s.qcall, s.ownerScans, s.ownerRoots, s.ownerMoved,
+            s.scans[1], s.relocated[1], s.reported[1], s.moved[1],
             s.scans[2], s.relocated[2], s.reported[2], s.moved[2],
             s.scans[3], s.relocated[3], s.reported[3], s.moved[3], s.scans[4], s.relocated[4], s.reported[4], s.moved[4]);
+}
+
+// A mixed program needs a legacy view only while executing an old callee.
+// The transition adapter supplies its real return *slot* (not a guessed
+// address or a TLS cursor). All descriptors are verified against final PCs,
+// frame sizes and alloca offsets by ilc-statepoints. No GC can occur here.
+namespace
+{
+    struct BoundaryV3
+    {
+        uintptr_t method, token;
+        uint32_t pc, frame, home, locals;
+    };
+    static_assert(sizeof(BoundaryV3) == 32);
+
+    struct BoundaryIndex
+    {
+        size_t mask;
+        const BoundaryV3* slots[1];
+
+        static size_t Hash(uintptr_t pc)
+        {
+            return (pc * 0x9E3779B97F4A7C15ull) >> 24;
+        }
+        const BoundaryV3* Lookup(uintptr_t pc) const
+        {
+            for (size_t i = Hash(pc); ; ++i)
+            {
+                auto* record = slots[i & mask];
+                if (!record)
+                    RhFailFast();
+                if (record->method + record->pc == pc)
+                    return record;
+            }
+        }
+    };
+    static void* volatile s_boundaryIndex;
+
+    NOINLINE BoundaryIndex* BuildBoundaryIndex()
+    {
+        MapBytes section;
+        section.Find(".llvmbg");
+        size_t count = section.size / sizeof(BoundaryV3);
+        if (!count || section.size % sizeof(BoundaryV3))
+            RhFailFast();
+        size_t capacity = 1;
+        while (capacity < 2 * count)
+            capacity *= 2;
+        auto* index = static_cast<BoundaryIndex*>(VirtualAlloc(nullptr, sizeof(BoundaryIndex) +
+            (capacity - 1) * sizeof(void*), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        if (!index)
+            RhFailFast();
+        index->mask = capacity - 1;
+        auto* records = reinterpret_cast<const BoundaryV3*>(section.data);
+        for (size_t n = 0; n < count; ++n)
+        {
+            auto* r = records + n;
+            if (!r->pc || r->frame < 40 || (r->frame & 15) != 8 || r->locals > 32 ||
+                (!r->token && r->locals) || ((!r->token || r->locals) &&
+                (r->home < 32 || (r->home & 7) || r->home > r->frame ||
+                 r->frame - r->home < (r->token ? r->locals * 8 : 8))))
+                RhFailFast();
+            size_t i = BoundaryIndex::Hash(r->method + r->pc);
+            while (index->slots[i & index->mask])
+                ++i;
+            index->slots[i & index->mask] = r;
+        }
+        auto* other = static_cast<BoundaryIndex*>(InterlockedCompareExchangePointer(&s_boundaryIndex, index, nullptr));
+        if (!other)
+            return index;
+        VirtualFree(index, 0, MEM_RELEASE);
+        return other;
+    }
+}
+
+extern "C" thread_local void* RhpShadowStackLimit;
+extern "C" void F_CALL_CONV RhpFailFastForStackOverflow();
+
+extern "C" NOINLINE void* RhpLlvmLegacyTopV3(uintptr_t* first)
+{
+    auto* index = static_cast<BoundaryIndex*>(s_boundaryIndex);
+    if (!index)
+        index = BuildBoundaryIndex();
+
+    // Only the compatibility adapter needs the old runtime's bounds.
+    auto* thread = ThreadStore::RawGetCurrentThread();
+    void *low, *high;
+    thread->GetStackBounds(&low, &high);
+    auto* ret = first;
+    uintptr_t* bottom;
+    size_t words = 0;
+    for (;;)
+    {
+        if (uintptr_t(ret) < uintptr_t(low) || uintptr_t(ret) >= uintptr_t(high) || (uintptr_t(ret) & 15) != 8)
+            RhFailFast();
+        auto* site = index->Lookup(*ret);
+        auto* rsp = reinterpret_cast<uint8_t*>(ret + 1);
+        if (uintptr_t(high) - uintptr_t(rsp) <= site->frame)
+            RhFailFast();
+        if (!site->token)
+        {
+            bottom = *reinterpret_cast<uintptr_t**>(rsp + site->home);
+            break;
+        }
+        words += 1 + site->locals;
+        ret = reinterpret_cast<uintptr_t*>(rsp + site->frame);
+    }
+    if (uintptr_t(bottom) < uintptr_t(thread->GetShadowStackBottom()) ||
+        uintptr_t(bottom) > uintptr_t(RhpShadowStackLimit) ||
+        words > (uintptr_t(RhpShadowStackLimit) - uintptr_t(bottom)) / sizeof(uintptr_t))
+        RhpFailFastForStackOverflow();
+
+    auto* top = bottom + words;
+    auto* cursor = top;
+    for (auto* slot = first; slot != ret;)
+    {
+        auto* site = index->Lookup(*slot);
+        auto* rsp = reinterpret_cast<uint8_t*>(slot + 1);
+        *--cursor = site->token;
+        if (site->locals)
+        {
+            cursor -= site->locals;
+            memset(cursor, 0, site->locals * sizeof(uintptr_t));
+            *cursor = uintptr_t(rsp + site->home);
+        }
+        slot = reinterpret_cast<uintptr_t*>(rsp + site->frame);
+    }
+    return top;
 }
 
 NOINLINE void LlvmCollectWithMaps(Thread* thread, uintptr_t* ret, unsigned generation,

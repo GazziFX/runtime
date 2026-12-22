@@ -93,12 +93,12 @@ static bool traceAddressOnly(Value* value, GlobalVariable* trace)
     return true;
 }
 
-static constexpr StringLiteral DirectPrefix = "__naot_direct_v2_";
+static constexpr StringLiteral DirectPrefix = "__naot_direct_v3_";
 
 static void prepareLeafAbi(Module& m, StringRef files, bool direct)
 {
     auto& ctx = m.getContext();
-    auto* tag = MDString::get(ctx, direct ? "/FAILIFMISMATCH:NativeAotLeafABI=v2" :
+    auto* tag = MDString::get(ctx, direct ? "/FAILIFMISMATCH:NativeAotLeafABI=v3" :
                                   files.empty() ? "/FAILIFMISMATCH:NativeAotLeafABI=shadow" :
                                                    "/FAILIFMISMATCH:NativeAotLeafABI=v1");
     m.getOrInsertNamedMetadata("llvm.linker.options")->addOperand(MDNode::get(ctx, {tag}));
@@ -234,6 +234,8 @@ static void rewrite(StringRef input, StringRef output, StringRef manifest = {}, 
         if (direct && m.getFunction("GC_Collect"))
             locals.protectCollectionByrefs(f);
         StringRef why = shadowReason(f, locals);
+        if (direct && why == "opaque")
+            PhysicalLocals::mapPinnedAllocator(f);
         if (!why.empty())
         {
             if (locals.requested.count(f.getName().str()) || locals.homes.count(&f))
@@ -286,6 +288,8 @@ static void rewrite(StringRef input, StringRef output, StringRef manifest = {}, 
         errs() << "Rewriting statepoints\n";
     }
     passes.run(m, modules);
+    if (direct)
+        trimAdapterRoots(m);
     if (tracePass) errs() << "Describing physical locals\n";
     locals.describe();
     if (verifyModule(m, &errs()))
@@ -344,6 +348,8 @@ static void rewrite(StringRef input, StringRef output, StringRef manifest = {}, 
     }
     if (!required.empty())
         fail("missing rewrite in " + required.begin()->second);
+    if (direct)
+        emitNativeBoundaries(m);
     errs() << input << " eligible=" << included << " sites=" << sites << " relocates=" << relocates;
     if (automatic)
         errs() << " auto-frames=" << locals.selected;
@@ -396,9 +402,14 @@ static void fixObject(StringRef object, StringRef rewritten)
 {
     Audit audit;
     audit.verify(object, readSites(rewritten), nullptr);
-    if (!audit.fixes.empty() || !audit.indirect.empty() || !audit.scopeFixes.exclude.empty())
+    if (!audit.fixes.empty() || !audit.indirect.empty() || !audit.scopeFixes.exclude.empty() || !audit.boundaryFixes.empty())
     {
         std::fstream file(object.str(), std::ios::in | std::ios::out | std::ios::binary);
+        for (auto [offset, value] : audit.boundaryFixes)
+        {
+            file.seekp(offset);
+            file.write(reinterpret_cast<const char*>(&value), sizeof(value));
+        }
         for (auto [offset, pc] : audit.fixes)
         {
             file.seekp(offset);
@@ -522,7 +533,8 @@ int main(int argc, char** argv)
                    << " gaps=" << 2*audit.sites << "\n";
         outs() << "Verified Win64 frames=" << audit.functions << " sites=" << audit.sites
                << " pairs=" << audit.pairs << " derived=" << audit.derived << " bytes=" << audit.cursor
-               << " locals=" << audit.localPairs << " vectors=" << audit.vectors << " invoke=" << audit.invokes << " eh-pairs=" << audit.exceptional << "\n";
+               << " locals=" << audit.localPairs << " vectors=" << audit.vectors << " invoke=" << audit.invokes << " eh-pairs=" << audit.exceptional
+               << " boundaries=" << audit.boundaryCursor / 32 << " pinned-sites=" << audit.pinnedSites << "\n";
         return 0;
     }
     if (argc >= 6 && StringRef(argv[2]) == "-o" && StringRef(argv[4]) == "--clang")
