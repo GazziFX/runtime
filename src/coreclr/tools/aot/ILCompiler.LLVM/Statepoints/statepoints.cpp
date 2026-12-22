@@ -17,6 +17,10 @@
 
 #include "llvm/IR/SafepointIRVerifier.h"
 #include "llvm/Support/Program.h"
+#include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/Dominators.h"
+#include "llvm/ADT/MapVector.h"
+#include "llvm/Support/Process.h"
 #include <fstream>
 #include <map>
 #include <set>
@@ -31,15 +35,14 @@ static ExitOnError check("ilc-statepoints: ");
     exit(1);
 }
 
+#include "WinEH.h"
+
 static StringRef shadowReason(Function& f)
 {
-    // Do not feed Windows funclets to a rewriter expecting landingpad tokens.
-    if (f.hasPersonalityFn())
+    if (f.hasPersonalityFn() && !WinEH::supported(f))
         return "eh";
     for (Instruction& i : instructions(f))
     {
-        if (isa<InvokeInst, CatchSwitchInst, CatchPadInst, CleanupPadInst>(i))
-            return "eh";
         // A raw address or integer does not identify a relocatable base.
         if (auto* cast = dyn_cast<CastInst>(&i))
         {
@@ -91,6 +94,7 @@ static void rewrite(StringRef input, StringRef output)
     std::map<uint64_t, std::string> required;
     std::map<std::string, unsigned> skipped;
     unsigned included = 0;
+    WinEH seh;
     uint64_t id = 1;
     for (Function& f : m)
     {
@@ -105,22 +109,59 @@ static void rewrite(StringRef input, StringRef output)
             continue;
         }
         ++included;
+        if (f.hasPersonalityFn())
+            seh.prepare(f);
         auto& tli = functions.getResult<TargetLibraryAnalysis>(f);
         for (Instruction& i : instructions(f))
         {
-            auto* call = dyn_cast<CallInst>(&i);
+            auto* call = dyn_cast<CallBase>(&i);
             if (!call || callsGCLeafFunction(call, tli))
                 continue;
             call->addFnAttr(Attribute::get(ctx, "statepoint-id", std::to_string(id)));
             required.emplace(id++, f.getName().str());
         }
     }
+    if (verifyModule(m, &errs()))
+        fail("invalid WinEH analysis graph");
     ModulePassManager passes;
     passes.addPass(RewriteStatepointsForGC());
     passes.addPass(createModuleToFunctionPassAdaptor(SafepointIRVerifierPass()));
     passes.run(m, modules);
     if (verifyModule(m, &errs()))
         fail("invalid rewritten IR");
+    if (!seh.edges.empty())
+    {
+        if (sys::Process::GetEnv("ILC_DUMP_EH_STATEPOINTS"))
+        {
+            std::error_code ec;
+            raw_fd_ostream os((output + ".eh").str(), ec, sys::fs::OF_None);
+            if (ec)
+                fail(ec.message());
+            WriteBitcodeToFile(m, os);
+            os.close();
+            if (os.has_error())
+                fail("cannot write WinEH statepoints");
+        }
+        seh.restore();
+        // WinEHPrepare deletes unused projections, including those on ordinary
+        // calls within a protected function. Keep the IR and COFF census equal.
+        for (auto& f : m)
+        {
+            if (!f.hasPersonalityFn())
+                continue;
+            SmallVector<WeakTrackingVH, 16> unused;
+            for (auto& i : instructions(f))
+                if (i.use_empty() && isa<GCRelocateInst, GetElementPtrInst, PHINode, SelectInst, CastInst>(i)
+                    && isInstructionTriviallyDead(&i))
+                    unused.emplace_back(&i);
+            RecursivelyDeleteTriviallyDeadInstructions(unused);
+        }
+        if (verifyModule(m, &errs()))
+            fail("invalid restored WinEH graph");
+        ModulePassManager verify;
+        verify.addPass(createModuleToFunctionPassAdaptor(SafepointIRVerifierPass()));
+        verify.run(m, modules);
+    }
     unsigned relocates = 0;
     unsigned sites = 0;
     for (Function& f : m)
@@ -142,6 +183,7 @@ static void rewrite(StringRef input, StringRef output)
     if (!required.empty())
         fail("missing rewrite in " + required.begin()->second);
     errs() << input << " eligible=" << included << " sites=" << sites << " relocates=" << relocates;
+    errs() << " invoke=" << seh.edges.size() << " eh-relocated=" << seh.spills;
     for (auto& it : skipped)
         errs() << " shadow-" << it.first << "=" << it.second;
     errs() << "\n";
@@ -169,13 +211,32 @@ static void fixObject(StringRef object, StringRef rewritten)
 {
     Audit audit;
     audit.verify(object, readSites(rewritten), nullptr);
-    if (!audit.fixes.empty())
+    if (!audit.fixes.empty() || !audit.indirect.empty() || !audit.scopeFixes.exclude.empty())
     {
         std::fstream file(object.str(), std::ios::in | std::ios::out | std::ios::binary);
         for (auto [offset, pc] : audit.fixes)
         {
             file.seekp(offset);
             file.write(reinterpret_cast<const char*>(&pc), sizeof(pc));
+        }
+        // Convert Direct alloca addresses into Indirect GC root slots.
+        // Operands are already ordered base/derived and have pointer size.
+        for (uint64_t offset : audit.clearDeopt)
+        {
+            uint32_t zero = 0;
+            file.seekp(offset);
+            file.write(reinterpret_cast<const char*>(&zero), sizeof(zero));
+        }
+        for (uint64_t offset : audit.indirect)
+        {
+            file.seekp(offset);
+            file.put(3);
+        }
+        if (!audit.scopeFixes.exclude.empty())
+        {
+            Image original(object, false);
+            audit.scopeFixes.apply(original, file);
+            errs() << object << " corrected-scope-tables=" << audit.scopeFixes.exclude.size() << "\n";
         }
         file.close();
         if (!file)
@@ -205,7 +266,10 @@ static void compile(int argc, char** argv)
     // there must be no more inlining or ordinary IR optimization after RS4GC.
     run(input, optimized, {"-emit-llvm"});
     rewrite(optimized, rewritten);
-    run(rewritten, object, {"-Xclang", "-disable-llvm-passes"});
+    // Machine tail duplication can clone a shared resume/rethrow site
+    // under the same ID. Preserve the one-to-one mapping verified below.
+    run(rewritten, object, {"-Xclang", "-disable-llvm-passes", "-mllvm", "-disable-early-taildup",
+                            "-mllvm", "-disable-tail-duplicate", "-mllvm", "-tail-dup-placement=false"});
     fixObject(object, rewritten);
 }
 
@@ -230,7 +294,8 @@ int main(int argc, char** argv)
         if (!audit.sites || !image.rebased.empty() || audit.cursor != image.bytes(".llvm_st").data.size())
             fail("empty or incomplete linked stack map");
         outs() << "Verified Win64 frames=" << audit.functions << " sites=" << audit.sites
-               << " pairs=" << audit.pairs << " derived=" << audit.derived << " bytes=" << audit.cursor << "\n";
+               << " pairs=" << audit.pairs << " derived=" << audit.derived << " bytes=" << audit.cursor
+               << " invoke=" << audit.invokes << " eh-pairs=" << audit.exceptional << "\n";
         return 0;
     }
     if (argc >= 6 && StringRef(argv[2]) == "-o" && StringRef(argv[4]) == "--clang")

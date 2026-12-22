@@ -114,6 +114,66 @@ struct Image
         return {StringRef(reinterpret_cast<const char*>(bytes.data()), bytes.size())};
     }
 
+    using Scope = std::tuple<uint32_t, uint32_t, uint32_t>;
+    using Scopes = std::vector<Scope>;
+    std::map<uint64_t, std::string> unwindSymbols;
+    uint32_t personality = 0, filter = 0;
+
+    void verifyHandler(uint32_t address, uint32_t& previous)
+    {
+        auto* text = coff->getCOFFSection(sections.at(".text"));
+        if (address < text->VirtualAddress || address - text->VirtualAddress >= text->VirtualSize ||
+            (previous && address != previous))
+            fail("unexpected WinEH handler address");
+        previous = address;
+    }
+
+    Scopes scopes(uint32_t start, uint32_t length, bool pe)
+    {
+        uint32_t address = ranges.at(start).second;
+        Bytes data = pe ? rva(address, 4) : bytes(".xdata");
+        uint64_t off = pe ? 0 : address;
+        if ((data.u8(off) >> 3) == 0)
+            return {};
+        uint32_t handler = 4 + alignTo(2 * data.u8(off+2), 4);
+        if (pe)
+            data = rva(address, handler + 8);
+        unsigned count = data.u32(off + handler + 4);
+        if (count > length)
+            fail("bad SEH scope count");
+        if (pe)
+        {
+            data = rva(address, handler + 8 + count * 16);
+            verifyHandler(data.u32(handler), personality);
+        }
+        else
+        {
+            if (unwindSymbols.empty())
+                for (auto r : sections.at(".xdata").relocations())
+                    if (r.getType() == COFF::IMAGE_REL_AMD64_ADDR32NB && r.getSymbol() != coff->symbol_end())
+                        unwindSymbols.emplace(r.getOffset(), check(r.getSymbol()->getName()).str());
+            if (unwindSymbols[off + handler] != "__C_specific_handler")
+                fail("bad SEH personality");
+        }
+        Scopes result;
+        for (unsigned i = 0; i < count; ++i)
+        {
+            uint64_t p = off + handler + 8 + 16*i;
+            uint32_t begin = data.u32(p) - start;
+            uint32_t end = data.u32(p+4) - start;
+            uint32_t dest = data.u32(p+12) - start;
+            if (begin >= end || end > length || dest >= length)
+                fail("bad SEH scope range");
+            if (pe)
+                verifyHandler(data.u32(p+8), filter);
+            else if (unwindSymbols[p] != ".text" || unwindSymbols[p+4] != ".text" ||
+                     unwindSymbols[p+8] != "RhpLlvmExceptionFilter" || unwindSymbols[p+12] != ".text")
+                fail("bad SEH scope relocations");
+            result.emplace_back(begin, end, dest);
+        }
+        return result;
+    }
+
     unsigned frame(uint32_t start, uint32_t& length, bool pe)
     {
         auto where = ranges.find(start);
@@ -126,8 +186,11 @@ struct Image
         unsigned n = xdata.u8(offset+2);
         if (pe)
             xdata = rva(addr, 4 + 2*n);
-        if ((xdata.u8(offset) & 7) != 1 || (xdata.u8(offset) >> 3) != 0 || xdata.u8(offset+3) != 0)
-            fail("expected fixed Win64 v1 unwind record without handler");
+        unsigned flags = xdata.u8(offset) >> 3;
+        unsigned reg = xdata.u8(offset+3);
+        if ((xdata.u8(offset) & 7) != 1 || (flags && flags != 3) || (reg && (reg & 15) != 5))
+            fail("unsupported Win64 unwind record");
+        bool setFrame = false;
         uint64_t size = 0;
         for (unsigned j = 0; j < n; j++)
         {
@@ -144,6 +207,11 @@ struct Image
                     j += 1 + info;
                     break;
                 case 2: size += 8 + info*8; break;
+                case 3: // UWOP_SET_FPREG. The establisher is RBP minus FrameOffset.
+                    if (!reg || info || setFrame)
+                        fail("invalid Win64 frame register");
+                    setFrame = true;
+                    break;
                 case 4: case 8: j++; break;
                 case 5: case 9: j+=2; break;
                 default: fail("unsupported Win64 unwind opcode");
@@ -151,6 +219,8 @@ struct Image
             if (j >= n)
                 fail("truncated unwind operation");
         }
+        if (setFrame != (reg != 0) || (reg & 0xf0) > size)
+            fail("invalid Win64 frame offset");
         if (size > UINT32_MAX || (size & 15) != 8)
             fail("unaligned or invalid Win64 call frame");
         return static_cast<unsigned>(size);
@@ -184,7 +254,9 @@ static void verifyLinkedText(Image& obj, Image& pe, uint32_t base)
         fail("linked code differs from COFF");
 }
 
-static std::set<unsigned> returnPCs(StringRef code)
+#include "ScopeFixes.h"
+
+static std::map<unsigned, unsigned> returnPCs(StringRef code)
 {
     static LLVMDisasmContextRef decoder = [] {
         LLVMInitializeX86TargetInfo();
@@ -194,7 +266,7 @@ static std::set<unsigned> returnPCs(StringRef code)
     }();
     if (!decoder)
         fail("missing LLVM X86 decoder");
-    std::set<unsigned> result;
+    std::map<unsigned, unsigned> result;
     for (size_t pos = 0; pos < code.size();)
     {
         char text[512];
@@ -203,7 +275,7 @@ static std::set<unsigned> returnPCs(StringRef code)
             fail("cannot decode mapped function");
         pos += len;
         if (StringRef(text).trim().starts_with("call"))
-            result.insert(static_cast<unsigned>(pos));
+            result.emplace(static_cast<unsigned>(pos), static_cast<unsigned>(pos - len));
     }
     return result;
 }
@@ -240,6 +312,8 @@ struct ExpectedSite
     std::string name;
     unsigned pairs;
     RootShape roots;
+    unsigned exceptional;
+    bool invoke;
 };
 
 using Sites = std::map<uint64_t, ExpectedSite>;
@@ -254,9 +328,28 @@ static Sites expectedSites(Module& m)
             if (auto* sp = dyn_cast<GCStatepointInst>(&i))
             {
                 RootPairs pairs;
-                for (auto* reloc : sp->getGCRelocates())
-                    pairs.emplace(reloc->getBasePtrIndex(), reloc->getDerivedPtrIndex());
-                ExpectedSite item{f.getName().str(), static_cast<unsigned>(pairs.size()), shape(pairs)};
+                for (auto* user : sp->users())
+                    if (auto* reloc = dyn_cast<GCRelocateInst>(user))
+                        pairs.emplace(reloc->getBasePtrIndex(), reloc->getDerivedPtrIndex());
+                // The driver reserves deopt for pairs of SEH spill addresses.
+                // Keep spill slots distinct from normal gc.relocate indices.
+                DenseMap<Value*, unsigned> indices;
+                unsigned next = std::distance(sp->gc_live_begin(), sp->gc_live_end());
+                unsigned exceptional = 0, base = 0;
+                for (auto& arg : sp->deopt_operands())
+                {
+                    if (!isa<InvokeInst>(i) || !isa<AllocaInst>(arg.get()))
+                        fail("unexpected deopt operand");
+                    unsigned index = indices.try_emplace(arg.get(), next++).first->second;
+                    if (++exceptional % 2)
+                        base = index;
+                    else if (!pairs.emplace(base, index).second)
+                        fail("duplicate WinEH spill pair");
+                }
+                if (exceptional % 2)
+                    fail("odd number of WinEH slots");
+                ExpectedSite item{f.getName().str(), static_cast<unsigned>(pairs.size()), shape(pairs),
+                                  exceptional, isa<InvokeInst>(i)};
                 if (!expected.emplace(sp->getID(), item).second)
                     fail("duplicate site ID");
             }
@@ -271,6 +364,10 @@ struct Audit
     std::set<uint64_t> pcs;
     size_t cursor = 0;
     std::map<uint64_t, uint32_t> fixes;
+    std::set<uint64_t> indirect;
+    std::set<uint64_t> clearDeopt;
+    uint64_t invokes = 0, exceptional = 0;
+    ScopeFixes scopeFixes;
     void verify(StringRef object, Sites expected, Image* pe)
     {
         Image obj(object, false);
@@ -321,6 +418,7 @@ struct Audit
             uint64_t frameSize = raw.u64(p+8);
             if (obj.frame(start, length, false) != frameSize)
                 fail("COFF frame size mismatch in " + name);
+            auto scopes = obj.scopes(start, length, false);
             text.need(start, length);
             auto calls = returnPCs(text.data.substr(start, length));
             uint64_t va = 0;
@@ -344,6 +442,7 @@ struct Audit
                     fail("wrong physical function address in " + name);
                 uint32_t linkedLength;
                 if (pe->frame(static_cast<uint32_t>(addr), linkedLength, true) != frameSize ||
+                    pe->scopes(static_cast<uint32_t>(addr), length, true) != scopes ||
                     linkedLength != length || returnPCs(pe->rva(static_cast<uint32_t>(addr), length).data) != calls)
                     fail("linked code or unwind mismatch in " + name);
             }
@@ -368,22 +467,54 @@ struct Audit
                 }
                 if (pc >= length || !calls.count(pc) || (pe && !pcs.insert(va+pc).second))
                     fail("bad or duplicate return PC in " + name);
+                bool covered = false;
+                for (auto [begin, end, dest] : scopes)
+                {
+                    if (dest != std::get<2>(scopes.front()))
+                        fail("unexpected second native WinEH handler in " + name);
+                    covered |= begin <= pc && pc < end;
+                }
+                if (where->second.invoke)
+                {
+                    if (!covered)
+                        fail("invoke outside SEH scope in " + name);
+                    ++invokes;
+                }
+                else if (covered)
+                {
+                    if (pe)
+                        fail("non-invoke in SEH scope in " + name);
+                    scopeFixes.exclude[start].emplace(start + pc, start + calls.at(pc));
+                }
                 unsigned num = raw.u16(next+14);
                 if (num != 3 + 2*where->second.pairs)
                     fail("relocation pair count mismatch in " + name + " locations=" + Twine(num) +
                          " pairs=" + Twine(where->second.pairs));
                 RootPairs slots;
                 next += 16;
+                unsigned eh = where->second.exceptional;
+                unsigned deopt = raw.u32(next + 2*12 + 8);
+                uint64_t section = raw.data.data() - obj.buffer->getBufferStart();
+                if (deopt)
+                {
+                    if (pe || deopt != eh)
+                        fail("unexpected WinEH spill count in " + name);
+                    clearDeopt.insert(section + next + 2*12 + 8);
+                }
+                exceptional += eh / 2;
                 for (unsigned k = 0; k < num; k++, next += 12)
                 {
                     if (k < 3)
                     {
-                        if (raw.u8(next) != 4 || (k > 0 && raw.u32(next+8) != 0))
+                        if (raw.u8(next) != 4 || (k == 1 && raw.u32(next+8) != 0))
                             fail("unexpected statepoint prefix");
                         continue;
                     }
                     uint64_t offset = raw.u32(next+8);
-                    if (raw.u8(next) != 3 || raw.u16(next+2) != 8 || raw.u16(next+4) != 7 ||
+                    bool direct = k < 3 + deopt;
+                    if (direct)
+                        indirect.insert(section + next);
+                    if (raw.u8(next) != (direct ? 2 : 3) || raw.u16(next+2) != 8 || raw.u16(next+4) != 7 ||
                         offset < 32 || (offset % 8) || offset + 8 > frameSize)
                         fail("invalid RSP root slot in " + name);
                     if (k % 2 == 0)
