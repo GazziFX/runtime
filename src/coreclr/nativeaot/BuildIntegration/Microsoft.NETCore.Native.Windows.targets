@@ -50,18 +50,31 @@ The .NET Foundation licenses this file to you under the MIT license.
   <!-- Ensure that runtime-specific paths have already been set -->
   <Target Name="SetupOSSpecificProps" DependsOnTargets="$(IlcDynamicBuildPropertyDependencies)">
 
+    <!-- An optional, mode-specific Clang Runtime replaces the complete workstation set.
+         Third-party libraries and framework native assets still come from the SDK. -->
+    <Error Condition="'$(IlcLlvmRuntimeRoot)' != '' and
+                      ('$(_IlcNativeLlvmLto)' != 'true' or '$(_targetArchitecture)' != 'x64' or
+                       '$(FullRuntimeName)' != 'Runtime.Llvm' or '$(IlcLlvmExceptionHandlingModel)' != 'native' or
+                       '$(EventPipeName)' != 'eventpipe-disabled' or '$(Configuration)' != 'Release')"
+           Text="IlcLlvmRuntimeRoot requires Release win-x64 workstation NativeAOT-LLVM LTO with native EH and EventPipe disabled." />
+    <PropertyGroup>
+      <_IlcNativeRuntimeDir>$(IlcSdkPath)</_IlcNativeRuntimeDir>
+      <_IlcNativeRuntimeDir Condition="'$(IlcLlvmRuntimeRoot)' != ''">$([MSBuild]::EnsureTrailingSlash('$(IlcLlvmRuntimeRoot)'))$(IlcLlvmLto)\</_IlcNativeRuntimeDir>
+    </PropertyGroup>
+    <Error Condition="'$(IlcLlvmRuntimeRoot)' != '' and !Exists('$(_IlcNativeRuntimeDir)clang-runtime.json')"
+           Text="Missing Clang Runtime manifest for $(IlcLlvmLto) in $(_IlcNativeRuntimeDir)." />
     <ItemGroup>
-      <NativeLibrary Condition="'$(NativeLib)' != ''" Include="$(IlcSdkPath)dllmain$(ObjectSuffix)" />
-      <NativeLibrary Include="$(IlcSdkPath)$(BootstrapperName)$(ObjectSuffix)" />
-      <NativeLibrary Include="$(IlcSdkPath)$(FullRuntimeName)$(LibrarySuffix)" />
-      <NativeLibrary Include="$(IlcSdkPath)$(EventPipeName)$(LibrarySuffix)" />
-      <NativeLibrary Condition="('$(_targetArchitecture)' == 'x64' or '$(_targetArchitecture)' == 'arm64') and '$(_IlcNativeLlvm)' != 'true'" Include="$(IlcSdkPath)$(VxSortSupportName)$(LibrarySuffix)" />
-      <NativeLibrary Condition="'$(_IlcNativeLlvm)' == 'true' and '$(IlcLlvmExceptionHandlingModel)' == 'emulated'" Include="$(IlcSdkPath)EmulatedExceptionHandling$(LibrarySuffix)" />
+      <NativeLibrary Condition="'$(NativeLib)' != ''" Include="$(_IlcNativeRuntimeDir)dllmain$(ObjectSuffix)" />
+      <NativeLibrary Include="$(_IlcNativeRuntimeDir)$(BootstrapperName)$(ObjectSuffix)" />
+      <NativeLibrary Include="$(_IlcNativeRuntimeDir)$(FullRuntimeName)$(LibrarySuffix)" />
+      <NativeLibrary Include="$(_IlcNativeRuntimeDir)$(EventPipeName)$(LibrarySuffix)" />
+      <NativeLibrary Condition="('$(_targetArchitecture)' == 'x64' or '$(_targetArchitecture)' == 'arm64') and '$(_IlcNativeLlvm)' != 'true'" Include="$(_IlcNativeRuntimeDir)$(VxSortSupportName)$(LibrarySuffix)" />
+      <NativeLibrary Condition="'$(_IlcNativeLlvm)' == 'true' and '$(IlcLlvmExceptionHandlingModel)' == 'emulated'" Include="$(_IlcNativeRuntimeDir)EmulatedExceptionHandling$(LibrarySuffix)" />
       <!-- NAOT-LLVM: SEH uses a separate exception transport from the emulated model. -->
-      <NativeLibrary Condition="'$(_IlcNativeLlvm)' == 'true' and '$(IlcLlvmExceptionHandlingModel)' == 'native'" Include="$(IlcSdkPath)NativeExceptionHandling$(LibrarySuffix)" />
+      <NativeLibrary Condition="'$(_IlcNativeLlvm)' == 'true' and '$(IlcLlvmExceptionHandlingModel)' == 'native'" Include="$(_IlcNativeRuntimeDir)NativeExceptionHandling$(LibrarySuffix)" />
       <NativeLibrary Condition="'$(IlcMultiModule)' == 'true'" Include="$(SharedLibrary)" />
-      <NativeLibrary Include="$(IlcSdkPath)$(StandaloneGCSupportName)$(LibrarySuffix)" />
-      <NativeLibrary Include="$(IlcSdkPath)aotminipal$(LibFileExt)" />
+      <NativeLibrary Include="$(_IlcNativeRuntimeDir)$(StandaloneGCSupportName)$(LibrarySuffix)" />
+      <NativeLibrary Include="$(_IlcNativeRuntimeDir)aotminipal$(LibFileExt)" />
       <NativeLibrary Include="$(IlcSdkPath)zlibstatic$(LibFileExt)" />
       <NativeLibrary Include="$(IlcSdkPath)brotlicommon$(LibFileExt)" />
       <NativeLibrary Include="$(IlcSdkPath)brotlienc$(LibFileExt)" />
@@ -139,10 +152,11 @@ The .NET Foundation licenses this file to you under the MIT license.
 
     <ItemGroup Condition="'$(Configuration)' != 'Debug'">
       <LinkerArg Include="/OPT:REF" Shim="true" />
-      <!-- NAOT-LLVM: link-time optimization puts each function in a section of its own, which the linker could then fold into
-           another one, so that two methods have one address (lld-link folds by default). That is what "IlcFoldIdenticalMethodBodies" asks for. -->
-      <LinkerArg Include="/OPT:ICF" Shim="true" Condition="'$(_IlcNativeLlvmLto)' != 'true' or '$(IlcFoldIdenticalMethodBodies)' == 'true'" />
-      <LinkerArg Include="/OPT:NOICF" Shim="true" Condition="'$(_IlcNativeLlvmLto)' == 'true' and '$(IlcFoldIdenticalMethodBodies)' != 'true'" />
+      <!-- LLVM address-significance tables keep managed method identities distinct.
+           LLD's /OPT:ICF=safe spelling actually enables unrestricted ICF. -->
+      <LinkerArg Include="/OPT:ICF" Shim="true" Condition="'$(_IlcNativeLlvmLto)' != 'true'" />
+      <LinkerArg Include="/OPT:SAFEICF" Shim="true" Condition="'$(_IlcNativeLlvmLto)' == 'true' and '$(IlcFoldIdenticalMethodBodies)' != 'false'" />
+      <LinkerArg Include="/OPT:NOICF" Shim="true" Condition="'$(_IlcNativeLlvmLto)' == 'true' and '$(IlcFoldIdenticalMethodBodies)' == 'false'" />
     </ItemGroup>
 
     <PropertyGroup Condition="'$(IlcUseEnvironmentalTools)' != 'true'">
