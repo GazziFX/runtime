@@ -389,7 +389,11 @@ FCIMPLEND
 
 EXTERN_C void FASTCALL RhpGcPoll2(PInvokeTransitionFrame* pFrame);
 
+#ifdef FEATURE_LLVM_OUTLINE_GCPOLL
+FCIMPL0(NOINLINE void, RhpGcPoll)
+#else
 FCIMPL0(void, RhpGcPoll)
+#endif
 {
 #ifdef FEATURE_LLVM_MANAGED_THREADS
     // NAOT-LLVM: threads cannot be hijacked, so the compiler inserts polls into loops. The shadow stack

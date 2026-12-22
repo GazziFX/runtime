@@ -111,7 +111,11 @@ struct gc_alloc_context
 #include "../../../gc/embedded/compactheaders.h"
 #endif
 
+#ifdef FEATURE_LLVM_OUTLINE_NEWFAST
+FCIMPL1(NOINLINE Object*, RhpNewFast, MethodTable* pEEType)
+#else
 FCIMPL1(Object*, RhpNewFast, MethodTable* pEEType)
+#endif
 {
     ASSERT(!pEEType->HasFinalizer());
 
