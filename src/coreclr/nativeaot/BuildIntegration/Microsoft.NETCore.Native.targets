@@ -710,7 +710,10 @@ The .NET Foundation licenses this file to you under the MIT license.
     <!-- NAOT-LLVM: The data and the debug information are compiled to native objects. Dehydrated data is written as a sequence
          of objects whose layout the runtime relies on, which link-time optimization may change by removing or reordering objects. -->
     <ItemGroup Condition="'$(_IlcNativeLlvmLto)' == 'true'">
-      <_LlvmNativeObjects Include="@(LlvmObjects)" Condition="$([System.String]::Copy('%(Filename)').EndsWith('.data')) or $([System.String]::Copy('%(Filename)').EndsWith('.debug'))" />
+      <!-- Large assemblies also produce Foo.data.1.bc, Foo.data.2.bc, etc. Match the suffix
+           after the exact output name so Foo.data.0.bc can also be code for Foo.data.dll. -->
+      <_LlvmNativeObjects Include="@(LlvmObjects)"
+                          Condition="$([System.Text.RegularExpressions.Regex]::IsMatch('%(Filename)', '^$([System.Text.RegularExpressions.Regex]::Escape($(TargetName)))\.(data|debug)(\.[0-9]+)?$'))" />
       <_LlvmLtoObjects Include="@(LlvmObjects)" Exclude="@(_LlvmNativeObjects)" />
     </ItemGroup>
     <CompileLlvmModules Condition="'$(_IlcNativeLlvmLto)' != 'true'" Modules="@(LlvmObjects)" Compiler="$(IlcLlvmClang)" Arguments="$(_CompileLlvmArgs)" />

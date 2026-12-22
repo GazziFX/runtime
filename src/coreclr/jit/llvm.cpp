@@ -14,6 +14,8 @@
 #include "llvm/ADT/StringSet.h"
 #include "llvm/AsmParser/Parser.h"
 #include "llvm/Bitcode/BitcodeWriter.h"
+#include "llvm/Bitcode/BitcodeReader.h"
+#include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/MDBuilder.h"
 #include "llvm/Support/SourceMgr.h"
@@ -1183,6 +1185,170 @@ static int WriteBitcode(const char* path, const char* ir, size_t length, int deb
     return 1;
 }
 
+// Called at the only point where the JIT owns every module, the calling
+// conventions are final, and no context is being used by another thread.
+// Only import self-contained leaves. In particular, never copy a shadow frame,
+// an unwind edge, a static base, a GC poll or a dependency on another function.
+static bool CanImportLlvmLeaf(Function& function)
+{
+    if (!function.hasExternalLinkage() || function.isDeclaration() || function.isVarArg() ||
+        function.hasComdat() || function.hasPersonalityFn() || function.hasGC() || function.hasPrefixData() ||
+        function.hasPrologueData() || function.getSubprogram() != nullptr || function.hasDLLImportStorageClass() ||
+        function.hasDLLExportStorageClass() || function.hasFnAttribute(llvm::Attribute::NoInline) ||
+        function.hasFnAttribute(llvm::Attribute::OptimizeNone) ||
+        (function.getCallingConv() != llvm::CallingConv::C && function.getCallingConv() != llvm::CallingConv::Fast) ||
+        function.size() > 16 || function.getInstructionCount() > 64)
+    {
+        return false;
+    }
+
+    for (llvm::BasicBlock& block : function)
+    {
+        if (block.hasAddressTaken())
+        {
+            return false;
+        }
+        for (llvm::Instruction& inst : block)
+        {
+            switch (inst.getOpcode())
+            {
+                case llvm::Instruction::Load:
+                    if (!llvm::cast<llvm::LoadInst>(inst).isSimple())
+                        return false;
+                    break;
+                case llvm::Instruction::Store:
+                    if (!llvm::cast<llvm::StoreInst>(inst).isSimple())
+                        return false;
+                    break;
+                case llvm::Instruction::GetElementPtr:
+                case llvm::Instruction::FAdd:
+                case llvm::Instruction::FSub:
+                case llvm::Instruction::FMul:
+                case llvm::Instruction::FDiv:
+                case llvm::Instruction::FNeg:
+                case llvm::Instruction::FCmp:
+                case llvm::Instruction::Select:
+                case llvm::Instruction::PHI:
+                case llvm::Instruction::Br:
+                case llvm::Instruction::Ret:
+                    break;
+                default:
+                    return false;
+            }
+
+            // Reject globals even through constant expressions and blockaddress.
+            for (llvm::Value* operand : inst.operands())
+            {
+                if (llvm::isa<llvm::Constant>(operand) &&
+                    !llvm::isa<llvm::ConstantInt, llvm::ConstantFP, llvm::ConstantPointerNull>(operand))
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+static void CloneLlvmLeaf(Function& source, Function& target)
+{
+    llvm::ValueToValueMapTy values;
+    for (llvm::Argument& arg : source.args())
+    {
+        values[&arg] = target.getArg(arg.getArgNo());
+    }
+    llvm::SmallVector<llvm::ReturnInst*, 4> returns;
+    llvm::CloneFunctionInto(&target, &source, values, llvm::CloneFunctionChangeType::DifferentModule, returns);
+    // Clang may inline the body. Only its original module emits a definition,
+    // including when optimization is disabled or a direct call survives.
+    target.setLinkage(llvm::GlobalValue::AvailableExternallyLinkage);
+}
+
+static bool HasImportableCalls(Function& target)
+{
+    if (!target.isDeclaration() || !target.hasExternalLinkage() || target.use_empty() ||
+        target.hasDLLImportStorageClass() || target.hasDLLExportStorageClass())
+        return false;
+
+    for (llvm::User* user : target.users())
+    {
+        auto* call = llvm::dyn_cast<llvm::CallBase>(user);
+        if (!call || call->getCalledFunction() != &target || call->isMustTailCall() ||
+            call->getCallingConv() != target.getCallingConv())
+            return false;
+    }
+    return true;
+}
+
+static void ImportLlvmLeaves(SingleThreadedCompilationContext** contexts, int count, StringRef names)
+{
+    while (!names.empty())
+    {
+        auto [name, rest] = names.split(',');
+        names = rest;
+        name = name.trim();
+        if (name.empty())
+            continue;
+
+        Function* source = nullptr;
+        llvm::SmallVector<Function*, 16> targets;
+        for (int i = 0; i < count; i++)
+        {
+            Function* fn = contexts[i]->Module.getFunction(name);
+            if (fn == nullptr)
+                continue;
+            if (!fn->isDeclaration())
+            {
+                if (source != nullptr || !CanImportLlvmLeaf(*fn))
+                {
+                    source = nullptr;
+                    break;
+                }
+                source = fn;
+            }
+            else if (HasImportableCalls(*fn))
+            {
+                targets.push_back(fn);
+            }
+        }
+        if (source == nullptr || targets.empty())
+            continue;
+
+        // Values, types, attributes and TBAA nodes belong to their LLVMContext.
+        // Serialize just this leaf once, then reconstruct it in each destination.
+        Module& owner = *source->getParent();
+        Module fragment("leaf", owner.getContext());
+        fragment.setTargetTriple(owner.getTargetTriple());
+        fragment.setDataLayout(owner.getDataLayout());
+        Function* copy = Function::Create(source->getFunctionType(), llvm::GlobalValue::ExternalLinkage, name, fragment);
+        CloneLlvmLeaf(*source, *copy);
+        llvm::SmallVector<char, 0> bytes;
+        llvm::raw_svector_ostream stream(bytes);
+        llvm::WriteBitcodeToFile(fragment, stream);
+        llvm::MemoryBufferRef buffer(stream.str(), name);
+        unsigned imported = 0;
+        for (Function* target : targets)
+        {
+            Module& dest = *target->getParent();
+            if (owner.getTargetTriple() != dest.getTargetTriple() || owner.getDataLayout() != dest.getDataLayout() ||
+                source->getCallingConv() != target->getCallingConv() || source->getVisibility() != target->getVisibility())
+                continue;
+            auto parsed = llvm::parseBitcodeFile(buffer, dest.getContext());
+            if (!parsed)
+            {
+                llvm::logAllUnhandledErrors(parsed.takeError(), llvm::errs(), "LLVM import skipped: ");
+                continue;
+            }
+            Function* local = (*parsed)->getFunction(name);
+            if (local == nullptr || local->getFunctionType() != target->getFunctionType())
+                continue;
+            CloneLlvmLeaf(*local, *target);
+            imported++;
+        }
+        llvm::errs() << "LLVM import: " << name << " modules=" << imported << "\n";
+    }
+}
+
 // ILC has excluded native entrypoints and addresses exposed by the data modules. A method
 // declared in several JIT modules must still keep the platform convention if any module
 // takes its address. No module is being compiled or serialized during these passes.
@@ -1257,6 +1423,16 @@ static void SelectManagedCallingConvention(SingleThreadedCompilationContext** co
                     llvm::cast<llvm::CallBase>(user)->setCallingConv(llvm::CallingConv::Fast);
                 }
             }
+        }
+    }
+
+    const char* imports = JitConfig.JitLlvmImport();
+    if (imports != nullptr && imports[0] != 0 && count > 1)
+    {
+        const auto& triple = contexts[0]->Module.getTargetTriple();
+        if (triple.isOSWindows() && triple.getArch() == llvm::Triple::x86_64)
+        {
+            ImportLlvmLeaves(contexts, count, imports);
         }
     }
 }
