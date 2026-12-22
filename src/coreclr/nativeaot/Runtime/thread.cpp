@@ -30,6 +30,9 @@
 #if defined(TARGET_LLVM) && !defined(TARGET_WASM) && !defined(DACCESS_COMPILE)
 // NAOT-LLVM: native LLVM methods describe GC slots in their shadow frame metadata.
 #include "Llvm/ShadowStackGc.inl"
+#if defined(TARGET_WINDOWS) && defined(HOST_AMD64)
+#include "Llvm/PhysicalStackGc.inl"
+#endif
 #endif
 #include "NativeContext.h"
 #include "minipal/time.h"
@@ -439,7 +442,10 @@ void Thread::GcScanRootsWorker_Wasm(ScanFunc * pfnEnumCallback, ScanContext * pv
     EnumGcRefsInRegionConservatively(pShadowStackBottom, pShadowStackTop, pfnEnumCallback, pvCallbackData);
 #else
     // NAOT-LLVM: skip scalar slots when precise virtual unwind metadata is present.
-    EnumLlvmShadowStack(pShadowStackBottom, pShadowStackTop, pfnEnumCallback, pvCallbackData);
+#if defined(TARGET_WINDOWS) && defined(HOST_AMD64)
+    if (!TryScanPhysical(this, pShadowStackBottom, pShadowStackTop, pfnEnumCallback, pvCallbackData))
+#endif
+        EnumLlvmShadowStack(pShadowStackBottom, pShadowStackTop, pfnEnumCallback, pvCallbackData);
 #endif
 
     // TODO-LLVM-Upstream: unify this method with the general "GcScanRootsWorker" below.

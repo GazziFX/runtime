@@ -113,11 +113,27 @@ void MethodTable::InitializeAsGcFreeType()
     m_uBaseSize = sizeof(Array) + SYNC_BLOCK_SKEW;
 }
 
+#if defined(TARGET_LLVM) && defined(TARGET_WINDOWS) && defined(HOST_AMD64)
+void LlvmCollectWithMaps(Thread* thread, uintptr_t* ret, unsigned generation,
+                         unsigned mode, UInt32_BOOL lowMemory, bool move);
+#endif
+
 EXTERN_C void QCALLTYPE GC_Collect(uint32_t uGeneration, uint32_t uMode, UInt32_BOOL lowMemoryP)
 {
     // This must be called via p/invoke rather than RuntimeImport to make the stack crawlable.
 
     Thread * pCurThread = ThreadStore::GetCurrentThread();
+
+#if defined(TARGET_LLVM) && defined(TARGET_WINDOWS) && defined(HOST_AMD64)
+    uint64_t maps = 0;
+    if ((uMode & collection_blocking) && !GCHeapUtilities::IsServerHeap() &&
+        RhConfig::Environment::TryGetIntegerValue("LlvmPhysicalGc", &maps) && (maps == 1 || maps == 2))
+    {
+        LlvmCollectWithMaps(pCurThread, reinterpret_cast<uintptr_t*>(_AddressOfReturnAddress()),
+                            uGeneration, uMode, lowMemoryP, maps == 2);
+        return;
+    }
+#endif
 
     pCurThread->DeferTransitionFrame();
     pCurThread->DisablePreemptiveMode();

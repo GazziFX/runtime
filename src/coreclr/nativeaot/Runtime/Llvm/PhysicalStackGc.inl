@@ -1,0 +1,406 @@
+// Licensed to the .NET Foundation under one or more agreements.
+// The .NET Foundation licenses this file to you under the MIT license.
+
+// Experimental Win64 workstation GC bridge for explicit blocking collections.
+// Included in thread.cpp after ShadowStackGc.inl. Never allocate, log, take a
+// lock or call an OS unwinder in the root callback.
+#include <cstdio>
+
+extern "C" IMAGE_DOS_HEADER __ImageBase;
+
+namespace
+{
+    struct MapBytes
+    {
+        const uint8_t* data = nullptr;
+        size_t size = 0;
+
+        bool Contains(size_t at, size_t count) const
+        {
+            return at <= size && count <= size - at;
+        }
+
+        template<typename T> T Read(size_t at) const
+        {
+            T result;
+            memcpy(&result, data + at, sizeof(T));
+            return result;
+        }
+
+        void Find(const char* name)
+        {
+            auto* base = reinterpret_cast<const uint8_t*>(&__ImageBase);
+            auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + __ImageBase.e_lfanew);
+            auto* section = IMAGE_FIRST_SECTION(nt);
+            for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++section)
+            {
+                if (memcmp(section->Name, name, 8) != 0)
+                    continue;
+                size_t limit = nt->OptionalHeader.SizeOfImage;
+                if (section->VirtualAddress < limit && section->Misc.VirtualSize <= limit - section->VirtualAddress)
+                {
+                    data = base + section->VirtualAddress;
+                    size = section->Misc.VirtualSize;
+                }
+                return;
+            }
+        }
+    };
+
+    // The test image must explicitly opt in each audited method by address.
+    // Unknown methods, including frames with a fixed local, keep their pins.
+    struct PhysicalMaps
+    {
+        MapBytes maps, approved;
+
+        bool IsApproved(uintptr_t method) const
+        {
+            if (approved.size < 16 || (approved.size & 7) || memcmp(approved.data, "LLVMMV01", 8) != 0)
+                return false;
+            for (size_t i = 8; approved.Contains(i, 8); i += 8)
+                if (approved.Read<uintptr_t>(i) == method)
+                    return true;
+            return false;
+        }
+
+        struct Site
+        {
+            uintptr_t method;
+            size_t frameSize;
+            size_t locations;
+            unsigned count;
+        };
+
+        // Consecutive v3 tables emitted by ilc-statepoints, in link order.
+        // Frame sizes exclude the saved RIP. Only direct RSP spills are
+        // supported. Stop at a gap to avoid guessing the caller PC.
+        bool Lookup(uintptr_t pc, Site& site) const
+        {
+            size_t cursor = 0;
+            while (maps.Contains(cursor, 16))
+            {
+                if (maps.Read<uint32_t>(cursor) != 3 || maps.Read<uint32_t>(cursor + 8) != 0)
+                    return false;
+                size_t functions = maps.Read<uint32_t>(cursor + 4);
+                size_t records = maps.Read<uint32_t>(cursor + 12);
+                cursor += 16;
+                if (functions > records || !maps.Contains(cursor, functions * 24))
+                    return false;
+                size_t pos = cursor + functions * 24;
+                for (size_t i = 0; i < functions; ++i, cursor += 24)
+                {
+                    uintptr_t start = maps.Read<uintptr_t>(cursor);
+                    size_t size = maps.Read<uint64_t>(cursor + 8);
+                    size_t count = maps.Read<uint64_t>(cursor + 16);
+                    if (!count || count > records || size < 40 || (size & 15) != 8)
+                        return false;
+                    records -= count;
+                    for (size_t j = 0; j < count; ++j)
+                    {
+                        if (!maps.Contains(pos, 16))
+                            return false;
+                        uint32_t offset = maps.Read<uint32_t>(pos + 8);
+                        unsigned n = maps.Read<uint16_t>(pos + 14);
+                        pos += 16;
+                        if (n < 3 || (n & 1) == 0 || !maps.Contains(pos, 12 * n))
+                            return false;
+                        size_t next = (pos + 12*n + 7) & ~size_t(7);
+                        if (!maps.Contains(next, 8) || maps.Read<uint32_t>(next) != 0)
+                            return false;
+                        if (pc - start == offset)
+                        {
+                            if (maps.Read<uint32_t>(pos + 32) != 0)
+                                return false;
+                            site = {start, size, pos + 36, n - 3};
+                            return true;
+                        }
+                        pos = next + 8;
+                    }
+                }
+                if (records != 0)
+                    return false;
+                cursor = pos;
+            }
+            return false;
+        }
+    };
+
+    struct PhysicalScan
+    {
+        // Fixed scratch space, scoped to one synchronous GC_Collect call.
+        static constexpr unsigned MaxFrames = 48;
+        static constexpr unsigned MaxRoots = 192;
+        struct Frame
+        {
+            uintptr_t method;
+            unsigned first, end;
+            bool approved;
+        };
+        struct Root
+        {
+            PTR_OBJECTREF slot;
+            bool matched, seen;
+        };
+        struct Mirror
+        {
+            PTR_OBJECTREF shadow;
+            PTR_OBJECTREF physical;
+        };
+
+        Frame frames[MaxFrames];
+        Root roots[MaxRoots];
+        Mirror mirrors[MaxRoots];
+        unsigned frameCount = 0, rootCount = 0, mirrorCount = 0;
+        unsigned physical = 0, shadow = 0, matched = 0, paired = 0, shadowOnly = 0;
+        unsigned seen = 0, distinct = 0, fallback = 0;
+        uint32_t firstMiss = 0;
+        unsigned promotions = 0, relocations = 0, reported = 0, moved = 0, copied = 0;
+        bool enableMoves = false;
+        PTR_OBJECTREF anchor = nullptr;
+
+        bool Walk(Thread* thread, uintptr_t* ret, bool allow)
+        {
+            PhysicalMaps tables;
+            tables.maps.Find(".llvm_st");
+            tables.approved.Find(".llvmmv");
+            void* low;
+            void* high;
+            thread->GetStackBounds(&low, &high);
+            while (frameCount < MaxFrames && thread->IsWithinStackBounds(ret))
+            {
+                PhysicalMaps::Site site;
+                if (!tables.Lookup(*ret, site))
+                    break;
+                auto* rsp = reinterpret_cast<uint8_t*>(ret + 1);
+                if ((uintptr_t(rsp) & 15) != 0 ||
+                    size_t(reinterpret_cast<uint8_t*>(high) - rsp) <= site.frameSize)
+                    return false;
+                unsigned first = rootCount;
+                for (unsigned j = 0; j < site.count; ++j)
+                {
+                    size_t loc = site.locations + j * 12;
+                    uint32_t offset = tables.maps.Read<uint32_t>(loc + 8);
+                    if (tables.maps.Read<uint8_t>(loc) != 3 || tables.maps.Read<uint16_t>(loc+2) != 8 ||
+                        tables.maps.Read<uint16_t>(loc+4) != 7 || offset < 32 || (offset & 7) ||
+                        offset > site.frameSize - 8)
+                        return false;
+                    auto slot = reinterpret_cast<PTR_OBJECTREF>(rsp + offset);
+                    unsigned i = first;
+                    while (i < rootCount && roots[i].slot != slot)
+                        ++i;
+                    if (i == rootCount)
+                    {
+                        if (rootCount == MaxRoots)
+                            return false;
+                        roots[rootCount++] = {slot, false, false};
+                    }
+                }
+                frames[frameCount++] = {site.method, first, rootCount, tables.IsApproved(site.method)};
+                ret = reinterpret_cast<uintptr_t*>(rsp + site.frameSize);
+            }
+            enableMoves = allow && frameCount < MaxFrames;
+            if (allow && !enableMoves)
+                ++fallback;
+            return frameCount != 0;
+        }
+
+        static bool InHeap(PTR_OBJECTREF slot)
+        {
+            auto* value = reinterpret_cast<uint8_t*>(*slot);
+            return value >= g_lowest_address && value <= g_highest_address;
+        }
+
+        void Promote(PTR_OBJECTREF bottom, PTR_OBJECTREF top, ScanFunc* fn, ScanContext* sc)
+        {
+            ++promotions;
+            bool consistent = true;
+            seen = distinct = firstMiss = 0;
+            mirrorCount = physical = shadow = matched = paired = shadowOnly = 0;
+            for (unsigned i = 0; i < rootCount; ++i)
+            {
+                roots[i].matched = roots[i].seen = false;
+                if (InHeap(roots[i].slot))
+                {
+                    ++physical;
+                    unsigned j = 0;
+                    while (j < i && *roots[i].slot != *roots[j].slot)
+                        ++j;
+                    distinct += j == i;
+                }
+            }
+
+            // Match by method and stack order, then by exact pointer value.
+            // A shadow-only slot may be an address-taken or pinned local.
+            // Keep the original conservative scan on every such slot and on
+            // the entire undecodable tail of the shadow stack.
+            LlvmShadowStackWalker walker(bottom, top);
+            size_t slots;
+            const uint8_t* map;
+            uintptr_t method;
+            unsigned depth = 0;
+            while (walker.Next(slots, map, method))
+            {
+                top = (PTR_OBJECTREF)walker.Top();
+                Frame* frame = nullptr;
+                if (method && depth < frameCount)
+                {
+                    unsigned j = depth;
+                    while (j < frameCount && frames[j].method != method)
+                        ++j;
+                    if (j < frameCount)
+                    {
+                        frame = &frames[j];
+                        depth = j + 1;
+                        ++paired;
+                    }
+                }
+                if (!map)
+                    continue;
+                for (size_t s = 0; s < slots; ++s)
+                {
+                    if ((map[s / 8] & (1u << (s % 8))) == 0)
+                        continue;
+                    auto slot = top + s;
+                    if (!InHeap(slot))
+                        continue;
+                    ++shadow;
+                    // Compare the entire mapped shadow walk as well as the
+                    // same frame. An EH funclet can refer to its parent's roots.
+                    for (unsigned k = 0; k < rootCount; ++k)
+                    {
+                        if (!roots[k].seen && *roots[k].slot == *slot)
+                        {
+                            roots[k].seen = true;
+                            ++seen;
+                        }
+                    }
+                    PTR_OBJECTREF source = nullptr;
+                    if (frame)
+                    {
+                        for (unsigned k = frame->first; k < frame->end; ++k)
+                        {
+                            Root& root = roots[k];
+                            if (*root.slot != *slot)
+                                continue;
+                            if (!root.matched)
+                                ++matched;
+                            root.matched = true;
+                            source = root.slot;
+                        }
+                    }
+                    if (!source)
+                        ++shadowOnly;
+                    if (enableMoves && frame && frame->approved)
+                    {
+                        if (source && mirrorCount < MaxRoots)
+                        {
+                            mirrors[mirrorCount++] = {slot, source};
+                            continue;
+                        }
+                        consistent = false;
+                    }
+                    EnumGcRefConservatively(slot, fn, sc);
+                }
+            }
+            EnumGcRefsInRegionConservatively(bottom, (PTR_OBJECTREF)walker.Top(), fn, sc);
+            for (unsigned f = 0; f < frameCount; ++f)
+            {
+                for (unsigned k = frames[f].first; k < frames[f].end; ++k)
+                {
+                    if (InHeap(roots[k].slot) && !roots[k].matched)
+                    {
+                        if (!firstMiss)
+                            firstMiss = static_cast<uint32_t>(frames[f].method - uintptr_t(&__ImageBase));
+                        consistent = false;
+                    }
+                }
+            }
+            // Decide before reporting even one movable root. Restore every
+            // deferred pin if a live physical reference cannot be reconciled.
+            if (enableMoves && !consistent)
+            {
+                ++fallback;
+                enableMoves = false;
+                for (unsigned i = 0; i < mirrorCount; ++i)
+                    EnumGcRefConservatively(mirrors[i].shadow, fn, sc);
+                mirrorCount = 0;
+            }
+        }
+
+        void Scan(PTR_OBJECTREF bottom, PTR_OBJECTREF top, ScanFunc* fn, ScanContext* sc)
+        {
+            if (sc->promotion)
+                Promote(bottom, top, fn, sc);
+            else
+                ++relocations;
+
+            // Stack maps don't distinguish an incoming ref T from an object
+            // base. Report each distinct location exactly once as interior.
+            // This also permits a live byref with no surviving base variable.
+            if (!enableMoves)
+                return;
+            for (unsigned f = 0; f < frameCount; ++f)
+            {
+                if (!frames[f].approved)
+                    continue;
+                for (unsigned i = frames[f].first; i < frames[f].end; ++i)
+                {
+                    if (!roots[i].matched)
+                        continue;
+                    auto slot = roots[i].slot;
+                    auto before = *slot;
+                    EnumGcRef(slot, GCRK_Byref, fn, sc);
+                    if (sc->promotion)
+                        ++reported;
+                    else if (*slot != before)
+                        ++moved;
+                }
+            }
+            // Never enumerate the shadow aliases a second time. Rebuild them
+            // after the GC has updated all the physical references in place.
+            if (!sc->promotion)
+            {
+                for (unsigned i = 0; i < mirrorCount; ++i)
+                {
+                    auto& m = mirrors[i];
+                    copied += *m.shadow != *m.physical;
+                    *m.shadow = *m.physical;
+                }
+            }
+        }
+    };
+
+    static thread_local PhysicalScan* t_physicalScan;
+
+    static bool TryScanPhysical(Thread* thread, PTR_OBJECTREF bottom, PTR_OBJECTREF top, ScanFunc* fn, ScanContext* sc)
+    {
+        if (!t_physicalScan || thread != ThreadStore::RawGetCurrentThread() || t_physicalScan->anchor != top)
+            return false;
+        t_physicalScan->Scan(bottom, top, fn, sc);
+        return true;
+    }
+}
+
+NOINLINE void LlvmCollectWithMaps(Thread* thread, uintptr_t* ret, unsigned generation,
+                                  unsigned mode, UInt32_BOOL lowMemory, bool move)
+{
+    PhysicalScan scan;
+    scan.anchor = (PTR_OBJECTREF)thread->GetShadowStackTop(thread->GetCurrentTransitionFrame_Llvm());
+    thread->DeferTransitionFrame();
+    thread->DisablePreemptiveMode();
+    bool ready = !t_physicalScan && scan.Walk(thread, ret, move);
+    if (!ready)
+        ++scan.fallback;
+    if (ready)
+        t_physicalScan = &scan;
+    GCHeapUtilities::GetGCHeap()->GarbageCollect(generation, lowMemory, mode);
+    if (ready)
+        t_physicalScan = nullptr;
+    thread->EnablePreemptiveMode();
+
+    fprintf(stderr, "LLVMGC mode=%u frames=%u paired=%u physical=%u shadow=%u matched=%u shadowOnly=%u "
+                    "promotions=%u relocations=%u reported=%u mirrors=%u moved=%u copied=%u "
+                    "distinct=%u seen=%u fallback=%u missRva=%u\n",
+            move ? 2 : 1, scan.frameCount, scan.paired, scan.physical, scan.shadow, scan.matched, scan.shadowOnly,
+            scan.promotions, scan.relocations, scan.reported, scan.mirrorCount, scan.moved, scan.copied, scan.distinct, scan.seen, scan.fallback, scan.firstMiss);
+}
