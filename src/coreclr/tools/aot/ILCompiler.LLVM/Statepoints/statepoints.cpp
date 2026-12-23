@@ -200,7 +200,8 @@ static void lowerNativeAbi(StringRef input, StringRef output, unsigned copies = 
 
 static void rewrite(StringRef input, StringRef output, StringRef manifest = {}, bool automatic = false,
                     StringRef leafModules = {}, bool direct = false, bool native = false, bool finalModule = false,
-                    bool coldNull = false, unsigned shared = 0, bool joinHomes = false, bool dedup = false)
+                    bool coldNull = false, unsigned shared = 0, bool joinHomes = false, bool dedup = false,
+                    bool reuse = false)
 {
     LLVMContext ctx;
     auto buffer = check(errorOrToExpected(MemoryBuffer::getFile(input)));
@@ -350,8 +351,8 @@ static void rewrite(StringRef input, StringRef output, StringRef manifest = {}, 
     if (direct)
         trimAdapterRoots(m);
     if (tracePass) errs() << "Describing physical locals\n";
-    if (dedup)
-        DuplicateHomes().run(m, locals);
+    if (dedup || reuse)
+        TypedHomes{reuse}.run(m, locals);
     locals.describe();
     if (native) restoreNativeAllocations(m);
     if (verifyModule(m, &errs()))
@@ -464,7 +465,7 @@ static Sites readSites(StringRef bitcode, std::set<std::string>* shared = nullpt
     {
         for (auto& f : *m)
         {
-            if (tokens && f.hasFnAttribute("dotnet.dedup-from"))
+            if (tokens && (f.hasFnAttribute("dotnet.dedup-from") || f.hasFnAttribute("dotnet.shared-from")))
                 tokens->request(f);
             for (auto& i : instructions(f))
             {
@@ -640,7 +641,8 @@ static void compile(int argc, char** argv)
     bool joinHomes = finalModule && firstFlag < argc && StringRef(argv[firstFlag]) == "--join-native-homes";
     if (joinHomes) ++firstFlag;
     bool dedup = joinHomes && firstFlag < argc && StringRef(argv[firstFlag]) == "--dedup-native-homes";
-    if (dedup) ++firstFlag;
+    bool reuse = joinHomes && firstFlag < argc && StringRef(argv[firstFlag]) == "--share-native-homes";
+    if (dedup || reuse) ++firstFlag;
     auto run = [&](StringRef source, StringRef dest, ArrayRef<StringRef> flags) {
         SmallVector<StringRef, 32> args{clang, "-x", "ir", source, "-o", dest};
         for (int i = firstFlag; i < argc; i++)
@@ -666,7 +668,8 @@ static void compile(int argc, char** argv)
             if (StringRef(argv[i]).starts_with("-flto") || StringRef(argv[i]) == "-emit-llvm")
                 fail("LTO must finish before statepoint lowering");
     rewrite(finalModule ? input : StringRef(optimized), rewritten,
-            physical ? argv[7] : "", automatic, leaves ? argv[8] : "", direct, native, finalModule, coldNull, shared, joinHomes, dedup);
+            physical ? argv[7] : "", automatic, leaves ? argv[8] : "", direct, native, finalModule, coldNull, shared,
+            joinHomes, dedup, reuse);
     // Machine tail duplication can clone a shared resume/rethrow site
     // under the same ID. Preserve the one-to-one mapping verified below.
     run(rewritten, object, {"-Xclang", "-disable-llvm-passes", "-mllvm", "-disable-early-taildup",

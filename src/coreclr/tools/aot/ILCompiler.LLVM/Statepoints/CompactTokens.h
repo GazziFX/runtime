@@ -12,7 +12,8 @@ struct CompactTokens
     void request(Function& f)
     {
         unsigned old, count;
-        if (f.getFnAttribute("dotnet.dedup-from").getValueAsString().getAsInteger(10, old) ||
+        auto source = f.hasFnAttribute("dotnet.shared-from") ? "dotnet.shared-from" : "dotnet.dedup-from";
+        if (f.getFnAttribute(source).getValueAsString().getAsInteger(10, old) ||
             f.getFnAttribute("dotnet.gc-prefix").getValueAsString().getAsInteger(10, count) ||
             old > 32 || count >= old || old/8 != count/8 ||
             !changes.emplace(("__unwind_info_" + f.getName()).str(), Change{old,count}).second)

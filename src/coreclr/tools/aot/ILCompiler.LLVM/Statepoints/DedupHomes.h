@@ -3,73 +3,19 @@
 
 // Run after RS4GC, before the deopt pairs are installed. Never infer
 // redundancy from lack of LLVM loads alone: the collector reads every home.
-struct DuplicateHomes
+#include "HomeLiveness.h"
+
+struct TypedHomes
 {
+    bool share;
+    unsigned clears = 0;
     unsigned methods = 0, words = 0, pairs = 0, complete = 0;
 
-    void reduce(PhysicalLocals& locals, Function& f, GlobalVariable& desc)
+    uint64_t duplicates(Function& f, ArrayType* array, MemSetInst* zero, unsigned n, uint64_t possible,
+                        unsigned& sites, DenseMap<Instruction*, unsigned>& accesses)
     {
-        auto* block = locals.homes.lookup(&f);
-        if (!block || !f.hasFnAttribute("dotnet.joined-homes")) return;
-        auto* array = PhysicalLocals::localArray(block);
-        auto kinds = f.getFnAttribute("dotnet.native-roots").getValueAsString();
-        unsigned n = array->getNumElements();
-        if (!n || n > 32 || kinds.size() != n + 1 || kinds.back() != '-' ||
-            kinds.take_front(n).find_first_not_of("ob") != StringRef::npos)
-            return;
-        auto& m = *f.getParent();
-        auto& ctx = f.getContext();
-        const auto& dl = m.getDataLayout();
+        uint64_t witnessed = 0;
         auto bit = [](unsigned i) { return uint64_t(1) << i; };
-        uint64_t possible = 0, witnessed = 0;
-        for (unsigned j = 0; j < n; ++j)
-            if (kinds[j] == 'o') possible |= bit(j);
-        if (!possible) return;
-
-        DenseMap<Instruction*, unsigned> accesses;
-        SmallVector<std::pair<GetElementPtrInst*, unsigned>, 16> addresses;
-        MemSetInst* zero = nullptr;
-        auto access = [&](Use& use, unsigned j) {
-            if (auto* st = dyn_cast<StoreInst>(use.getUser()))
-            {
-                if (!st->isSimple() || use.getOperandNo() != 1 ||
-                    st->getValueOperand()->getType() != array->getElementType()) return false;
-                accesses[st] = j;
-                return true;
-            }
-            auto* ld = dyn_cast<LoadInst>(use.getUser());
-            if (!ld || !ld->isSimple() || ld->getType() != array->getElementType()) return false;
-            accesses[ld] = j;
-            possible &= ~bit(j);
-            return true;
-        };
-        // canJoin() proved that the suffix contains only the original token
-        // and the three words installed by nativeFrames. Keep them together.
-        for (auto& use : block->uses())
-        {
-            if (auto* gep = dyn_cast<GetElementPtrInst>(use.getUser()))
-            {
-                APInt delta(64, 0);
-                if (!gep->accumulateConstantOffset(dl, delta) || delta.uge(8*(n+4)) ||
-                    delta.getZExtValue() % 8) return;
-                unsigned j = delta.getZExtValue() / 8;
-                addresses.emplace_back(gep, j);
-                if (j < n)
-                    for (auto& arg : gep->uses())
-                        if (!access(arg, j)) return;
-            }
-            else if (auto* init = dyn_cast<MemSetInst>(use.getUser()))
-            {
-                auto* len = dyn_cast<ConstantInt>(init->getLength());
-                if (zero || !init->isVolatile() || !PhysicalLocals::matchZero(init->getValue()) ||
-                    !len || len->getZExtValue() != n*8 || init->getParent() != &f.getEntryBlock()) return;
-                zero = init;
-            }
-            else if (!access(use, 0)) return;
-        }
-        if (!zero || !possible) return;
-
-        unsigned sites = 0;
         for (auto& bb : f)
         {
             // Unknown on entry (including loop backedges). Only a fresh
@@ -107,11 +53,81 @@ struct DuplicateHomes
                         if (v && self.contains(v)) witnessed |= bit(j);
                         else possible &= ~bit(j);
                     }
-                    if (!possible) return;
+                    if (!possible) return 0;
                 }
             }
         }
-        uint64_t mask = possible & witnessed;
+        return possible & witnessed;
+    }
+
+    void reduce(PhysicalLocals& locals, Function& f, GlobalVariable& desc)
+    {
+        auto* block = locals.homes.lookup(&f);
+        if (!block || !f.hasFnAttribute("dotnet.joined-homes")) return;
+        auto* array = PhysicalLocals::localArray(block);
+        auto kinds = f.getFnAttribute("dotnet.native-roots").getValueAsString();
+        unsigned n = array->getNumElements();
+        if (!n || n > 32 || kinds.size() != n + 1 || kinds.back() != '-' ||
+            kinds.take_front(n).find_first_not_of("ob") != StringRef::npos)
+            return;
+        auto& m = *f.getParent();
+        auto& ctx = f.getContext();
+        const auto& dl = m.getDataLayout();
+        auto bit = [](unsigned i) { return uint64_t(1) << i; };
+        uint64_t possible = 0;
+        for (unsigned j = 0; j < n; ++j)
+            if (share || kinds[j] == 'o') possible |= bit(j);
+        if (!possible) return;
+
+        DenseMap<Instruction*, unsigned> accesses;
+        SmallVector<std::pair<GetElementPtrInst*, unsigned>, 16> addresses;
+        MemSetInst* zero = nullptr;
+        auto access = [&](Use& use, unsigned j) {
+            if (auto* st = dyn_cast<StoreInst>(use.getUser()))
+            {
+                if (!st->isSimple() || use.getOperandNo() != 1 ||
+                    (st->getValueOperand()->getType() != array->getElementType() &&
+                     !(share && st->getValueOperand()->getType()->isIntegerTy(64) &&
+                       PhysicalLocals::matchZero(st->getValueOperand())))) return false;
+                accesses[st] = j;
+                return true;
+            }
+            auto* ld = dyn_cast<LoadInst>(use.getUser());
+            if (!ld || !ld->isSimple() || ld->getType() != array->getElementType()) return false;
+            accesses[ld] = j;
+            possible &= ~bit(j);
+            return true;
+        };
+        // canJoin() proved that the suffix contains only the original token
+        // and the three words installed by nativeFrames. Keep them together.
+        for (auto& use : block->uses())
+        {
+            if (auto* gep = dyn_cast<GetElementPtrInst>(use.getUser()))
+            {
+                APInt delta(64, 0);
+                if (!gep->accumulateConstantOffset(dl, delta) || delta.uge(8*(n+4)) ||
+                    delta.getZExtValue() % 8) return;
+                unsigned j = delta.getZExtValue() / 8;
+                addresses.emplace_back(gep, j);
+                if (j < n)
+                    for (auto& arg : gep->uses())
+                        if (!access(arg, j)) return;
+            }
+            else if (auto* init = dyn_cast<MemSetInst>(use.getUser()))
+            {
+                auto* len = dyn_cast<ConstantInt>(init->getLength());
+                if (zero || !init->isVolatile() || !PhysicalLocals::matchZero(init->getValue()) ||
+                    !len || len->getZExtValue() != n*8 || init->getParent() != &f.getEntryBlock()) return;
+                zero = init;
+            }
+            else if (!access(use, 0)) return;
+        }
+        if (!zero || !possible) return;
+
+        unsigned sites = 0;
+        HomeLiveness plan;
+        uint64_t mask = share ? plan.assign(f, kinds, possible, sites, accesses)
+                              : duplicates(f, array, zero, n, possible, sites, accesses);
         if (!mask) return;
         // ILC owns the unwind record. Keep bitmap length, flags, function
         // pointer, offsets and all following stack-trace data unchanged.
@@ -122,7 +138,10 @@ struct DuplicateHomes
             ++kept;
         }
         if (!mask) return;
-        auto index = [&](unsigned j) { return j - llvm::popcount(mask & (bit(j)-1)); };
+        auto index = [&](unsigned j) {
+            if (share && j < n) j = plan.leader[j];
+            return j - llvm::popcount(mask & (bit(j)-1));
+        };
         std::string layout;
         for (unsigned j = 0; j < n; ++j)
             if (!(mask & bit(j))) layout += kinds[j];
@@ -138,7 +157,7 @@ struct DuplicateHomes
         storage->takeName(block);
         for (auto [inst, j] : accesses)
         {
-            if (mask & bit(j)) inst->eraseFromParent();
+            if (share ? plan.ignored.contains(inst) : (mask & bit(j)) != 0) inst->eraseFromParent();
             else if (index(j) != j)
             {
                 if (auto* st = dyn_cast<StoreInst>(inst)) st->setAlignment(Align(8));
@@ -147,7 +166,7 @@ struct DuplicateHomes
         }
         for (auto [gep, j] : addresses)
         {
-            if (j >= n || !(mask & bit(j)))
+            if (share || j >= n || !(mask & bit(j)))
             {
                 IRBuilder<> ir(gep);
                 gep->replaceAllUsesWith(ir.CreateConstGEP1_64(ir.getInt8Ty(), storage, index(j)*8));
@@ -179,11 +198,19 @@ struct DuplicateHomes
         f.addFnAttr("dotnet.gc-prefix", std::to_string(kept));
         f.addFnAttr("dotnet.native-size", std::to_string((kept+1)*8));
         f.addFnAttr("dotnet.native-roots", layout);
-        f.addFnAttr("dotnet.dedup-from", std::to_string(n));
+        f.addFnAttr(share ? "dotnet.shared-from" : "dotnet.dedup-from", std::to_string(n));
         ++methods;
         words += n - kept;
         pairs += sites * (n - kept);
-        errs() << "dedup " << n << " " << kept << " " << sites << " " << mask << " " << f.getName() << "\n";
+        if (share)
+        {
+            clears += plan.ignored.size();
+            errs() << "reuse " << n << " " << kept << " " << sites << " " << mask << " " << plan.ignored.size();
+            for (unsigned i = 0; i < n; ++i) errs() << (i ? "," : " ") << index(i);
+            errs() << " " << f.getName() << "\n";
+        }
+        else
+            errs() << "dedup " << n << " " << kept << " " << sites << " " << mask << " " << f.getName() << "\n";
     }
 
     void run(Module& m, PhysicalLocals& locals)
@@ -191,7 +218,11 @@ struct DuplicateHomes
         for (auto& desc : m.globals())
             if (desc.getSection() == ".llvmpf" && desc.hasInitializer())
                 reduce(locals, *cast<Function>(desc.getInitializer()->getOperand(0)), desc);
-        errs() << "dedup-methods=" << methods << " dedup-words=" << words
-               << " dedup-pairs=" << pairs << " dedup-whole=" << complete << "\n";
+        if (share)
+            errs() << "reuse-methods=" << methods << " reuse-words=" << words
+                   << " reuse-pairs=" << pairs << " reuse-clears=" << clears << "\n";
+        else
+            errs() << "dedup-methods=" << methods << " dedup-words=" << words
+                   << " dedup-pairs=" << pairs << " dedup-whole=" << complete << "\n";
     }
 };
