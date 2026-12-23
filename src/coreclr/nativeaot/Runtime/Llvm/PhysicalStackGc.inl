@@ -231,20 +231,39 @@ namespace
             const RootLayout* layout;
             uint8_t address[8];
         };
+        struct LayoutView
+        {
+            uintptr_t method;
+            uint32_t words, flags;
+            const uint8_t* address;
+            const uint8_t* kinds;
+            bool packed;
+
+            char Kind(unsigned i) const
+            {
+                if (!packed)
+                    return char(kinds[i]);
+                return "-obp"[(kinds[i / 4] >> (2 * (i % 4))) & 3];
+            }
+        };
 
         // PE exception directory and read-only frame descriptions. Both
         // arrays are ordered by code address, no lazy allocation in the GC.
         struct NativeIndex
         {
             MapBytes defs, data;
+            bool indexed;
             uintptr_t base = uintptr_t(&__ImageBase);
             const RUNTIME_FUNCTION* ranges;
             size_t count, imageSize;
 
             NativeIndex()
             {
-                defs.Find(".llvmds");
-                data.Find(".rdata");
+                defs.Find(".llvmdx");
+                indexed = defs.data != nullptr;
+                if (!indexed)
+                    defs.Find(".llvmds");
+                data.Find(indexed ? ".llvmlt" : ".rdata");
                 auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + __ImageBase.e_lfanew);
                 const auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
                 imageSize = nt->OptionalHeader.SizeOfImage;
@@ -252,7 +271,7 @@ namespace
                 count = dir.Size / sizeof(*ranges);
             }
 
-            const Definition* Find(uintptr_t pc, const uint8_t*& x, uintptr_t& start) const
+            const LayoutView* Find(uintptr_t pc, const uint8_t*& x, uintptr_t& start, LayoutView& view) const
             {
                 size_t l = 0, h = count;
                 if (pc - base >= imageSize)
@@ -267,6 +286,29 @@ namespace
                     return nullptr;
                 x = reinterpret_cast<const uint8_t*>(base + ranges[l].UnwindData);
                 start = base + ranges[l].BeginAddress;
+                if (indexed)
+                {
+                    if ((defs.size & 7) || !data.data)
+                        return nullptr;
+                    auto key = ranges[l].BeginAddress;
+                    size_t lo = 0, hi = defs.size / 8;
+                    while (lo < hi)
+                    {
+                        size_t mid = (lo + hi) / 2;
+                        if (defs.Read<uint32_t>(mid * 8) < key) lo = mid + 1;
+                        else hi = mid;
+                    }
+                    if (lo == defs.size / 8 || defs.Read<uint32_t>(lo * 8) != key)
+                        return nullptr;
+                    size_t at = base + defs.Read<uint32_t>(lo * 8 + 4) - uintptr_t(data.data);
+                    if ((at & 3) || !data.Contains(at, 16))
+                        return nullptr;
+                    uint32_t words = data.Read<uint32_t>(at);
+                    if (words > (1u << 21) || !data.Contains(at + 16, 4 * ((words + 15) / 16)))
+                        return nullptr;
+                    view = {start, words, data.Read<uint32_t>(at + 4), data.data + at + 8, data.data + at + 16, true};
+                    return &view;
+                }
                 auto* entries = reinterpret_cast<const Definition*>(defs.data);
                 size_t n = defs.size / sizeof(Definition);
                 l = 0;
@@ -282,7 +324,10 @@ namespace
                 if (l == n || entries[l].layout->method != start ||
                     !data.Contains(uintptr_t(entries[l].layout + 1) - uintptr_t(data.data), entries[l].layout->words))
                     return nullptr;
-                return entries + l;
+                const auto* old = entries[l].layout;
+                view = {start, old->words, old->flags, entries[l].address,
+                    reinterpret_cast<const uint8_t*>(old->Kinds()), false};
+                return &view;
             }
 
             // Decode only the Win64 prologue operations emitted by clang.
@@ -336,7 +381,7 @@ namespace
                 return size >= 40 && (size & 15) == 8 && (saved == SIZE_MAX || saved <= size - 8);
             }
 
-            static uintptr_t Address(const Definition& d, uintptr_t sp, uintptr_t bp)
+            static uintptr_t Address(const LayoutView& d, uintptr_t sp, uintptr_t bp)
             {
                 auto p = d.address;
                 if (p[0] != 0x4c || p[1] != 0x8d || (p[2] & 56) != 24)
@@ -365,7 +410,8 @@ namespace
                 uintptr_t sp = uintptr_t(ret + 1);
                 const uint8_t* x = nullptr;
                 uintptr_t function = 0;
-                auto* d = index.Find(pc, x, function);
+                LayoutView l{};
+                auto* d = index.Find(pc, x, function, l);
                 auto miss = [&](unsigned reason)
                 {
                     firstMiss = static_cast<unsigned>(pc - index.base);
@@ -385,7 +431,6 @@ namespace
                     ret = reinterpret_cast<uintptr_t*>(sp + fixed);
                     continue;
                 }
-                auto& l = *d->layout;
                 bool reverse = (l.flags & RootLayout::Reverse) != 0;
                 bool variable = (l.flags & RootLayout::Variable) != 0;
                 bool homes = (l.flags & RootLayout::Homes) != 0;
@@ -452,7 +497,7 @@ namespace
                         return false;
                     for (unsigned j = 0; j < l.words; ++j)
                     {
-                        char kind = l.Kinds()[j];
+                        char kind = l.Kind(j);
                         if (kind == '-') continue;
                         if (kind != 'p' && kind != 'o' && kind != 'b')
                             return miss(8);

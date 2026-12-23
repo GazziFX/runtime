@@ -412,6 +412,83 @@ static Sites readSites(StringRef bitcode, std::set<std::string>* shared = nullpt
     return expectedSites(*m);
 }
 
+// A local COFF label is an ADDR32NB relocation to the section symbol
+// plus the record offset. Repoint the offsets and shorten only .llvmlt.
+// Both the raw and compact GC pipelines consume the same fixed object.
+static void internNativeLayouts(StringRef object)
+{
+    Image obj(object, false);
+    if (!obj.sections.count(".llvmdx") && !obj.sections.count(".llvmlt"))
+        return;
+    auto layouts = obj.bytes(".llvmlt");
+    auto index = obj.bytes(".llvmdx").data.str();
+    auto section = obj.sections.at(".llvmlt");
+    auto* lut = obj.coff->getCOFFSection(section);
+    auto* table = obj.coff->getCOFFSection(obj.sections.at(".llvmdx"));
+    if (lut->NumberOfRelocations || index.size() % 8)
+        fail("invalid native layout sections");
+    std::map<StringRef, uint32_t> ids;
+    std::string packed;
+    size_t cursor = 0, relocations = 0;
+    for (auto r : obj.sections.at(".llvmdx").relocations())
+    {
+        auto sym = r.getSymbol();
+        if (sym == obj.coff->symbol_end() || r.getType() != COFF::IMAGE_REL_AMD64_ADDR32NB ||
+            r.getOffset() != relocations++ * 4 ||
+            (r.getOffset() % 8 && (check(sym->getName()) != ".llvmlt" || check(sym->getValue()) != 0)))
+            fail("unexpected native index relocation");
+    }
+    if (relocations * 4 != index.size())
+        fail("missing native index relocation");
+    for (size_t i = 4; i < index.size(); i += 8)
+    {
+        uint32_t pos = support::endian::read32le(index.data() + i);
+        auto words = layouts.u32(pos);
+        if (pos != cursor || words > (1u << 21))
+            fail("invalid native layout offset");
+        size_t length = 16 + 4 * ((words + 15) / 16);
+        layouts.need(pos, length);
+        auto record = layouts.data.substr(pos, length);
+        auto [it, added] = ids.emplace(record, uint32_t(packed.size()));
+        if (added)
+            packed.append(record.data(), record.size());
+        support::endian::write32le(index.data() + i, it->second);
+        cursor += length;
+    }
+    if (cursor != layouts.data.size())
+        fail("trailing native frame layout bytes");
+    std::fstream file(object.str(), std::ios::in | std::ios::out | std::ios::binary);
+    file.seekp(uint32_t(table->PointerToRawData));
+    file.write(index.data(), index.size());
+    file.seekp(uint32_t(lut->PointerToRawData));
+    file.write(packed.data(), packed.size());
+    auto writeAt = [&](const void* at, auto value) {
+        file.seekp(static_cast<const char*>(at) - obj.buffer->getBufferStart());
+        file.write(reinterpret_cast<const char*>(&value), sizeof(value));
+    };
+    auto header = *lut;
+    header.SizeOfRawData = uint32_t(packed.size());
+    writeAt(lut, header);
+    unsigned updated = 0;
+    for (auto symbol : obj.coff->symbols())
+    {
+        auto name = check(symbol.getName());
+        if (name != ".llvmlt" && name != ".llvmdx") continue;
+        auto* aux = obj.coff->getCOFFSymbol(symbol).getSectionDefinition();
+        if (!aux) fail("missing native section definition");
+        auto def = *aux;
+        if (name == ".llvmlt") def.Length = header.SizeOfRawData;
+        def.CheckSum = 0;
+        writeAt(aux, def);
+        ++updated;
+    }
+    file.close();
+    if (!file || updated != 2)
+        fail("cannot update native frame layouts");
+    errs() << object << " native-records=" << index.size()/8 << " distinct-layouts=" << ids.size()
+           << " layout-bytes=" << packed.size() << "\n";
+}
+
 static void fixObject(StringRef object, StringRef rewritten)
 {
     Audit audit;
@@ -491,6 +568,8 @@ static void compile(int argc, char** argv)
     run(rewritten, object, {"-Xclang", "-disable-llvm-passes", "-mllvm", "-disable-early-taildup",
                             "-mllvm", "-disable-tail-duplicate", "-mllvm", "-tail-dup-placement=false"});
     fixObject(object, rewritten);
+    if (native)
+        internNativeLayouts(object);
 }
 
 int main(int argc, char** argv)

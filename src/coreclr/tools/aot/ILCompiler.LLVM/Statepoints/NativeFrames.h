@@ -28,10 +28,18 @@ static void materializeNativeAddresses(Function& f)
     }
 }
 
-// Methods outside RS4GC can have a moving RSP (localloc, realignment),
-// a reverse entry or a musttail edge. In an instrumented method, GC may
-// also be initiated by another thread during a poll or a P/Invoke.
-static void instrumentFrameStress(Function& f, Value* token)
+static bool variableNativeFrame(Function& f)
+{
+    return llvm::any_of(instructions(f), [](const Instruction& i) {
+        auto* a = dyn_cast<AllocaInst>(&i);
+        return a && (!a->isStaticAlloca() || a->getAlign() > Align(16));
+    });
+}
+
+// A native callback can collect while the dynamic caller's RBP is hidden
+// by unmanaged code. Publish the exact frame token for those transitions
+// and polls even when the caller has no stress instrumentation.
+static void instrumentFrameAnchors(Function& f, Value* token)
 {
     if (f.hasGC() || f.hasFnAttribute("dotnet.pinned-stress"))
         return;
@@ -54,7 +62,7 @@ static void instrumentFrameStress(Function& f, Value* token)
                 else continue;
                 calls.push_back(cb);
             }
-    if (!stress)
+    if (calls.empty() || (!stress && !variableNativeFrame(f)))
         return;
     for (auto* cb : calls)
     {
@@ -89,7 +97,8 @@ static void instrumentFrameStress(Function& f, Value* token)
         cb->replaceAllUsesWith(next);
         cb->eraseFromParent();
     }
-    PhysicalLocals::reserveCalls(f, stress, ".llvmpv", "dotnet.frame-stress");
+    if (stress)
+        PhysicalLocals::reserveCalls(f, stress, ".llvmpv", "dotnet.frame-stress");
     if (polls)
         PhysicalLocals::reserveCalls(f, polls, ".llvmpq", "dotnet.frame-poll");
     if (native)
@@ -106,26 +115,62 @@ static SmallVector<AllocaInst*, 16> reloadNativeValues(Function& f)
         return slots;
     auto* entry = &*f.getEntryBlock().getFirstInsertionPt();
     SmallVector<Value*, 16> live;
+    // A block boundary alone does not imply a GC. Number potentially
+    // collecting calls in each block. Follow predecessors backwards from
+    // a use until its definition, including loop backedges. Phi operands
+    // are used at the end of their incoming edge (after an invoke).
+    auto stops = [](Instruction& i) { return isa<CallBase>(i) && !isa<IntrinsicInst>(i); };
+    DenseMap<Instruction*, unsigned> before;
+    DenseMap<BasicBlock*, unsigned> totals;
+    for (auto& bb : f)
+    {
+        unsigned epoch = 0;
+        for (auto& i : bb)
+        {
+            before[&i] = epoch;
+            epoch += stops(i);
+        }
+        totals[&bb] = epoch;
+    }
     auto consider = [&](Value& value)
     {
         if (!value.getType()->isPointerTy() || value.getType()->getPointerAddressSpace() != 1)
             return;
         auto* def = dyn_cast<Instruction>(&value);
+        auto* origin = def ? def->getParent() : &f.getEntryBlock();
+        unsigned after = def ? before.lookup(def) + stops(*def) : 0;
+        SmallPtrSet<BasicBlock*, 16> visited;
+        SmallVector<BasicBlock*, 16> pending;
+        auto crosses = [&](BasicBlock* block, unsigned limit)
+        {
+            if (block == origin)
+                return limit > after;
+            if (limit)
+                return true;
+            if (visited.insert(block).second)
+                for (auto* pred : predecessors(block))
+                    pending.push_back(pred);
+            return false;
+        };
         for (auto& use : value.uses())
         {
             auto* user = cast<Instruction>(use.getUser());
-            auto* first = def ? def : entry;
-            if (user->getParent() != first->getParent() || isa<PHINode>(user) || isa<InvokeInst>(first))
+            auto* phi = dyn_cast<PHINode>(user);
+            auto* block = phi ? phi->getIncomingBlock(use) : user->getParent();
+            if (crosses(block, phi ? totals.lookup(block) : before.lookup(user)))
             {
                 live.push_back(&value);
                 return;
             }
-            for (auto* i = def ? def->getNextNode() : entry; i && i != user; i = i->getNextNode())
-                if (isa<CallBase>(i) && !isa<IntrinsicInst>(i))
-                {
-                    live.push_back(&value);
-                    return;
-                }
+        }
+        while (!pending.empty())
+        {
+            auto* block = pending.pop_back_val();
+            if (crosses(block, totals.lookup(block)))
+            {
+                live.push_back(&value);
+                return;
+            }
         }
     };
     for (auto& arg : f.args()) consider(arg);
@@ -151,6 +196,42 @@ static SmallVector<AllocaInst*, 16> reloadNativeValues(Function& f)
         }
         IRBuilder<>(slot->getNextNode()).CreateStore(value, slot, true);
     }
+    // Only the private AS1 spill allocas participate. No use of them
+    // escapes before we replace their addresses with native frame slots.
+    // Between calls, an earlier reload or the defining store is current.
+    SmallPtrSet<Value*, 16> privateSlots(slots.begin(), slots.end());
+    unsigned removed = 0, kept = 0;
+    for (auto& bb : f)
+    {
+        DenseMap<Value*, Value*> current;
+        for (auto& i : make_early_inc_range(bb))
+        {
+            if (stops(i))
+                current.clear();
+            else if (auto* s = dyn_cast<StoreInst>(&i))
+            {
+                if (privateSlots.contains(s->getPointerOperand()))
+                    current[s->getPointerOperand()] = s->getValueOperand();
+            }
+            else if (auto* ld = dyn_cast<LoadInst>(&i); ld && privateSlots.contains(ld->getPointerOperand()))
+            {
+                auto*& known = current[ld->getPointerOperand()];
+                if (known)
+                {
+                    ld->replaceAllUsesWith(known);
+                    ld->eraseFromParent();
+                    ++removed;
+                }
+                else
+                {
+                    known = ld;
+                    ++kept;
+                }
+            }
+        }
+    }
+    if (removed || kept)
+        f.addFnAttr("dotnet.reloads", std::to_string(kept) + "/" + std::to_string(removed));
     return slots;
 }
 
@@ -270,10 +351,14 @@ static void nativeFrames(Module& m, PhysicalLocals& locals)
             // argument after lowering. It has no LSSA locals of its own.
             auto* storage = b.CreateAlloca(ArrayType::get(b.getInt8Ty(), bytes + 24 + (callback ? 32 : 0) + extra), nullptr, "native.locals");
             storage->setAlignment(Align(16));
+            // These slots have no incoming values. A single zero fill lets
+            // the target use vector stores for consecutive GC homes.
+            if (extra)
+                b.CreateMemSet(b.CreateConstGEP1_64(b.getInt8Ty(), storage, bytes + 24 + (callback ? 32 : 0)),
+                               b.getInt8(0), extra, Align(8), true);
             for (unsigned j = 0; j < spills.size(); ++j)
             {
                 auto* addr = b.CreateConstGEP1_64(b.getInt8Ty(), storage, bytes + 24 + (callback ? 32 : 0) + j * 8);
-                b.CreateStore(b.getInt64(0), addr, true);
                 spills[j]->replaceAllUsesWith(addr);
                 if (spills[j] == &*b.GetInsertPoint()) b.SetInsertPoint(spills[j]->getNextNode());
                 spills[j]->eraseFromParent();
@@ -304,16 +389,20 @@ static void nativeFrames(Module& m, PhysicalLocals& locals)
                 if (kinds.size() != bytes / 8 || kinds.back() != '-' || kinds.find_first_not_of("-obp") != StringRef::npos)
                     fail("missing or invalid native root layout: " + f->getName());
                 if (!locals.homes.count(f))
-                    for (unsigned j = 0; j < kinds.size(); ++j)
-                        if (kinds[j] != '-')
-                            b.CreateStore(b.getInt64(0), at(j * 8), true);
+                    for (unsigned j = 0; j < kinds.size(); )
+                    {
+                        if (kinds[j] == '-') { ++j; continue; }
+                        unsigned first = j;
+                        while (kinds[j] != '-') ++j;
+                        b.CreateMemSet(at(first * 8), b.getInt8(0), (j - first) * 8, Align(8), true);
+                    }
                 auto* ret = b.CreateIntrinsic(Intrinsic::addressofreturnaddress, {b.getPtrTy()}, {});
                 auto* token = at(bytes - 8);
                 b.CreateStore(b.getInt64(0), token, true);
                 b.CreateStore(token, at(bytes), true);
                 b.CreateStore(ret, at(bytes + 8), true);
                 b.CreateStore(cookie, at(bytes + 16), true);
-                instrumentFrameStress(*f, token);
+                instrumentFrameAnchors(*f, token);
             }
             if (callback)
             {
@@ -396,6 +485,7 @@ static void nativeFrames(Module& m, PhysicalLocals& locals)
 static void emitNativeRootLayouts(Module& m)
 {
     auto& ctx = m.getContext();
+    unsigned serial = 0;
     for (auto& f : m)
     {
         if (f.isDeclaration() || !(f.hasFnAttribute("dotnet.win64-v4") ||
@@ -403,14 +493,11 @@ static void emitNativeRootLayouts(Module& m)
             continue;
         auto* entry = &*f.getEntryBlock().getFirstInsertionPt();
         AllocaInst* storage = nullptr;
-        bool variable = false;
+        bool variable = variableNativeFrame(f);
         for (auto& i : instructions(f))
             if (auto* a = dyn_cast<AllocaInst>(&i))
-            {
                 if (a->getName() == "native.locals")
                     storage = a;
-                variable |= !a->isStaticAlloca() || a->getAlign() > Align(16);
-            }
         StringRef kinds;
         if (f.hasFnAttribute("dotnet.native-roots") && !f.hasFnAttribute("dotnet.native-filter"))
             kinds = f.getFnAttribute("dotnet.native-roots").getValueAsString();
@@ -422,21 +509,39 @@ static void emitNativeRootLayouts(Module& m)
             f.getFnAttribute("dotnet.native-spills").getValueAsString().getAsInteger(10, extra);
         unsigned flags = (extra << 4) | f.hasFnAttribute("dotnet.reverse-entry") | (unsigned(variable) << 1) |
             (unsigned(f.hasGC()) << 2) | (unsigned(f.hasFnAttribute("dotnet.physical-locals")) << 3);
-        auto* value = ConstantStruct::getAnon({&f, b.getInt32(kinds.size()), b.getInt32(flags),
-            ConstantDataArray::getString(ctx, kinds, false)});
-        auto* desc = new GlobalVariable(m, value->getType(), true, GlobalValue::PrivateLinkage, value, "gc.layout");
-        if (kinds.empty() && !extra)
+        // Emit image-relative references. Local labels become section
+        // addends, so the COFF pass can intern complete layouts including
+        // the final displacement without touching the executable code.
+        bool addressed = !kinds.empty() || extra;
+        std::string label = ".Ldotnet_frame_" + std::to_string(++serial);
+        std::string data = ".section .llvmlt,\"dr\"\n" + label + ": .long " +
+            std::to_string(kinds.size()) + "," + std::to_string(flags) + "\n";
+        data += addressed ? "1: leaq $0, %r11\n.fill 8-(.-1b),1,0\n" : ".quad 0\n";
+        for (size_t j = 0; j < kinds.size(); j += 16)
         {
-            auto* ty = FunctionType::get(b.getVoidTy(), {b.getPtrTy()}, false);
-            auto* code = InlineAsm::get(ty, ".section .llvmds,\"dr\"\n.quad ${0:c},0\n.text", "i,~{rbp}", true);
-            b.CreateCall(code, {desc})->addFnAttr(Attribute::get(ctx, "gc-leaf-function"));
-            continue;
+            uint32_t mask = 0;
+            for (unsigned k = 0; k < 16 && j + k < kinds.size(); ++k)
+                mask |= uint32_t(StringRef("-obp").find(kinds[j+k])) << (2*k);
+            data += ".long " + std::to_string(mask) + "\n";
         }
-        auto* ty = FunctionType::get(b.getVoidTy(), {b.getPtrTy(), b.getPtrTy()}, false);
-        auto* code = InlineAsm::get(ty, ".section .llvmds,\"dr\"\n.quad ${1:c}\n"
-            "1: leaq $0, %r11\n.fill 8-(.-1b),1,0\n.text", "*m,i,~{rbp}", true);
-        auto* c = b.CreateCall(code, {storage, desc});
-        c->addParamAttr(0, Attribute::get(ctx, Attribute::ElementType, storage->getAllocatedType()));
+        data += ".section .llvmdx,\"dr\"\n.rva ";
+        data += addressed ? "${1:c}" : "${0:c}";
+        data += ", " + label + "\n.text";
+        // A non-leaf must preserve the incoming RBP so its dynamic
+        // caller can be unwound even when this frame is the top anchor.
+        bool leaf = !llvm::any_of(instructions(f), [](const Instruction& i) {
+            return isa<GCStatepointInst>(i) || (isa<CallBase>(i) && !isa<IntrinsicInst>(i));
+        });
+        std::string constraints = addressed ? "*m,i" : "i";
+        if (!leaf) constraints += ",~{rbp}";
+        SmallVector<Value*, 2> args;
+        if (addressed) args.push_back(storage);
+        args.push_back(&f);
+        SmallVector<Type*, 2> types(args.size(), b.getPtrTy());
+        auto* ty = FunctionType::get(b.getVoidTy(), types, false);
+        auto* c = b.CreateCall(InlineAsm::get(ty, data, constraints, true), args);
+        if (addressed)
+            c->addParamAttr(0, Attribute::get(ctx, Attribute::ElementType, storage->getAllocatedType()));
         c->addFnAttr(Attribute::get(ctx, "gc-leaf-function"));
     }
 }

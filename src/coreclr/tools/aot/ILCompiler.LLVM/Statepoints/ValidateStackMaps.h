@@ -47,7 +47,8 @@ struct Image
                 name == ".llvm_stackmaps" || name == ".llvm_st" || name == ".llvgc" ||
                 name == ".llvmbg" || name == ".llvmpc" || name == ".llvmpi" ||
                 name == ".llvmpp" || name == ".llvmps" || name == ".llvmpv" ||
-                name == ".llvmpq" || name == ".llvmpn" || (pe && (name == ".llvmpf" || name == ".llvmds")))
+                name == ".llvmpq" || name == ".llvmpn" || name == ".llvmdx" || name == ".llvmlt" ||
+                (pe && (name == ".llvmpf" || name == ".llvmds")))
             {
                 if (!sections.emplace(name.str(), section).second)
                     fail("multiple sections not supported: " + name);
@@ -457,6 +458,47 @@ struct Audit
 
     void verifyLocals(Image& pe)
     {
+        if (pe.sections.count(".llvmdx") || pe.sections.count(".llvmlt"))
+        {
+            if (pe.sections.count(".llvmds"))
+                fail("mixed native descriptor formats");
+            auto index = pe.bytes(".llvmdx");
+            auto layouts = pe.bytes(".llvmlt");
+            auto first = pe.coff->getCOFFSection(pe.sections.at(".llvmlt"))->VirtualAddress;
+            auto* text = pe.coff->getCOFFSection(pe.sections.at(".text"));
+            uint32_t previous = 0;
+            size_t cursor = 0;
+            std::set<uint32_t> seen;
+            for (size_t i = 0; i < index.data.size(); i += 8)
+            {
+                uint32_t method = index.u32(i), pos = index.u32(i + 4) - first;
+                if (method <= previous || method - text->VirtualAddress >= text->VirtualSize)
+                    fail("unordered native methods");
+                previous = method;
+                if ((pos & 3) || pos > cursor || (pos < cursor && !seen.count(pos)))
+                    fail("invalid native layout pointer");
+                unsigned words = layouts.u32(pos), flags = layouts.u32(pos + 4);
+                auto it = physical.find(pe.coff->getImageBase() + method);
+                if (bool(flags & 8) != (it != physical.end() && it->second))
+                    fail("native layout and physical homes disagree");
+                if (pos < cursor)
+                    continue;
+                if (words > (1u << 21) || ((flags & 1) && !words) || ((flags & 4) && (flags >> 4)))
+                    fail("invalid native frame size");
+                seen.insert(pos);
+                cursor += 16 + 4 * ((words + 15) / 16);
+                layouts.need(0, cursor);
+                if (words && (layouts.u32(cursor - 4) >> (2 * ((words - 1) & 15))))
+                    fail("invalid terminal native slot");
+                unsigned mod = layouts.u8(pos+10) >> 6, rm = layouts.u8(pos+10) & 7;
+                if (!words && !(flags >> 4) ? layouts.u64(pos+8) != 0 :
+                    layouts.u16(pos+8) != 0x8d4c || (layouts.u8(pos+10) & 56) != 24 || mod == 3 ||
+                    !((rm == 4 && layouts.u8(pos+11) == 36) || (rm == 5 && mod)))
+                    fail("invalid native local address");
+            }
+            if (cursor != layouts.data.size())
+                fail("orphaned native layout");
+        }
         if (pe.sections.count(".llvmds"))
         {
             auto table = pe.bytes(".llvmds");
