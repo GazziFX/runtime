@@ -12,6 +12,53 @@ struct PhysicalLocals
 
     bool automatic;
     unsigned selected = 0;
+    unsigned joined = 0, joinedWords = 0;
+
+    // A v4 frame may store the typed array at offset zero, immediately
+    // followed by the unwind token, self, return slot and ABI cookie.
+    static ArrayType* localArray(AllocaInst* block)
+    {
+        if (!block) return nullptr;
+        auto* type = block->getAllocatedType();
+        if (!block->getFunction()->hasFnAttribute("dotnet.joined-homes"))
+            return dyn_cast<ArrayType>(type);
+        auto* frame = dyn_cast<StructType>(type);
+        if (!frame || frame->isOpaque() || frame->isPacked() || frame->getNumElements() != 2 ||
+            frame->getElementType(1) != ArrayType::get(Type::getInt64Ty(block->getContext()), 4) ||
+            block->getName() != "native.locals" || !block->isStaticAlloca() || block->isArrayAllocation())
+            return nullptr;
+        return dyn_cast<ArrayType>(frame->getElementType(0));
+    }
+
+    // analyze() has moved every local access to homes. Recheck that the
+    // old allocation now has only token GEPs, never outgoing addresses.
+    bool canJoin(Function& f, AllocaInst* original, unsigned bytes) const
+    {
+        auto* block = homes.lookup(&f);
+        if (!block || !original || !f.hasGC() || f.getGC() != "coreclr" ||
+            !f.hasFnAttribute("dotnet.win64-v4") || f.hasPersonalityFn())
+            return false;
+        auto* array = cast<ArrayType>(block->getAllocatedType());
+        const auto& dl = f.getParent()->getDataLayout();
+        auto size = array->getNumElements() * 8;
+        if (bytes != size + 8 || dl.getTypeAllocSize(array) != size ||
+            !f.hasFnAttribute("dotnet.native-roots") || original->use_empty())
+            return false;
+        for (auto* u : original->users())
+        {
+            auto* gep = dyn_cast<GetElementPtrInst>(u);
+            APInt delta(64, 0);
+            if (!gep || !gep->accumulateConstantOffset(dl, delta) || delta != size)
+                return false;
+            for (auto* user : gep->users())
+            {
+                auto* st = dyn_cast<StoreInst>(user);
+                if (!st || st->getPointerOperand() != gep || !st->getValueOperand()->getType()->isIntegerTy(64))
+                    return false;
+            }
+        }
+        return true;
+    }
 
     explicit PhysicalLocals(StringRef file, bool autoSelect = false) : automatic(autoSelect)
     {
@@ -590,7 +637,9 @@ struct PhysicalLocals
         }
         for (auto [method, block] : homes)
         {
-            unsigned count = cast<ArrayType>(block->getAllocatedType())->getNumElements();
+            auto* array = localArray(block);
+            if (!array) fail("invalid physical locals in " + method->getName());
+            unsigned count = array->getNumElements();
             SmallVector<Value*, 16> slots(2 * count, block);
             SmallVector<GCStatepointInst*, 16> calls;
             for (auto& ins : instructions(method))

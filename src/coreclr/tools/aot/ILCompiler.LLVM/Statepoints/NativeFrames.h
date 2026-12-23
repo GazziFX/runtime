@@ -1124,7 +1124,7 @@ static Function* createColdNullInit(Module& m, Constant* cookie)
 
 // The calling convention is final. Allocate spill slots and publish the
 // layout only after optimization and selection of the remaining GC homes.
-static Function* nativeFrames(Module& m, PhysicalLocals& locals, bool coldNull)
+static Function* nativeFrames(Module& m, PhysicalLocals& locals, bool coldNull, bool joinHomes)
 {
     auto& ctx = m.getContext();
     Function* init = nullptr;
@@ -1146,8 +1146,30 @@ static Function* nativeFrames(Module& m, PhysicalLocals& locals, bool coldNull)
         IRBuilder<> b(&*f->getEntryBlock().getFirstInsertionPt());
         // A filter receives the original frame as an explicit first
         // argument after lowering. It has no LSSA locals of its own.
-        auto* storage = b.CreateAlloca(ArrayType::get(b.getInt8Ty(), bytes + 24 + (callback ? 32 : 0) + extra), nullptr, "native.locals");
+        auto* home = joinHomes && !callback && !extra && locals.canJoin(*f, original, bytes)
+                         ? locals.homes.lookup(f) : nullptr;
+        Type* layout = ArrayType::get(b.getInt8Ty(), bytes + 24 + (callback ? 32 : 0) + extra);
+        if (home)
+        {
+            auto* type = StructType::get(ctx, {home->getAllocatedType(), ArrayType::get(b.getInt64Ty(), 4)});
+            const auto& dl = m.getDataLayout();
+            if (dl.getStructLayout(type)->getElementOffset(1) != bytes - 8 ||
+                dl.getTypeAllocSize(type) != bytes + 24)
+                fail("unexpected joined frame layout: " + f->getName());
+            layout = type;
+        }
+        auto* storage = b.CreateAlloca(layout, nullptr, "native.locals");
         storage->setAlignment(Align(16));
+        if (home)
+        {
+            home->replaceAllUsesWith(storage);
+            if (home == &*b.GetInsertPoint()) b.SetInsertPoint(home->getNextNode());
+            home->eraseFromParent();
+            locals.homes[f] = storage;
+            f->addFnAttr("dotnet.joined-homes");
+            ++locals.joined;
+            locals.joinedWords += bytes / 8 - 1;
+        }
         // These slots have no incoming values. A single zero fill lets
         // the target use vector stores for consecutive GC homes.
         if (extra)

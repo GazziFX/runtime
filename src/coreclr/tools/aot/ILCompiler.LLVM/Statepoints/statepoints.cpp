@@ -199,7 +199,7 @@ static void lowerNativeAbi(StringRef input, StringRef output, unsigned copies = 
 
 static void rewrite(StringRef input, StringRef output, StringRef manifest = {}, bool automatic = false,
                     StringRef leafModules = {}, bool direct = false, bool native = false, bool finalModule = false,
-                    bool coldNull = false, unsigned shared = 0)
+                    bool coldNull = false, unsigned shared = 0, bool joinHomes = false)
 {
     LLVMContext ctx;
     auto buffer = check(errorOrToExpected(MemoryBuffer::getFile(input)));
@@ -314,7 +314,7 @@ static void rewrite(StringRef input, StringRef output, StringRef manifest = {}, 
     {
         functions.clear();
         if (native)
-            coldInit = nativeFrames(m, locals, coldNull);
+            coldInit = nativeFrames(m, locals, coldNull, joinHomes);
         else
             lowerDirectAbi(m, locals);
     }
@@ -433,6 +433,8 @@ static void rewrite(StringRef input, StringRef output, StringRef manifest = {}, 
     errs() << input << " eligible=" << included << " sites=" << sites << " relocates=" << relocates;
     if (automatic)
         errs() << " auto-frames=" << locals.selected;
+    if (joinHomes)
+        errs() << " joined-frames=" << locals.joined << " joined-words=" << locals.joinedWords;
     errs() << " invoke=" << seh.edges.size() << " eh-relocated=" << seh.spills;
     for (auto& it : skipped)
         errs() << " shadow-" << it.first << "=" << it.second;
@@ -628,9 +630,12 @@ static void compile(int argc, char** argv)
     bool native = finalModule || (automatic && argc >= 8 && StringRef(argv[7]) == "--native-frames");
     bool leaves = direct || (automatic && argc >= 9 && StringRef(argv[7]) == "--leaf-abi");
     bool physical = argc >= 8 && StringRef(argv[6]) == "--physical-locals";
+    int firstFlag = leaves || coldNull || shared ? 9 : physical || native ? 8 : automatic ? 7 : 6;
+    bool joinHomes = finalModule && firstFlag < argc && StringRef(argv[firstFlag]) == "--join-native-homes";
+    if (joinHomes) ++firstFlag;
     auto run = [&](StringRef source, StringRef dest, ArrayRef<StringRef> flags) {
         SmallVector<StringRef, 32> args{clang, "-x", "ir", source, "-o", dest};
-        for (int i = leaves || coldNull || shared ? 9 : physical || native ? 8 : automatic ? 7 : 6; i < argc; i++)
+        for (int i = firstFlag; i < argc; i++)
             args.push_back(argv[i]);
         args.append(flags.begin(), flags.end());
         auto exe = check(errorOrToExpected(sys::findProgramByName(clang)));
@@ -653,7 +658,7 @@ static void compile(int argc, char** argv)
             if (StringRef(argv[i]).starts_with("-flto") || StringRef(argv[i]) == "-emit-llvm")
                 fail("LTO must finish before statepoint lowering");
     rewrite(finalModule ? input : StringRef(optimized), rewritten,
-            physical ? argv[7] : "", automatic, leaves ? argv[8] : "", direct, native, finalModule, coldNull, shared);
+            physical ? argv[7] : "", automatic, leaves ? argv[8] : "", direct, native, finalModule, coldNull, shared, joinHomes);
     // Machine tail duplication can clone a shared resume/rethrow site
     // under the same ID. Preserve the one-to-one mapping verified below.
     run(rewritten, object, {"-Xclang", "-disable-llvm-passes", "-mllvm", "-disable-early-taildup",

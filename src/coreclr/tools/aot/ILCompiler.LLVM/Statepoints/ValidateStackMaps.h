@@ -338,7 +338,7 @@ struct ExpectedSite
     unsigned homes;
     bool independent;
     bool invoke;
-    bool entry, native;
+    bool entry, native, joined;
 };
 
 using Sites = std::map<uint64_t, ExpectedSite>;
@@ -379,7 +379,7 @@ static Sites expectedSites(Module& m)
                         fail("invalid local descriptor in " + f.getName());
                     Value* first = sp->deopt_begin()->get();
                     auto* block = dyn_cast<AllocaInst>(first);
-                    auto* array = block ? dyn_cast<ArrayType>(block->getAllocatedType()) : nullptr;
+                    auto* array = PhysicalLocals::localArray(block);
                     if (!array || array->getNumElements() != homes || !array->getElementType()->isPointerTy() ||
                         array->getElementType()->getPointerAddressSpace() != 1)
                         fail("invalid local array in " + f.getName());
@@ -412,7 +412,8 @@ static Sites expectedSites(Module& m)
                     fail("odd number of WinEH slots");
                 ExpectedSite item{f.getName().str(), static_cast<unsigned>(pairs.size()), shape(pairs, widths),
                                   exceptional, homes, attr.isValid() || f.hasFnAttribute("dotnet.forwarding-frame"),
-                                  isa<InvokeInst>(i), entry, f.hasFnAttribute("dotnet.native-body")};
+                                  isa<InvokeInst>(i), entry, f.hasFnAttribute("dotnet.native-body"),
+                                  f.hasFnAttribute("dotnet.joined-homes")};
                 if (!expected.emplace(sp->getID(), item).second)
                     fail("duplicate site ID");
             }
@@ -455,6 +456,7 @@ struct Audit
     std::map<uint64_t, uint32_t> homeOffsets;
     std::map<std::string, unsigned> declared;
     std::map<uint64_t, unsigned> physical;
+    std::map<uint64_t, unsigned> joinedOffsets;
 
     void verifyLocals(Image& pe)
     {
@@ -481,6 +483,20 @@ struct Audit
                 auto it = physical.find(pe.coff->getImageBase() + method);
                 if (bool(flags & 8) != (it != physical.end() && it->second))
                     fail("native layout and physical homes disagree");
+                // Check every method, including references to interned layouts.
+                // The native LEA and the first stack-map pair must name exactly
+                // the same RSP-relative word in the final executable.
+                auto joined = joinedOffsets.find(pe.coff->getImageBase() + method);
+                if (joined != joinedOffsets.end())
+                {
+                    unsigned mode = layouts.u8(pos + 10);
+                    if (flags != 12 || it == physical.end() || words != it->second + 1 ||
+                        layouts.u16(pos + 8) != 0x8d4c || layouts.u8(pos + 11) != 0x24 ||
+                        !((mode == 0x5c && joined->second < 128 && layouts.u8(pos + 12) == joined->second) ||
+                          (mode == 0x9c && layouts.u32(pos + 12) == joined->second)))
+                        fail("joined native layout disagrees with GCInfo");
+                    joinedOffsets.erase(joined);
+                }
                 if (pos < cursor)
                     continue;
                 if (words > (1u << 21) || ((flags & 1) && !words) || ((flags & 4) && (flags >> 4)))
@@ -499,6 +515,8 @@ struct Audit
             if (cursor != layouts.data.size())
                 fail("orphaned native layout");
         }
+        if (!joinedOffsets.empty())
+            fail("missing native layout for joined homes");
         if (pe.sections.count(".llvmds"))
         {
             auto table = pe.bytes(".llvmds");
@@ -842,6 +860,9 @@ struct Audit
                 Widths widths;
                 next += 16;
                 unsigned homes = where->second.homes;
+                bool joined = where->second.joined;
+                if (joined && !homes)
+                    fail("missing joined locals in " + name);
                 if (!j && where->second.independent)
                 {
                     if (!declared.emplace(name.str(), homes).second ||
@@ -877,14 +898,16 @@ struct Audit
                         if (k == 3)
                             homeStart = static_cast<unsigned>(offset);
                         unsigned pos = ((k - 3) / 2) * 8;
-                        if (uint64_t(homeStart) + homes * 8 > frameSize ||
+                        if (uint64_t(homeStart) + homes * 8 + (joined ? 32 : 0) > frameSize ||
                             offset != homeStart + (direct ? 0 : pos) || raw.u16(next+2) != 8)
                             fail("inconsistent local block offsets in " + name);
+                        if (joined && pe && k == 3 && joinedOffsets.emplace(va, homeStart).first->second != homeStart)
+                            fail("inconsistent joined frame addresses in " + name);
                         offset = homeStart + pos;
                         if (direct)
                             homeOffsets.emplace(section + next + 8, static_cast<uint32_t>(offset));
                     }
-                    else if (homes && offset < uint64_t(homeStart) + homes * 8 &&
+                    else if (homes && offset < uint64_t(homeStart) + homes * 8 + (joined ? 32 : 0) &&
                              offset + raw.u16(next+2) > homeStart)
                         fail("overlapping live and local slots in " + name);
                     if (direct)
