@@ -41,6 +41,7 @@ static ExitOnError check("ilc-statepoints: ");
 
 #include "WinEH.h"
 
+#include "llvm/Transforms/Utils/PromoteMemToReg.h"
 #include "PhysicalLocals.h"
 
 static StringRef shadowReason(Function& f, const PhysicalLocals& locals, bool probe = false)
@@ -53,7 +54,7 @@ static StringRef shadowReason(Function& f, const PhysicalLocals& locals, bool pr
         if (auto* cast = dyn_cast<CastInst>(&i))
         {
             if (isa<AddrSpaceCastInst, IntToPtrInst>(cast) && cast->getType()->getPointerAddressSpace() == 1 &&
-                !locals.isLocalByref(cast, probe ? f.getArg(0) : nullptr))
+                !locals.isLocalByref(cast, probe ? PhysicalLocals::frameBase(f) : nullptr))
                 return "opaque";
             if (isa<PtrToIntInst>(cast) && cast->getSrcTy()->getPointerAddressSpace() == 1)
                 return "opaque";
@@ -172,6 +173,23 @@ static void normalizeStaticStress(Function& f)
     }
 }
 
+static void lowerNativeAbi(StringRef input, StringRef output)
+{
+    LLVMContext ctx;
+    auto buffer = check(errorOrToExpected(MemoryBuffer::getFile(input)));
+    auto module = check(parseBitcodeFile(buffer->getMemBufferRef(), ctx));
+    const auto& triple = module->getTargetTriple();
+    if (!triple.isOSWindows() || triple.getArch() != Triple::x86_64 || verifyModule(*module, &errs()))
+        fail("expected verified Windows x64 bitcode");
+    nativeAbi(*module);
+    if (verifyModule(*module, &errs()))
+        fail("invalid early native ABI");
+    std::error_code ec;
+    raw_fd_ostream os(output, ec, sys::fs::OF_None);
+    if (ec) fail(ec.message());
+    WriteBitcodeToFile(*module, os);
+}
+
 static void rewrite(StringRef input, StringRef output, StringRef manifest = {}, bool automatic = false,
                     StringRef leafModules = {}, bool direct = false, bool native = false)
 {
@@ -183,6 +201,7 @@ static void rewrite(StringRef input, StringRef output, StringRef manifest = {}, 
     if (!triple.isOSWindows() || triple.getArch() != Triple::x86_64 || verifyModule(m, &errs()))
         fail("expected verified Windows x64 bitcode");
 
+    if (native) restoreFrameBases(m);
     if (native)
         m.getOrInsertNamedMetadata("llvm.linker.options")->addOperand(
             MDNode::get(ctx, {MDString::get(ctx, "/FAILIFMISMATCH:NativeAotLeafABI=v4")}));
@@ -563,7 +582,9 @@ static void compile(int argc, char** argv)
 
     // The second invocation performs machine code generation only. In particular
     // there must be no more inlining or ordinary IR optimization after RS4GC.
-    run(input, optimized, {"-emit-llvm"});
+    const std::string abi = (input + ".abi").str();
+    if (native) lowerNativeAbi(input, abi);
+    run(native ? StringRef(abi) : input, optimized, {"-emit-llvm"});
     rewrite(optimized, rewritten, physical ? argv[7] : "", automatic, leaves ? argv[8] : "", direct, native);
     // Machine tail duplication can clone a shared resume/rethrow site
     // under the same ID. Preserve the one-to-one mapping verified below.

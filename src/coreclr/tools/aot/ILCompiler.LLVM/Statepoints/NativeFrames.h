@@ -444,7 +444,7 @@ static SmallVector<AllocaInst*, 16> reloadNativeValues(Function& f)
 // references to an addressable method (including data and aliases) retain
 // its original symbol. Only managed edges lose argument zero. An unmanaged
 // calli can have the same IR type and must retain its first real parameter.
-static void nativeFrames(Module& m, PhysicalLocals& locals)
+static void nativeAbi(Module& m)
 {
     auto& ctx = m.getContext();
     unsigned edges = 0, indirect = 0, invokes = 0, filters = 0, reverse = 0, parents = 0;
@@ -465,6 +465,17 @@ static void nativeFrames(Module& m, PhysicalLocals& locals)
         {
             if (f.arg_empty() || f.getArg(0)->getName() != "p0" || !f.getArg(0)->getType()->isPointerTy())
                 fail("unknown data thunk: " + f.getName());
+            // The unoptimized data emitter copies p0 through local allocas.
+            // Expose forwarding edges without running the default O2 pipeline.
+            SmallVector<AllocaInst*, 8> args;
+            for (auto& i : f.getEntryBlock())
+                if (auto* a = dyn_cast<AllocaInst>(&i); a && isAllocaPromotable(a))
+                    args.push_back(a);
+            if (!args.empty())
+            {
+                DominatorTree dt(f);
+                PromoteMemToReg(args, dt);
+            }
             for (auto& u : f.getArg(0)->uses())
             {
                 auto* cb = dyn_cast<CallBase>(u.getUser());
@@ -535,7 +546,6 @@ static void nativeFrames(Module& m, PhysicalLocals& locals)
         ++edges;
     }
 
-    auto* cookie = m.getOrInsertGlobal("RhpLlvmNativeFramesV4", Type::getInt8Ty(ctx));
     for (auto* f : declarations)
         definitions.push_back(f);
     for (auto* f : definitions)
@@ -548,66 +558,25 @@ static void nativeFrames(Module& m, PhysicalLocals& locals)
             if (!filter && (f->getFnAttribute("dotnet.native-size").getValueAsString().getAsInteger(10, bytes)
                          || (bytes & 7) || bytes > 0x1000000))
                 fail("invalid native allocation: " + f->getName());
-            auto spills = reloadNativeValues(*f);
-            unsigned extra = spills.size() * 8;
-            f->addFnAttr("dotnet.native-spills", std::to_string(spills.size()));
             IRBuilder<> b(&*f->getEntryBlock().getFirstInsertionPt());
-            // A filter receives the original frame as an explicit first
-            // argument after lowering. It has no LSSA locals of its own.
-            auto* storage = b.CreateAlloca(ArrayType::get(b.getInt8Ty(), bytes + 24 + (callback ? 32 : 0) + extra), nullptr, "native.locals");
-            storage->setAlignment(Align(16));
-            // These slots have no incoming values. A single zero fill lets
-            // the target use vector stores for consecutive GC homes.
-            if (extra)
-                b.CreateMemSet(b.CreateConstGEP1_64(b.getInt8Ty(), storage, bytes + 24 + (callback ? 32 : 0)),
-                               b.getInt8(0), extra, Align(8), true);
-            for (unsigned j = 0; j < spills.size(); ++j)
+            Value* frame = PoisonValue::get(b.getPtrTy());
+            if (callback || !f->getArg(0)->use_empty())
             {
-                auto* addr = b.CreateConstGEP1_64(b.getInt8Ty(), storage, bytes + 24 + (callback ? 32 : 0) + j * 8);
-                spills[j]->replaceAllUsesWith(addr);
-                if (spills[j] == &*b.GetInsertPoint()) b.SetInsertPoint(spills[j]->getNextNode());
-                spills[j]->eraseFromParent();
-            }
-            Value* frame = storage;
-            if (callback)
-                frame = b.CreateConstGEP1_64(b.getInt8Ty(), storage, 32);
-            if (bytes)
-            {
-                auto at = [&](unsigned offset) { return b.CreateConstGEP1_64(b.getInt8Ty(), frame, offset); };
-                if (!f->hasFnAttribute("dotnet.native-roots"))
-                {
-                    // Leaf spills need no unwind token. Never infer an empty
-                    // bitmap for a function that can reach a safepoint.
-                    for (auto& i : instructions(*f))
-                        if (auto* cb = dyn_cast<CallBase>(&i); cb && !isa<IntrinsicInst>(cb))
-                        {
-                            auto* fn = cb->getCalledFunction();
-                            if (callback && fn && (fn->getName() == "RhpReversePInvoke" ||
-                                                   fn->getName() == "RhpReversePInvokeReturn"))
-                                continue;
-                            if (!cb->hasFnAttr("gc-leaf-function"))
-                                fail("missing native root layout: " + f->getName());
-                        }
-                    f->addFnAttr("dotnet.native-roots", std::string(bytes / 8, '-'));
-                }
-                auto kinds = f->getFnAttribute("dotnet.native-roots").getValueAsString();
-                if (kinds.size() != bytes / 8 || kinds.back() != '-' || kinds.find_first_not_of("-obp") != StringRef::npos)
-                    fail("missing or invalid native root layout: " + f->getName());
-                if (!locals.homes.count(f))
-                    for (unsigned j = 0; j < kinds.size(); )
-                    {
-                        if (kinds[j] == '-') { ++j; continue; }
-                        unsigned first = j;
-                        while (kinds[j] != '-') ++j;
-                        b.CreateMemSet(at(first * 8), b.getInt8(0), (j - first) * 8, Align(8), true);
-                    }
-                auto* ret = b.CreateIntrinsic(Intrinsic::addressofreturnaddress, {b.getPtrTy()}, {});
-                auto* token = at(bytes - 8);
-                b.CreateStore(b.getInt64(0), token, true);
-                b.CreateStore(token, at(bytes), true);
-                b.CreateStore(ret, at(bytes + 8), true);
-                b.CreateStore(cookie, at(bytes + 16), true);
-                instrumentFrameAnchors(*f, token);
+                auto* storage = b.CreateAlloca(ArrayType::get(b.getInt8Ty(), bytes + 24 + (callback ? 32 : 0)),
+                                               nullptr, "native.storage");
+                storage->setAlignment(Align(16));
+                auto marker = m.getOrInsertFunction("dotnet.frame.address", b.getPtrTy(), b.getPtrTy());
+                auto* fn = cast<Function>(marker.getCallee());
+                fn->setDoesNotAccessMemory();
+                fn->setDoesNotThrow();
+                fn->addFnAttr(Attribute::WillReturn);
+                fn->addFnAttr("gc-leaf-function");
+                frame = b.CreateCall(marker, {storage}, "native.base");
+                if (callback)
+                    frame = b.CreateConstGEP1_64(b.getInt8Ty(), frame, 32);
+                // The unwind token belongs to this function.
+                f->removeFnAttr(Attribute::AlwaysInline);
+                f->addFnAttr(Attribute::NoInline);
             }
             if (callback)
             {
@@ -659,11 +628,6 @@ static void nativeFrames(Module& m, PhysicalLocals& locals)
             for (unsigned j = 1; j < f->arg_size(); ++j)
                 f->getArg(j)->replaceAllUsesWith(fn->getArg(j-1));
             fn->splice(fn->end(), f);
-            if (auto* block = locals.homes.lookup(f))
-            {
-                locals.homes.erase(f);
-                locals.homes[fn] = block;
-            }
         }
         f->replaceAllUsesWith(fn);
         f->eraseFromParent();
@@ -682,6 +646,114 @@ static void nativeFrames(Module& m, PhysicalLocals& locals)
     errs() << "v4 methods=" << bodies << " external=" << globals << " managed=" << edges
            << " indirect=" << indirect << " invokes=" << invokes << " filters=" << filters
            << " parents=" << parents << " reverse=" << reverse << "\n";
+}
+
+
+// O2 must not scalarize address-taken LSSA homes or eliminate GC-visible
+// stores. Remove the opaque pointer identity only after optimization.
+static void restoreFrameBases(Module& m)
+{
+    auto* fn = m.getFunction("dotnet.frame.address");
+    if (!fn) return;
+    SmallPtrSet<Function*, 32> seen;
+    while (!fn->use_empty())
+    {
+        auto* call = cast<CallInst>(fn->user_back());
+        auto* storage = dyn_cast<AllocaInst>(call->getArgOperand(0));
+        if (!storage || !storage->isStaticAlloca() || !seen.insert(call->getFunction()).second)
+            fail("ambiguous physical frame in " + call->getFunction()->getName());
+        storage->setMetadata("dotnet.frame", MDNode::get(m.getContext(), {}));
+        call->replaceAllUsesWith(storage);
+        call->eraseFromParent();
+    }
+    fn->eraseFromParent();
+}
+
+// The calling convention is final. Allocate spill slots and publish the
+// layout only after optimization and selection of the remaining GC homes.
+static void nativeFrames(Module& m, PhysicalLocals& locals)
+{
+    auto& ctx = m.getContext();
+    auto* cookie = m.getOrInsertGlobal("RhpLlvmNativeFramesV4", Type::getInt8Ty(ctx));
+    for (auto& method : m)
+    {
+        auto* f = &method;
+        bool callback = f->hasFnAttribute("dotnet.reverse-entry");
+        if (f->isDeclaration() || (!callback && !f->hasFnAttribute("dotnet.win64-v4")))
+            continue;
+        unsigned bytes = 0;
+        if (!f->hasFnAttribute("dotnet.native-filter") &&
+            f->getFnAttribute("dotnet.native-size").getValueAsString().getAsInteger(10, bytes))
+            fail("invalid frame size in " + f->getName());
+        auto* original = dyn_cast_or_null<AllocaInst>(PhysicalLocals::frameBase(*f));
+        auto spills = reloadNativeValues(*f);
+        unsigned extra = spills.size() * 8;
+        f->addFnAttr("dotnet.native-spills", std::to_string(spills.size()));
+        IRBuilder<> b(&*f->getEntryBlock().getFirstInsertionPt());
+        // A filter receives the original frame as an explicit first
+        // argument after lowering. It has no LSSA locals of its own.
+        auto* storage = b.CreateAlloca(ArrayType::get(b.getInt8Ty(), bytes + 24 + (callback ? 32 : 0) + extra), nullptr, "native.locals");
+        storage->setAlignment(Align(16));
+        // These slots have no incoming values. A single zero fill lets
+        // the target use vector stores for consecutive GC homes.
+        if (extra)
+            b.CreateMemSet(b.CreateConstGEP1_64(b.getInt8Ty(), storage, bytes + 24 + (callback ? 32 : 0)),
+                           b.getInt8(0), extra, Align(8), true);
+        for (unsigned j = 0; j < spills.size(); ++j)
+        {
+            auto* addr = b.CreateConstGEP1_64(b.getInt8Ty(), storage, bytes + 24 + (callback ? 32 : 0) + j * 8);
+            spills[j]->replaceAllUsesWith(addr);
+            if (spills[j] == &*b.GetInsertPoint()) b.SetInsertPoint(spills[j]->getNextNode());
+            spills[j]->eraseFromParent();
+        }
+        if (original)
+        {
+            original->replaceAllUsesWith(storage);
+            if (original == &*b.GetInsertPoint()) b.SetInsertPoint(original->getNextNode());
+            original->eraseFromParent();
+        }
+        Value* frame = storage;
+        if (callback)
+            frame = b.CreateConstGEP1_64(b.getInt8Ty(), storage, 32);
+        if (bytes)
+        {
+            auto at = [&](unsigned offset) { return b.CreateConstGEP1_64(b.getInt8Ty(), frame, offset); };
+            if (!f->hasFnAttribute("dotnet.native-roots"))
+            {
+                // Leaf spills need no unwind token. Never infer an empty
+                // bitmap for a function that can reach a safepoint.
+                for (auto& i : instructions(*f))
+                    if (auto* cb = dyn_cast<CallBase>(&i); cb && !isa<IntrinsicInst>(cb))
+                    {
+                        auto* fn = cb->getCalledFunction();
+                        if (callback && fn && (fn->getName() == "RhpLlvmEnterPreciseFrame" ||
+                                               fn->getName() == "RhpLlvmLeavePreciseFrame"))
+                            continue;
+                        if (!cb->hasFnAttr("gc-leaf-function"))
+                            fail("missing native root layout: " + f->getName());
+                    }
+                f->addFnAttr("dotnet.native-roots", std::string(bytes / 8, '-'));
+            }
+            auto kinds = f->getFnAttribute("dotnet.native-roots").getValueAsString();
+            if (kinds.size() != bytes / 8 || kinds.back() != '-' || kinds.find_first_not_of("-obp") != StringRef::npos)
+                fail("missing or invalid native root layout: " + f->getName());
+            if (!locals.homes.count(f))
+                for (unsigned j = 0; j < kinds.size(); )
+                {
+                    if (kinds[j] == '-') { ++j; continue; }
+                    unsigned first = j;
+                    while (kinds[j] != '-') ++j;
+                    b.CreateMemSet(at(first * 8), b.getInt8(0), (j - first) * 8, Align(8), true);
+                }
+            auto* ret = b.CreateIntrinsic(Intrinsic::addressofreturnaddress, {b.getPtrTy()}, {});
+            auto* token = at(bytes - 8);
+            b.CreateStore(b.getInt64(0), token, true);
+            b.CreateStore(token, at(bytes), true);
+            b.CreateStore(ret, at(bytes + 8), true);
+            b.CreateStore(cookie, at(bytes + 16), true);
+            instrumentFrameAnchors(*f, token);
+        }
+    }
 }
 
 // Let frame lowering resolve the address of the fixed local allocation.

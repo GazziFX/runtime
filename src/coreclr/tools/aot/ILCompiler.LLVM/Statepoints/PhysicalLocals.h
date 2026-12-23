@@ -36,9 +36,22 @@ struct PhysicalLocals
             fail("empty physical frame list");
     }
 
+    static Value* frameBase(Function& f)
+    {
+        if (f.hasFnAttribute("dotnet.win64-v4") || f.hasFnAttribute("dotnet.reverse-entry"))
+        {
+            for (auto& i : f.getEntryBlock())
+                if (auto* a = dyn_cast<AllocaInst>(&i); a && a->getMetadata("dotnet.frame"))
+                    return a;
+            return nullptr;
+        }
+        return !f.arg_empty() && f.getAttributes().hasParamAttr(0, "dotnet.shadow") &&
+               f.getArg(0)->getType()->isPointerTy() ? f.getArg(0) : nullptr;
+    }
+
     // Do not infer root kinds from pointer-sized stores. The JIT checks
     // the original LSSA layout and pinned locals. Recheck all remaining
-    // uses of the shadow argument after Clang's interprocedural passes.
+    // uses of the frame address after Clang's interprocedural passes.
     static bool candidate(Function* f, unsigned& count, bool byrefCallee = false)
     {
         // A callee can lose its GC strategy while processing the module.
@@ -47,9 +60,7 @@ struct PhysicalLocals
         if (!f || f->isDeclaration() ||
             (!(f->hasGC() && f->getGC() == "coreclr") &&
              !(byrefCallee && f->hasFnAttribute("dotnet.shadow-only"))) ||
-            f->arg_empty() || f->hasPersonalityFn() ||
-            !f->getAttributes().hasParamAttr(0, "dotnet.shadow") ||
-            !f->getArg(0)->getType()->isPointerTy())
+            f->hasPersonalityFn() || !frameBase(*f))
             return false;
         auto prefix = f->getFnAttribute("dotnet.gc-prefix");
         return prefix.isValid() && !prefix.getValueAsString().getAsInteger(10, count) && count <= 32;
@@ -68,7 +79,7 @@ struct PhysicalLocals
             if (!cb->isArgOperand(&use) || !cb->getCalledFunction() || !cb->getType()->isVoidTy())
                 return false;
             unsigned arg = cb->getArgOperandNo(&use);
-            if (arg != 1 && arg != 3)
+            if (cb->getFunction()->hasFnAttribute("dotnet.win64-v4") ? (arg != 0 && arg != 2) : (arg != 1 && arg != 3))
                 return false;
             if (!automatic)
                 return true;
@@ -197,7 +208,7 @@ struct PhysicalLocals
 
     bool analyze(Function& f, GlobalVariable* unwind, unsigned count, SmallVectorImpl<Use*>& local) const
     {
-        auto* shadow = f.getArg(0);
+        auto* shadow = frameBase(f);
         auto* token = ConstantExpr::getPtrToInt(unwind, Type::getInt64Ty(f.getContext()));
         bool header = false;
         for (auto& use : shadow->uses())
@@ -252,6 +263,88 @@ struct PhysicalLocals
         return header;
     }
 
+    // A write-only copy of a scalar gc-live value needs no second slot.
+    // Keep an entire prefix if any of its addresses escape, a slot is
+    // redefined, or we cannot prove the representation of every write.
+    static bool removeCopies(Function& f, GlobalVariable*& unwind, unsigned count)
+    {
+        if (!count || !f.hasFnAttribute("dotnet.win64-v4") || !f.hasFnAttribute("dotnet.native-roots"))
+            return false;
+        StringRef kinds = f.getFnAttribute("dotnet.native-roots").getValueAsString();
+        if (kinds.size() != count + 1 || kinds.back() != '-' ||
+            kinds.take_front(count).find_first_not_of("ob") != StringRef::npos)
+            return false;
+
+        auto& m = *f.getParent();
+        const auto& dl = m.getDataLayout();
+        SmallVector<Instruction*, 16> writes;
+        SmallVector<GetElementPtrInst*, 8> addresses;
+        SmallVector<bool, 8> seen(count, false);
+        auto check = [&](Use& u, unsigned index) {
+            auto* i = cast<Instruction>(u.getUser());
+            if (auto* st = dyn_cast<StoreInst>(i))
+            {
+                auto* v = st->getValueOperand();
+                if (!st->isSimple() || u.getOperandNo() != 1) return false;
+                if (!matchZero(v))
+                {
+                    if (v->getType() != PointerType::get(f.getContext(), 1) ||
+                        seen[index] || isa<PHINode>(v)) return false;
+                    seen[index] = true;
+                }
+            }
+            else if (auto* zero = dyn_cast<MemSetInst>(i))
+            {
+                if (zero->isVolatile() || !matchZero(zero->getValue())) return false;
+            }
+            else return false;
+            writes.push_back(i);
+            return true;
+        };
+        // analyze() has already bounded each write to the prefix. The
+        // only remaining use permitted is the verified unwind token.
+        auto* base = frameBase(f);
+        SmallVector<GetElementPtrInst*, 2> headers;
+        for (auto& use : base->uses())
+        {
+            if (auto* gep = dyn_cast<GetElementPtrInst>(use.getUser()))
+            {
+                APInt delta(64, 0);
+                if (!gep->accumulateConstantOffset(dl, delta) || delta.ugt(count * 8))
+                    return false;
+                if (delta == count * 8)
+                {
+                    headers.push_back(gep);
+                    continue;
+                }
+                for (auto& u : gep->uses())
+                    if (!check(u, delta.getZExtValue() / 8)) return false;
+                addresses.push_back(gep);
+            }
+            else if (!check(use, 0)) return false;
+        }
+        if (headers.empty()) return false;
+        for (auto* i : writes) i->eraseFromParent();
+        for (auto* gep : addresses) gep->eraseFromParent();
+        for (auto* header : headers)
+        {
+            header->replaceAllUsesWith(base);
+            header->eraseFromParent();
+        }
+        // The ILC token is defined in a different data module. Give this
+        // method a distinct one-word descriptor with an empty root bitmap.
+        auto* layout = ConstantInt::get(Type::getInt16Ty(f.getContext()), 1);
+        auto* compact = new GlobalVariable(m, layout->getType(), true, GlobalValue::ExternalLinkage,
+                                           layout, "__native_unwind_info_" + f.getName());
+        unwind->replaceAllUsesWith(compact);
+        unwind = compact;
+        f.addFnAttr("dotnet.promoted-homes", std::to_string(count));
+        f.addFnAttr("dotnet.native-size", "8");
+        f.addFnAttr("dotnet.native-roots", "-");
+        f.addFnAttr("dotnet.gc-prefix", "0");
+        return true;
+    }
+
     void prepare(Function& f)
     {
         unsigned count;
@@ -270,7 +363,7 @@ struct PhysicalLocals
         auto& m = *f.getParent();
         auto* unwind = m.getNamedGlobal(("__unwind_info_" + f.getName()).str());
         SmallVector<Use*, 16> local;
-        if (!unwind || f.arg_empty() || f.hasPersonalityFn() || !f.getArg(0)->getType()->isPointerTy() ||
+        if (!unwind || !frameBase(f) || f.hasPersonalityFn() ||
             !exclusiveToken(f, unwind) || (automatic && !noEscapingCasts(f)) || !analyze(f, unwind, count, local))
         {
             if (automatic)
@@ -278,7 +371,12 @@ struct PhysicalLocals
             fail("unsupported physical frame: " + f.getName());
         }
         ++selected;
-        auto* shadow = f.getArg(0);
+        if (automatic && removeCopies(f, unwind, count))
+        {
+            local.clear();
+            count = 0;
+        }
+        auto* shadow = frameBase(f);
         IRBuilder<> entry(&*f.getEntryBlock().getFirstInsertionPt());
         auto* type = ArrayType::get(entry.getPtrTy(1), count);
         auto* frame = entry.CreateAlloca(type, nullptr, "gc.locals");
@@ -344,8 +442,7 @@ struct PhysicalLocals
     // the PC map. Legacy slots and their pointees retain their normal pins.
     void protectCollectionByrefs(Function& f)
     {
-        if (f.arg_empty() || f.hasPersonalityFn() || homes.count(&f) || f.hasFnAttribute("dotnet.forwarding-frame") ||
-            !f.getAttributes().hasParamAttr(0, "dotnet.shadow"))
+        if (!frameBase(f) || f.hasPersonalityFn() || homes.count(&f) || f.hasFnAttribute("dotnet.forwarding-frame"))
             return;
         bool collect = false;
         SmallVector<AddrSpaceCastInst*, 2> casts;
@@ -358,7 +455,7 @@ struct PhysicalLocals
                 continue;
             auto* gep = dyn_cast<GetElementPtrInst>(c->getOperand(0));
             APInt offset(64, 0);
-            if (!gep || !gep->isInBounds() || gep->getPointerOperand() != f.getArg(0) ||
+            if (!gep || !gep->isInBounds() || gep->getPointerOperand() != frameBase(f) ||
                 !gep->accumulateConstantOffset(f.getParent()->getDataLayout(), offset) || offset.isNegative())
                 return;
             casts.push_back(c);
@@ -383,7 +480,7 @@ struct PhysicalLocals
 
     static void mapPinnedCalls(Function& f, bool native)
     {
-        if (f.arg_empty() || !f.getAttributes().hasParamAttr(0, "dotnet.shadow") ||
+        if ((!native && !frameBase(f)) || (native && !f.hasFnAttribute("dotnet.win64-v4")) ||
             (f.hasPersonalityFn() && !WinEH::supported(f)))
             return;
         unsigned alloc = 0, transitions = 0, polls = 0, stress = 0;
