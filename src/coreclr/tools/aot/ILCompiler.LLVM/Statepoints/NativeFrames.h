@@ -105,6 +105,150 @@ static void instrumentFrameAnchors(Function& f, Value* token)
         PhysicalLocals::reserveCalls(f, native, ".llvmpn", "dotnet.frame-pinvoke");
 }
 
+// All of these private AS1 spills are reported as interior roots. Never
+// pool them with typed LSSA homes, explicit pins or RS4GC spill pairs.
+static void shareNativeSlots(Function& f, SmallVectorImpl<AllocaInst*>& slots)
+{
+    unsigned n = slots.size();
+    if (n < 2)
+        return;
+    DenseMap<Value*, unsigned> number;
+    for (unsigned i = 0; i < n; ++i)
+    {
+        for (auto& use : slots[i]->uses())
+            if (!isa<LoadInst>(use.getUser()) &&
+                !(isa<StoreInst>(use.getUser()) && use.getOperandNo() == StoreInst::getPointerOperandIndex()))
+                fail("escaped native spill: " + f.getName());
+        number[slots[i]] = i;
+    }
+    struct Access { unsigned slot; bool write; };
+    struct Block
+    {
+        SmallVector<Access, 8> accesses;
+        BitVector boundary;
+        bool queued = true;
+    };
+    DenseMap<BasicBlock*, Block> blocks;
+    SmallVector<BasicBlock*, 32> work;
+    for (auto& bb : f)
+    {
+        auto& b = blocks[&bb];
+        b.boundary.resize(n);
+        work.push_back(&bb);
+        for (auto& i : bb)
+        {
+            auto* ld = dyn_cast<LoadInst>(&i);
+            auto* st = dyn_cast<StoreInst>(&i);
+            if (!ld && !st) continue;
+            auto it = number.find(ld ? ld->getPointerOperand() : st->getPointerOperand());
+            if (it != number.end())
+                b.accesses.push_back({it->second, st != nullptr});
+        }
+    }
+
+    // At every store, the written slot interferes with all slots whose
+    // contents must survive the store, even if the new value is dead.
+    // Propagate through all successors, including backedges and WinEH.
+    SmallVector<BitVector, 16> conflicts(n, BitVector(n));
+    while (!work.empty())
+    {
+        auto* bb = work.pop_back_val();
+        auto& b = blocks.find(bb)->second;
+        b.queued = false;
+        BitVector live = b.boundary;
+        for (auto a : llvm::reverse(b.accesses))
+        {
+            if (a.write)
+            {
+                live.reset(a.slot);
+                conflicts[a.slot] |= live;
+            }
+            else
+                live.set(a.slot);
+        }
+        for (auto* pred : predecessors(bb))
+        {
+            auto& prev = blocks.find(pred)->second;
+            if (!live.test(prev.boundary)) continue; // no new live bits
+            prev.boundary |= live;
+            if (!prev.queued)
+            {
+                work.push_back(pred);
+                prev.queued = true;
+            }
+        }
+    }
+    for (unsigned i = 0; i < n; ++i)
+        for (unsigned j : conflicts[i].set_bits())
+            conflicts[j].set(i);
+
+    // Use stable first-fit colors. A separate forward check below proves
+    // that every remaining load still reads the original logical slot.
+    SmallVector<unsigned, 16> colors;
+    SmallVector<AllocaInst*, 16> physical;
+    BitVector used(n);
+    for (unsigned i = 0; i < n; ++i)
+    {
+        used.reset();
+        for (unsigned j : conflicts[i].set_bits())
+            if (j < i) used.set(colors[j]);
+        unsigned color = used.find_first_unset();
+        colors.push_back(color);
+        if (color == physical.size())
+            physical.push_back(slots[i]);
+    }
+    if (physical.size() == n)
+        return;
+    // Track logical values that may have been overwritten. Every write
+    // invalidates all other members of its color, even on a single path.
+    SmallVector<BitVector, 16> members(physical.size(), BitVector(n));
+    for (unsigned i = 0; i < n; ++i)
+        members[colors[i]].set(i);
+    for (auto& bb : f)
+    {
+        auto& b = blocks.find(&bb)->second;
+        b.boundary.reset();
+        b.queued = true;
+        work.push_back(&bb);
+    }
+    while (!work.empty())
+    {
+        auto* bb = work.pop_back_val();
+        auto& b = blocks.find(bb)->second;
+        b.queued = false;
+        BitVector overwritten = b.boundary;
+        for (auto a : b.accesses)
+        {
+            if (a.write)
+            {
+                overwritten |= members[colors[a.slot]];
+                overwritten.reset(a.slot);
+            }
+            else if (overwritten[a.slot])
+                fail("overlapping native spills: " + f.getName());
+        }
+        for (auto* succ : successors(bb))
+        {
+            auto& next = blocks.find(succ)->second;
+            if (!overwritten.test(next.boundary)) continue;
+            next.boundary |= overwritten;
+            if (!next.queued)
+            {
+                work.push_back(succ);
+                next.queued = true;
+            }
+        }
+    }
+    for (unsigned i = 0; i < n; ++i)
+        if (slots[i] != physical[colors[i]])
+        {
+            slots[i]->replaceAllUsesWith(physical[colors[i]]);
+            slots[i]->eraseFromParent();
+        }
+    f.addFnAttr("dotnet.shared-spills", std::to_string(n - physical.size()));
+    slots.assign(physical.begin(), physical.end());
+}
+
 // LSSA can leave a copy of a reference in a nonvolatile register. For
 // functions outside RS4GC give long-lived AS1 values an addressable home
 // and reload on use. A use on a phi edge belongs to its predecessor.
@@ -230,8 +374,69 @@ static SmallVector<AllocaInst*, 16> reloadNativeValues(Function& f)
             }
         }
     }
-    if (removed || kept)
+    // At a join forward only an identical SSA definition arriving on all
+    // paths. An unseen predecessor (including a loop backedge) contributes
+    // no facts. Every potential collection kills the entire register cache.
+    unsigned forwarded = 0;
+    if (kept)
+    {
+        using Available = DenseMap<Value*, Value*>;
+        DenseMap<BasicBlock*, Available> exitValues;
+        for (auto* bb : ReversePostOrderTraversal<Function*>(&f))
+        {
+            Available values;
+            bool first = true;
+            for (auto* pred : predecessors(bb))
+            {
+                auto it = exitValues.find(pred);
+                if (it == exitValues.end())
+                {
+                    values.clear();
+                    break;
+                }
+                if (first)
+                    values = it->second;
+                else
+                {
+                    SmallVector<Value*, 8> stale;
+                    for (auto [slot, value] : values)
+                        if (it->second.lookup(slot) != value) stale.push_back(slot);
+                    for (auto* slot : stale) values.erase(slot);
+                }
+                first = false;
+                if (values.empty()) break;
+            }
+            for (auto& i : make_early_inc_range(*bb))
+            {
+                if (stops(i))
+                    values.clear();
+                else if (auto* st = dyn_cast<StoreInst>(&i))
+                {
+                    if (privateSlots.contains(st->getPointerOperand()))
+                        values[st->getPointerOperand()] = st->getValueOperand();
+                }
+                else if (auto* ld = dyn_cast<LoadInst>(&i); ld && privateSlots.contains(ld->getPointerOperand()))
+                {
+                    auto*& known = values[ld->getPointerOperand()];
+                    if (!known)
+                        known = ld;
+                    else
+                    {
+                        ld->replaceAllUsesWith(known);
+                        ld->eraseFromParent();
+                        ++forwarded;
+                        --kept;
+                    }
+                }
+            }
+            exitValues.try_emplace(bb, std::move(values));
+        }
+    }
+    if (forwarded)
+        f.addFnAttr("dotnet.forwarded-reloads", std::to_string(forwarded));
+    if (removed || kept || forwarded)
         f.addFnAttr("dotnet.reloads", std::to_string(kept) + "/" + std::to_string(removed));
+    shareNativeSlots(f, slots);
     return slots;
 }
 

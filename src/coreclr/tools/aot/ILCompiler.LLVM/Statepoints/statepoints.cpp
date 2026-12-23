@@ -20,6 +20,8 @@
 #include "llvm/Support/Program.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Dominators.h"
+#include "llvm/ADT/BitVector.h"
+#include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/Support/Process.h"
 #include "llvm/Support/Signals.h"
