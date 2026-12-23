@@ -192,7 +192,7 @@ static void lowerNativeAbi(StringRef input, StringRef output)
 }
 
 static void rewrite(StringRef input, StringRef output, StringRef manifest = {}, bool automatic = false,
-                    StringRef leafModules = {}, bool direct = false, bool native = false)
+                    StringRef leafModules = {}, bool direct = false, bool native = false, bool finalModule = false)
 {
     LLVMContext ctx;
     auto buffer = check(errorOrToExpected(MemoryBuffer::getFile(input)));
@@ -202,6 +202,18 @@ static void rewrite(StringRef input, StringRef output, StringRef manifest = {}, 
     if (!triple.isOSWindows() || triple.getArch() != Triple::x86_64 || verifyModule(m, &errs()))
         fail("expected verified Windows x64 bitcode");
 
+    if (finalModule)
+    {
+        // Only a v4 module before root selection can enter the final pass.
+        // In particular, do not process an old statepoint module twice.
+        if (m.getNamedValue("RhpLlvmNativeFramesV4") || m.getNamedValue("RhpShadowStackLimit"))
+            fail("expected v4 bitcode before GC rewriting");
+        for (auto& f : m)
+            if (!f.isDeclaration() && f.hasGC() && f.getGC() == "coreclr" &&
+                !f.hasFnAttribute("dotnet.win64-v4") && !f.hasFnAttribute("dotnet.reverse-entry") &&
+                !f.hasFnAttribute("dotnet.parent-context"))
+                fail("missing v4 lowering in " + f.getName());
+    }
     if (native) restoreFrameBases(m);
     if (native)
         m.getOrInsertNamedMetadata("llvm.linker.options")->addOperand(
@@ -581,7 +593,8 @@ static void compile(int argc, char** argv)
     const std::string rewritten = (input + ".sp").str();
     bool automatic = argc >= 7 && StringRef(argv[6]) == "--auto-frames";
     bool direct = automatic && argc >= 9 && StringRef(argv[7]) == "--direct-abi";
-    bool native = automatic && argc >= 8 && StringRef(argv[7]) == "--native-frames";
+    bool finalModule = automatic && argc >= 8 && StringRef(argv[7]) == "--native-final";
+    bool native = finalModule || (automatic && argc >= 8 && StringRef(argv[7]) == "--native-frames");
     bool leaves = direct || (automatic && argc >= 9 && StringRef(argv[7]) == "--leaf-abi");
     bool physical = argc >= 8 && StringRef(argv[6]) == "--physical-locals";
     auto run = [&](StringRef source, StringRef dest, ArrayRef<StringRef> flags) {
@@ -597,9 +610,19 @@ static void compile(int argc, char** argv)
     // The second invocation performs machine code generation only. In particular
     // there must be no more inlining or ordinary IR optimization after RS4GC.
     const std::string abi = (input + ".abi").str();
-    if (native) lowerNativeAbi(input, abi);
-    run(native ? StringRef(abi) : input, optimized, {"-emit-llvm"});
-    rewrite(optimized, rewritten, physical ? argv[7] : "", automatic, leaves ? argv[8] : "", direct, native);
+    // External LTO runs between --native-abi-only and --native-final.
+    // Always perform frame selection and PC assignment on the final modules.
+    if (!finalModule)
+    {
+        if (native) lowerNativeAbi(input, abi);
+        run(native ? StringRef(abi) : input, optimized, {"-emit-llvm"});
+    }
+    else
+        for (int i = 8; i < argc; ++i)
+            if (StringRef(argv[i]).starts_with("-flto") || StringRef(argv[i]) == "-emit-llvm")
+                fail("LTO must finish before statepoint lowering");
+    rewrite(finalModule ? input : StringRef(optimized), rewritten,
+            physical ? argv[7] : "", automatic, leaves ? argv[8] : "", direct, native, finalModule);
     // Machine tail duplication can clone a shared resume/rethrow site
     // under the same ID. Preserve the one-to-one mapping verified below.
     run(rewritten, object, {"-Xclang", "-disable-llvm-passes", "-mllvm", "-disable-early-taildup",
@@ -679,6 +702,11 @@ int main(int argc, char** argv)
     if (argc == 4 && StringRef(argv[1]) == "--fix")
     {
         fixObject(argv[2], argv[3]);
+        return 0;
+    }
+    if (argc == 5 && StringRef(argv[2]) == "-o" && StringRef(argv[4]) == "--native-abi-only")
+    {
+        lowerNativeAbi(argv[1], argv[3]);
         return 0;
     }
     if (argc == 5 && StringRef(argv[2]) == "-o" && StringRef(argv[4]) == "--auto-frames")
