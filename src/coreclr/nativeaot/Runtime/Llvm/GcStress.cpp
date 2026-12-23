@@ -77,6 +77,10 @@ FCIMPL2(void*, RhpGcStressOnce, void* obj, uint8_t* pFlag)
         }
 
         bool isCooperative = pThread->IsCurrentThreadInCooperativeMode();
+#ifdef LLVM_NATIVE_FRAMES
+        auto saved = pThread->GetLlvmAnchor();
+        auto* transition = pThread->GetCurrentTransitionFrame_Llvm();
+#endif
         if (isCooperative)
         {
 #ifdef LLVM_NATIVE_FRAMES
@@ -92,6 +96,14 @@ FCIMPL2(void*, RhpGcStressOnce, void* obj, uint8_t* pFlag)
             ASSERT(!hasObjRefs);
             pThread->DeferTransitionFrame();
             pThread->DisablePreemptiveMode();
+#ifdef LLVM_NATIVE_FRAMES
+            // A stress call inserted between the native call and its
+            // P/Invoke epilogue owns a different PC and live set. Publish
+            // it only while cooperative, then restore the native snapshot.
+            auto* top = static_cast<uintptr_t*>(caller) + 1;
+            pThread->PublishLlvmStressAnchor(top, caller, LlvmGcAnchor::Stress, token);
+            pThread->SetDeferredTransitionFrame(reinterpret_cast<PInvokeTransitionFrame*>(top));
+#endif
         }
         GCHeapUtilities::GetGCHeap()->GarbageCollect();
 #ifdef LLVM_WIN64_GC_ANCHORS
@@ -100,6 +112,10 @@ FCIMPL2(void*, RhpGcStressOnce, void* obj, uint8_t* pFlag)
 #endif
         if (!isCooperative)
         {
+#ifdef LLVM_NATIVE_FRAMES
+            pThread->SetDeferredTransitionFrame(transition);
+            pThread->RestoreLlvmAnchor(saved);
+#endif
             pThread->EnablePreemptiveMode();
         }
 

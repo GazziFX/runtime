@@ -482,6 +482,7 @@ private:
     unsigned m_sparseVirtualUnwindFrameLclNum = BAD_VAR_NUM;
     unsigned m_preciseVirtualUnwindFrameLclNum = BAD_VAR_NUM;
     unsigned m_physicalFrameWords = 0; // GC prefix plus the precise unwind token, if eligible.
+    char* m_nativeRoots = nullptr; // One kind per Win64 local word, including explicit pins.
     bool m_preciseVirtualUnwindFrameHasCallSite = false;
     unsigned _llvmArgCount = 0;
 

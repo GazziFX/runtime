@@ -464,7 +464,10 @@ void Thread::GcScanRootsWorker_Wasm(ScanFunc * pfnEnumCallback, ScanContext * pv
     auto* end = reinterpret_cast<PTR_OBJECTREF>(high);
     auto* physical = TryScanPhysical(this, end, start, pfnEnumCallback, pvCallbackData);
     if (!physical && pvCallbackData->promotion && start != end)
+    {
+        ++t_stop.untracked;
         EnumGcRefsInRegionConservatively(start, end, pfnEnumCallback, pvCallbackData);
+    }
 #else
     PTR_OBJECTREF pShadowStackBottom = (PTR_OBJECTREF)GetShadowStackBottom();
     PTR_OBJECTREF pShadowStackTop = (PTR_OBJECTREF)GetShadowStackTop(GetTransitionFrame());

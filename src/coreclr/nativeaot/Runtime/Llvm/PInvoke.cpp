@@ -114,6 +114,25 @@ FCIMPL_NO_SS(void, RhpLlvmEnterNativeFrame, ReversePInvokeFrame* frame)
     thread->ClearLlvmAnchor();
 }
 FCIMPLEND
+
+// A nested native callback can collect while the outer P/Invoke's return
+// slot holds an unrelated native PC. Preserve the published snapshot in
+// storage owned by this reverse stub, including its validated frame token.
+FCIMPL_NO_SS(void, RhpLlvmEnterPreciseFrame, ReversePInvokeFrame* frame)
+{
+    auto* thread = ThreadStore::RawGetCurrentThread();
+    reinterpret_cast<LlvmGcAnchor*>(frame)[-1] = thread->GetLlvmAnchor();
+    RhpLlvmEnterNativeFrame(frame);
+}
+FCIMPLEND
+
+FCIMPL_NO_SS(void, RhpLlvmLeavePreciseFrame, ReversePInvokeFrame* frame)
+{
+    auto* thread = ThreadStore::RawGetCurrentThread();
+    thread->RestoreLlvmAnchor(reinterpret_cast<LlvmGcAnchor*>(frame)[-1]);
+    thread->InlineReversePInvokeReturn(frame);
+}
+FCIMPLEND
 #else
 void* Thread::GetShadowStackBottom()
 {

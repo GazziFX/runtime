@@ -1,6 +1,33 @@
 // Licensed to the .NET Foundation under one or more agreements.
 // The .NET Foundation licenses this file to you under the MIT license.
 
+// Clang may hoist an AS1 -> AS0 cast out of a loop, in particular the
+// destination of RhpAssignRef. A raw pointer across a statepoint is not
+// relocated. Keep the AS1 operand live up to each use so RS4GC (or the
+// explicit reload path below) can relocate the base before the conversion.
+static void materializeNativeAddresses(Function& f)
+{
+    SmallVector<AddrSpaceCastInst*, 16> addresses;
+    for (auto& i : instructions(f))
+        if (auto* cast = dyn_cast<AddrSpaceCastInst>(&i))
+            if (cast->getSrcAddressSpace() == 1 && cast->getDestAddressSpace() == 0)
+                addresses.push_back(cast);
+    for (auto* address : addresses)
+    {
+        while (!address->use_empty())
+        {
+            auto& use = *address->use_begin();
+            auto* before = cast<Instruction>(use.getUser());
+            if (auto* phi = dyn_cast<PHINode>(before))
+                before = phi->getIncomingBlock(use)->getTerminator();
+            auto* local = address->clone();
+            local->insertBefore(before->getIterator());
+            use.set(local);
+        }
+        address->eraseFromParent();
+    }
+}
+
 // Methods outside RS4GC can have a moving RSP (localloc, realignment),
 // a reverse entry or a musttail edge. In an instrumented method, GC may
 // also be initiated by another thread during a poll or a P/Invoke.
@@ -67,6 +94,64 @@ static void instrumentFrameStress(Function& f, Value* token)
         PhysicalLocals::reserveCalls(f, polls, ".llvmpq", "dotnet.frame-poll");
     if (native)
         PhysicalLocals::reserveCalls(f, native, ".llvmpn", "dotnet.frame-pinvoke");
+}
+
+// LSSA can leave a copy of a reference in a nonvolatile register. For
+// functions outside RS4GC give long-lived AS1 values an addressable home
+// and reload on use. A use on a phi edge belongs to its predecessor.
+static SmallVector<AllocaInst*, 16> reloadNativeValues(Function& f)
+{
+    SmallVector<AllocaInst*, 16> slots;
+    if (f.hasGC() || f.hasFnAttribute("dotnet.native-filter"))
+        return slots;
+    auto* entry = &*f.getEntryBlock().getFirstInsertionPt();
+    SmallVector<Value*, 16> live;
+    auto consider = [&](Value& value)
+    {
+        if (!value.getType()->isPointerTy() || value.getType()->getPointerAddressSpace() != 1)
+            return;
+        auto* def = dyn_cast<Instruction>(&value);
+        for (auto& use : value.uses())
+        {
+            auto* user = cast<Instruction>(use.getUser());
+            auto* first = def ? def : entry;
+            if (user->getParent() != first->getParent() || isa<PHINode>(user) || isa<InvokeInst>(first))
+            {
+                live.push_back(&value);
+                return;
+            }
+            for (auto* i = def ? def->getNextNode() : entry; i && i != user; i = i->getNextNode())
+                if (isa<CallBase>(i) && !isa<IntrinsicInst>(i))
+                {
+                    live.push_back(&value);
+                    return;
+                }
+        }
+    };
+    for (auto& arg : f.args()) consider(arg);
+    for (auto& i : instructions(f)) consider(i);
+    for (auto* value : live)
+    {
+        if (auto* i = dyn_cast<Instruction>(value))
+        {
+            if (auto* slot = DemoteRegToStack(*i, true, entry->getIterator()))
+                slots.push_back(slot);
+            continue;
+        }
+        IRBuilder<> b(entry);
+        auto* slot = b.CreateAlloca(value->getType());
+        slots.push_back(slot);
+        while (!value->use_empty())
+        {
+            auto& use = *value->use_begin();
+            auto* user = cast<Instruction>(use.getUser());
+            if (auto* phi = dyn_cast<PHINode>(user))
+                user = phi->getIncomingBlock(use)->getTerminator();
+            use.set(IRBuilder<>(user).CreateLoad(value->getType(), slot, true));
+        }
+        IRBuilder<>(slot->getNextNode()).CreateStore(value, slot, true);
+    }
+    return slots;
 }
 
 // Win64 v4. LSSA supplies the local layout, not a separate stack. All
@@ -177,14 +262,51 @@ static void nativeFrames(Module& m, PhysicalLocals& locals)
             if (!filter && (f->getFnAttribute("dotnet.native-size").getValueAsString().getAsInteger(10, bytes)
                          || (bytes & 7) || bytes > 0x1000000))
                 fail("invalid native allocation: " + f->getName());
+            auto spills = reloadNativeValues(*f);
+            unsigned extra = spills.size() * 8;
+            f->addFnAttr("dotnet.native-spills", std::to_string(spills.size()));
             IRBuilder<> b(&*f->getEntryBlock().getFirstInsertionPt());
             // A filter receives the original frame as an explicit first
             // argument after lowering. It has no LSSA locals of its own.
-            auto* frame = b.CreateAlloca(ArrayType::get(b.getInt8Ty(), bytes + 24), nullptr, "native.locals");
-            frame->setAlignment(Align(16));
+            auto* storage = b.CreateAlloca(ArrayType::get(b.getInt8Ty(), bytes + 24 + (callback ? 32 : 0) + extra), nullptr, "native.locals");
+            storage->setAlignment(Align(16));
+            for (unsigned j = 0; j < spills.size(); ++j)
+            {
+                auto* addr = b.CreateConstGEP1_64(b.getInt8Ty(), storage, bytes + 24 + (callback ? 32 : 0) + j * 8);
+                b.CreateStore(b.getInt64(0), addr, true);
+                spills[j]->replaceAllUsesWith(addr);
+                if (spills[j] == &*b.GetInsertPoint()) b.SetInsertPoint(spills[j]->getNextNode());
+                spills[j]->eraseFromParent();
+            }
+            Value* frame = storage;
+            if (callback)
+                frame = b.CreateConstGEP1_64(b.getInt8Ty(), storage, 32);
             if (bytes)
             {
                 auto at = [&](unsigned offset) { return b.CreateConstGEP1_64(b.getInt8Ty(), frame, offset); };
+                if (!f->hasFnAttribute("dotnet.native-roots"))
+                {
+                    // Leaf spills need no unwind token. Never infer an empty
+                    // bitmap for a function that can reach a safepoint.
+                    for (auto& i : instructions(*f))
+                        if (auto* cb = dyn_cast<CallBase>(&i); cb && !isa<IntrinsicInst>(cb))
+                        {
+                            auto* fn = cb->getCalledFunction();
+                            if (callback && fn && (fn->getName() == "RhpReversePInvoke" ||
+                                                   fn->getName() == "RhpReversePInvokeReturn"))
+                                continue;
+                            if (!cb->hasFnAttr("gc-leaf-function"))
+                                fail("missing native root layout: " + f->getName());
+                        }
+                    f->addFnAttr("dotnet.native-roots", std::string(bytes / 8, '-'));
+                }
+                auto kinds = f->getFnAttribute("dotnet.native-roots").getValueAsString();
+                if (kinds.size() != bytes / 8 || kinds.back() != '-' || kinds.find_first_not_of("-obp") != StringRef::npos)
+                    fail("missing or invalid native root layout: " + f->getName());
+                if (!locals.homes.count(f))
+                    for (unsigned j = 0; j < kinds.size(); ++j)
+                        if (kinds[j] != '-')
+                            b.CreateStore(b.getInt64(0), at(j * 8), true);
                 auto* ret = b.CreateIntrinsic(Intrinsic::addressofreturnaddress, {b.getPtrTy()}, {});
                 auto* token = at(bytes - 8);
                 b.CreateStore(b.getInt64(0), token, true);
@@ -207,7 +329,11 @@ static void nativeFrames(Module& m, PhysicalLocals& locals)
                 if (!enter || bytes < 8)
                     fail("missing reverse entry: " + f->getName());
                 IRBuilder<> at(enter);
-                auto attach = m.getOrInsertFunction("RhpLlvmEnterNativeFrame", b.getVoidTy(), b.getPtrTy());
+                auto attach = m.getOrInsertFunction("RhpLlvmEnterPreciseFrame", b.getVoidTy(), b.getPtrTy());
+                for (auto& i : instructions(f))
+                    if (auto* cb = dyn_cast<CallBase>(&i))
+                        if (auto* callee = cb->getCalledFunction(); callee && callee->getName() == "RhpReversePInvokeReturn")
+                            cb->setCalledFunction(m.getOrInsertFunction("RhpLlvmLeavePreciseFrame", cb->getFunctionType()));
                 auto* call = at.CreateCall(attach, {frame});
                 call->addFnAttr(Attribute::get(ctx, "gc-leaf-function"));
                 enter->replaceAllUsesWith(frame);
@@ -262,4 +388,55 @@ static void nativeFrames(Module& m, PhysicalLocals& locals)
     errs() << "v4 methods=" << bodies << " external=" << globals << " managed=" << edges
            << " indirect=" << indirect << " invokes=" << invokes << " filters=" << filters
            << " parents=" << parents << " reverse=" << reverse << "\n";
+}
+
+// Let frame lowering resolve the address of the fixed local allocation.
+// The LEA is encoded only in read-only metadata, never executed. Its base
+// and displacement survive register allocation and stack realignment.
+static void emitNativeRootLayouts(Module& m)
+{
+    auto& ctx = m.getContext();
+    for (auto& f : m)
+    {
+        if (f.isDeclaration() || !(f.hasFnAttribute("dotnet.win64-v4") ||
+            f.hasFnAttribute("dotnet.reverse-entry") || f.hasFnAttribute("dotnet.parent-context")))
+            continue;
+        auto* entry = &*f.getEntryBlock().getFirstInsertionPt();
+        AllocaInst* storage = nullptr;
+        bool variable = false;
+        for (auto& i : instructions(f))
+            if (auto* a = dyn_cast<AllocaInst>(&i))
+            {
+                if (a->getName() == "native.locals")
+                    storage = a;
+                variable |= !a->isStaticAlloca() || a->getAlign() > Align(16);
+            }
+        StringRef kinds;
+        if (f.hasFnAttribute("dotnet.native-roots") && !f.hasFnAttribute("dotnet.native-filter"))
+            kinds = f.getFnAttribute("dotnet.native-roots").getValueAsString();
+        if (!kinds.empty() && !storage)
+            fail("no native allocation: " + f.getName());
+        IRBuilder<> b(storage ? storage->getNextNode() : entry);
+        unsigned extra = 0;
+        if (f.hasFnAttribute("dotnet.native-spills"))
+            f.getFnAttribute("dotnet.native-spills").getValueAsString().getAsInteger(10, extra);
+        unsigned flags = (extra << 4) | f.hasFnAttribute("dotnet.reverse-entry") | (unsigned(variable) << 1) |
+            (unsigned(f.hasGC()) << 2) | (unsigned(f.hasFnAttribute("dotnet.physical-locals")) << 3);
+        auto* value = ConstantStruct::getAnon({&f, b.getInt32(kinds.size()), b.getInt32(flags),
+            ConstantDataArray::getString(ctx, kinds, false)});
+        auto* desc = new GlobalVariable(m, value->getType(), true, GlobalValue::PrivateLinkage, value, "gc.layout");
+        if (kinds.empty() && !extra)
+        {
+            auto* ty = FunctionType::get(b.getVoidTy(), {b.getPtrTy()}, false);
+            auto* code = InlineAsm::get(ty, ".section .llvmds,\"dr\"\n.quad ${0:c},0\n.text", "i,~{rbp}", true);
+            b.CreateCall(code, {desc})->addFnAttr(Attribute::get(ctx, "gc-leaf-function"));
+            continue;
+        }
+        auto* ty = FunctionType::get(b.getVoidTy(), {b.getPtrTy(), b.getPtrTy()}, false);
+        auto* code = InlineAsm::get(ty, ".section .llvmds,\"dr\"\n.quad ${1:c}\n"
+            "1: leaq $0, %r11\n.fill 8-(.-1b),1,0\n.text", "*m,i,~{rbp}", true);
+        auto* c = b.CreateCall(code, {storage, desc});
+        c->addParamAttr(0, Attribute::get(ctx, Attribute::ElementType, storage->getAllocatedType()));
+        c->addFnAttr(Attribute::get(ctx, "gc-leaf-function"));
+    }
 }

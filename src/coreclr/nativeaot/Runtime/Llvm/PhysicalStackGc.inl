@@ -10,6 +10,7 @@
 
 #ifdef LLVM_NATIVE_FRAMES
 extern "C" uint8_t RhpLlvmNativeFramesV4;
+extern "C" void F_CALL_CONV RhpResolveInterfaceDispatch();
 extern "C" void F_CALL_CONV RhpPInvoke();
 extern "C" void F_CALL_CONV RhpGcPoll();
 extern "C" void* F_CALL_CONV RhpGcStressOnce(void*, uint8_t*);
@@ -173,6 +174,7 @@ namespace
         {
             PTR_OBJECTREF slot;
             bool matched, seen, live;
+            char kind;
         };
 #ifndef LLVM_NATIVE_FRAMES
         struct Mirror
@@ -217,6 +219,285 @@ namespace
         bool frameStress = false;
         bool variableFrame = false;
         unsigned nativeSpills = 0;
+        struct RootLayout
+        {
+            uintptr_t method;
+            uint32_t words, flags;
+            enum : unsigned { Reverse = 1, Variable = 2, Mapped = 4, Homes = 8 };
+            const char* Kinds() const { return reinterpret_cast<const char*>(this + 1); }
+        };
+        struct Definition
+        {
+            const RootLayout* layout;
+            uint8_t address[8];
+        };
+
+        // PE exception directory and read-only frame descriptions. Both
+        // arrays are ordered by code address, no lazy allocation in the GC.
+        struct NativeIndex
+        {
+            MapBytes defs, data;
+            uintptr_t base = uintptr_t(&__ImageBase);
+            const RUNTIME_FUNCTION* ranges;
+            size_t count, imageSize;
+
+            NativeIndex()
+            {
+                defs.Find(".llvmds");
+                data.Find(".rdata");
+                auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + __ImageBase.e_lfanew);
+                const auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
+                imageSize = nt->OptionalHeader.SizeOfImage;
+                ranges = reinterpret_cast<const RUNTIME_FUNCTION*>(base + dir.VirtualAddress);
+                count = dir.Size / sizeof(*ranges);
+            }
+
+            const Definition* Find(uintptr_t pc, const uint8_t*& x, uintptr_t& start) const
+            {
+                size_t l = 0, h = count;
+                if (pc - base >= imageSize)
+                    return nullptr;
+                while (l < h)
+                {
+                    auto m = (l + h) / 2;
+                    if (ranges[m].EndAddress <= pc - base) l = m + 1;
+                    else h = m;
+                }
+                if (l == count || ranges[l].BeginAddress > pc - base || ranges[l].UnwindData > imageSize - 4)
+                    return nullptr;
+                x = reinterpret_cast<const uint8_t*>(base + ranges[l].UnwindData);
+                start = base + ranges[l].BeginAddress;
+                auto* entries = reinterpret_cast<const Definition*>(defs.data);
+                size_t n = defs.size / sizeof(Definition);
+                l = 0;
+                h = n;
+                while (l < h)
+                {
+                    auto m = (l + h) / 2;
+                    if (!data.Contains(uintptr_t(entries[m].layout) - uintptr_t(data.data), sizeof(RootLayout)))
+                        return nullptr;
+                    if (entries[m].layout->method < start) l = m + 1;
+                    else h = m;
+                }
+                if (l == n || entries[l].layout->method != start ||
+                    !data.Contains(uintptr_t(entries[l].layout + 1) - uintptr_t(data.data), entries[l].layout->words))
+                    return nullptr;
+                return entries + l;
+            }
+
+            // Decode only the Win64 prologue operations emitted by clang.
+            // Track saved RBP through intervening fixed activations.
+            bool Unwind(const uint8_t* x, size_t& size, size_t& saved, uintptr_t& start, unsigned depth = 0) const
+            {
+                unsigned n = x[2];
+                if ((x[0] & 7) != 1 || depth > 8 || (x[3] && (x[3] & 15) != 5) ||
+                    uintptr_t(x) - base > imageSize - 4 - 2*n)
+                    return false;
+                size = 0;
+                saved = SIZE_MAX;
+                auto* codes = reinterpret_cast<const uint16_t*>(x + 4);
+                for (unsigned j = 0; j < n; ++j)
+                {
+                    unsigned op = (codes[j] >> 8) & 15, info = codes[j] >> 12;
+                    if (op == 0)
+                    {
+                        if (info == 5) saved = size;
+                        size += 8;
+                    }
+                    else if (op == 2) size += 8 + 8 * info;
+                    else if (op == 3) continue;
+                    else
+                    {
+                        if (!(op == 1 || op == 4 || op == 5 || op == 8 || op == 9))
+                            return false;
+                        bool wide = op == 1 ? info != 0 : (op & 1);
+                        if (++j + wide >= n)
+                            return false;
+                        size_t off = codes[j];
+                        if (wide) off += size_t(codes[++j]) << 16;
+                        else off *= 8;
+                        if (op == 1) size += off;
+                        if ((op == 4 || op == 5) && info == 5) saved = off;
+                    }
+                }
+                if (x[0] & 32)
+                {
+                    // Chained unwind records for shrink-wrapped native helpers.
+                    auto* chain = reinterpret_cast<const RUNTIME_FUNCTION*>(codes + ((n + 1) & ~1u));
+                    size_t parent, prev;
+                    if (uintptr_t(chain) - base > imageSize - sizeof(*chain) || chain->UnwindData > imageSize - 4)
+                        return false;
+                    start = base + chain->BeginAddress;
+                    if (!Unwind(reinterpret_cast<const uint8_t*>(base + chain->UnwindData), parent, prev, start, depth + 1))
+                        return false;
+                    if (saved == SIZE_MAX && prev != SIZE_MAX) saved = size + prev;
+                    size += parent;
+                }
+                return size >= 40 && (size & 15) == 8 && (saved == SIZE_MAX || saved <= size - 8);
+            }
+
+            static uintptr_t Address(const Definition& d, uintptr_t sp, uintptr_t bp)
+            {
+                auto p = d.address;
+                if (p[0] != 0x4c || p[1] != 0x8d || (p[2] & 56) != 24)
+                    return 0;
+                unsigned mod = p[2] >> 6, rm = p[2] & 7;
+                if (mod == 3 || !((rm == 4 && p[3] == 36) || (rm == 5 && mod)))
+                    return 0;
+                p += rm == 4 ? 4 : 3;
+                int32_t offset = 0;
+                if (mod == 1) offset = int8_t(*p);
+                if (mod == 2) memcpy(&offset, p, 4);
+                return (rm == 4 ? sp : bp) + offset;
+            }
+        };
+
+        unsigned explicitPins = 0, reentries = 0, typedSlots = 0, refusal = 0;
+        bool precise = false;
+        NOINLINE bool WalkNative(const NativeIndex& index, const PhysicalMaps& tables, uintptr_t* ret,
+                                 uintptr_t high, uintptr_t transitionPC)
+        {
+            auto* outer = suspended ? &target->GetLlvmAnchor() : nullptr;
+            uintptr_t bp = 0;
+            while (target->IsWithinStackBounds(ret))
+            {
+                uintptr_t pc = transitionPC ? transitionPC : *ret;
+                uintptr_t sp = uintptr_t(ret + 1);
+                const uint8_t* x = nullptr;
+                uintptr_t function = 0;
+                auto* d = index.Find(pc, x, function);
+                auto miss = [&](unsigned reason)
+                {
+                    firstMiss = static_cast<unsigned>(pc - index.base);
+                    refusal = reason;
+                    return false;
+                };
+                size_t fixed, saved;
+                if (!x || (sp & 15) || !index.Unwind(x, fixed, saved, function) || high - sp <= fixed)
+                    return miss(1);
+                if (!d)
+                {
+                    // This stub forwards its two arguments and returns a code
+                    // pointer. Neither argument is used after managed resolution.
+                    if (!frameCount || function != uintptr_t(&RhpResolveInterfaceDispatch))
+                        return miss(11);
+                    if (saved != SIZE_MAX) bp = *reinterpret_cast<uintptr_t*>(sp + saved);
+                    ret = reinterpret_cast<uintptr_t*>(sp + fixed);
+                    continue;
+                }
+                auto& l = *d->layout;
+                bool reverse = (l.flags & RootLayout::Reverse) != 0;
+                bool variable = (l.flags & RootLayout::Variable) != 0;
+                bool homes = (l.flags & RootLayout::Homes) != 0;
+                size_t delta = x[3] & 0xf0;
+                auto* token = outer ? outer->StressToken() : nullptr;
+                uintptr_t base = sp;
+                if (variable && x[3])
+                {
+                    if (token && uintptr_t(token) >= sp && uintptr_t(token) <= high - 32)
+                        base = token[2] - fixed;
+                    else
+                        base = bp - delta;
+                    if (base < sp || base > high - fixed - 8 || (base & 15))
+                        return miss(2);
+                    variableFrame |= !frameCount && base != sp;
+                }
+                uintptr_t end = base + fixed;
+                uintptr_t start = NativeIndex::Address(*d, sp, base + delta);
+                unsigned extra = l.flags >> 4;
+                if (reverse) start += sizeof(LlvmGcAnchor);
+                auto* slots = reinterpret_cast<PTR_OBJECTREF>(start);
+                if (l.words || extra)
+                {
+                    if ((start & 7) || start < sp + 32 || start > end ||
+                        (size_t(l.words) + 3 + extra) * 8 > end - start)
+                        return miss(3);
+                }
+                if (l.words)
+                {
+                    auto* mark = reinterpret_cast<uintptr_t*>(start) + l.words - 1;
+                    if (mark[1] != uintptr_t(mark) || mark[2] != end ||
+                        mark[3] != uintptr_t(&RhpLlvmNativeFramesV4) || (token && mark != token))
+                        return miss(4);
+                }
+                unsigned first = rootCount, localCount = 0;
+                PhysicalMaps::Site site{};
+                bool mapped = tables.Lookup(pc, site);
+                if (mapped)
+                {
+                    if (site.method != l.method || site.frameSize != fixed || base != sp ||
+                        !DecodeSpills(tables, site, reinterpret_cast<uint8_t*>(sp)))
+                        return miss(5);
+                    if (homes)
+                    {
+                        auto* entry = locals.Find(l.method, true);
+                        if (!entry || entry->count > rootCount - first)
+                            return miss(6);
+                        localCount = unsigned(entry->count);
+                    }
+                }
+                else if (homes)
+                    return miss(7);
+                if (!frameCount && outer)
+                {
+                    if (transitionPC || (!mapped && !allocating))
+                        transitionLayout.begin = slots;
+                    frameStress = token && outer->kind == LlvmGcAnchor::Stress;
+                    if (transitionPC)
+                        nativeSpills = rootCount - first;
+                }
+                if (!homes && l.words)
+                {
+                    if (!roots.Ensure(size_t(rootCount) + l.words, rootCount))
+                        return false;
+                    for (unsigned j = 0; j < l.words; ++j)
+                    {
+                        char kind = l.Kinds()[j];
+                        if (kind == '-') continue;
+                        if (kind != 'p' && kind != 'o' && kind != 'b')
+                            return miss(8);
+                        roots[rootCount++] = {slots + j, false, false, false, kind};
+                        ++typedSlots;
+                        transitionRoots += transitionPC != 0;
+                    }
+                }
+                if (!roots.Ensure(size_t(rootCount) + extra, rootCount))
+                    return false;
+                for (unsigned j = 0; j < extra; ++j)
+                    roots[rootCount++] = {slots + l.words + 3 + j, false, false, false, 'b'};
+                if (!frames.Ensure(size_t(frameCount) + 1, frameCount))
+                    return false;
+                frames[frameCount++] = {l.method, first, rootCount, true, true, localCount, 0,
+                    reinterpret_cast<PTR_OBJECTREF>(sp), reinterpret_cast<PTR_OBJECTREF>(end + 8)};
+                if (reverse)
+                {
+                    if (!l.words || start < sp + sizeof(LlvmGcAnchor))
+                        return miss(9);
+                    auto* frame = reinterpret_cast<ReversePInvokeFrame*>(start);
+                    auto* previous = frame->m_savedPInvokeTransitionFrame;
+                    if (previous == TOP_OF_STACK_MARKER)
+                    {
+                        precise = enableMoves = true;
+                        return true;
+                    }
+                    outer = reinterpret_cast<const LlvmGcAnchor*>(start) - 1;
+                    if (outer->kind != LlvmGcAnchor::Native || outer->top != previous ||
+                        uintptr_t(outer->slot) + 8 != uintptr_t(outer->top) || uintptr_t(outer->slot) <= end)
+                        return miss(10);
+                    ++reentries;
+                    ret = outer->slot;
+                    transitionPC = outer->pc;
+                    bp = 0;
+                    continue;
+                }
+                outer = nullptr;
+                if (saved != SIZE_MAX)
+                    bp = *reinterpret_cast<uintptr_t*>(base + saved);
+                ret = reinterpret_cast<uintptr_t*>(end);
+                transitionPC = 0;
+            }
+            return false;
+        }
 
         // Only cross an opaque frame on the exact COFF/PE-verified PC
         // for its current anchor kind. The helper target is checked again
@@ -351,6 +632,11 @@ namespace
             void* low;
             void* high;
             thread->GetStackBounds(&low, &high);
+#ifdef LLVM_NATIVE_FRAMES
+            NativeIndex index;
+            if (allow && index.defs.size)
+                return WalkNative(index, tables, ret, uintptr_t(high), transitionPC);
+#endif
             if (transitionPC)
             {
                 // RhpPInvoke has already returned. Its former slot belongs
@@ -571,6 +857,27 @@ namespace
         {
             ++promotions;
 #ifdef LLVM_NATIVE_FRAMES
+            if (precise)
+            {
+                localFrames = frameCount;
+                physical = localLive = 0;
+                for (unsigned j = 0; j < rootCount; ++j)
+                {
+                    auto& r = roots[j];
+                    r.live = InHeap(r.slot);
+                    if (!r.live) continue;
+                    if (r.kind == 'p')
+                    {
+                        fn(r.slot, sc, GC_CALL_INTERIOR | GC_CALL_PINNED);
+                        ++explicitPins;
+                        r.live = false;
+                        continue;
+                    }
+                    ++physical;
+                    ++localLive;
+                }
+                return;
+            }
             // top is the machine SP published at the transition. Skip only
             // ranges whose complete live set is proven by the PC and layout.
             // This also covers nested unmanaged callbacks and unmapped tails.
@@ -891,6 +1198,7 @@ namespace
         unsigned typedTransitions, transitionRoots, transitionCallers, transitionMoved, firstMiss, missKind;
         unsigned typedPolls, typedStress, ownerSkipped, foreignSkipped;
         unsigned frameStress, nativeSpills, variableFrames;
+        unsigned precise, typedSlots, explicitPins, reentries, untracked, refusedPC, refusal;
     };
     static thread_local SuspensionStats t_stop;
 }
@@ -962,6 +1270,10 @@ void LlvmPrepareSuspended(unsigned mode)
             {
                 stats.firstMiss = static_cast<unsigned>(a.pc - uintptr_t(&__ImageBase));
                 stats.missKind = a.kind;
+#ifdef LLVM_NATIVE_FRAMES
+                stats.refusedPC = state->scan.firstMiss;
+                stats.refusal = state->scan.refusal;
+#endif
             }
         }
         if (thread == owner && state->active)
@@ -997,6 +1309,10 @@ void LlvmFinishSuspended()
         stats.mismatch += scan->anchorMiss;
 #ifdef LLVM_NATIVE_FRAMES
         stats.frameStress += scan->frameStress ? scan->promotions : 0;
+        stats.precise += scan->precise ? scan->promotions : 0;
+        stats.typedSlots += scan->typedSlots;
+        stats.explicitPins += scan->explicitPins;
+        stats.reentries += scan->reentries;
         stats.variableFrames += scan->variableFrame ? scan->promotions : 0;
         stats.nativeSpills += scan->nativeSpills;
         if (scan->transitionLayout.begin && k == LlvmGcAnchor::Poll)
@@ -1037,14 +1353,16 @@ void LlvmReportSuspended()
             "native=%u nativeReloc=%u nativeRoots=%u nativeMoved=%u "
             "alloc=%u allocReloc=%u allocRoots=%u allocMoved=%u stress=%u stressReloc=%u stressRoots=%u stressMoved=%u "
             "typedTransitions=%u transitionRoots=%u transitionCallers=%u transitionMoved=%u firstMiss=%u missKind=%u "
-            "typedPolls=%u typedStress=%u ownerSkipped=%u foreignSkipped=%u frameStress=%u nativeSpills=%u variableFrames=%u\n",
+            "typedPolls=%u typedStress=%u ownerSkipped=%u foreignSkipped=%u frameStress=%u nativeSpills=%u variableFrames=%u "
+            "precise=%u typedSlots=%u explicitPins=%u reentries=%u untracked=%u refusedPC=%u refusal=%u\n",
             s.mode, s.owner, s.foreign, s.foreignMoved, s.skipped, s.fallback, s.mismatch, s.frames, s.pins,
             s.ownerRva, s.ownerWalk, s.ownerPinned, s.spillPins, s.qcall, s.ownerScans, s.ownerRoots, s.ownerMoved,
             s.scans[1], s.relocated[1], s.reported[1], s.moved[1],
             s.scans[2], s.relocated[2], s.reported[2], s.moved[2],
             s.scans[3], s.relocated[3], s.reported[3], s.moved[3], s.scans[4], s.relocated[4], s.reported[4], s.moved[4],
             s.typedTransitions, s.transitionRoots, s.transitionCallers, s.transitionMoved, s.firstMiss, s.missKind,
-            s.typedPolls, s.typedStress, s.ownerSkipped, s.foreignSkipped, s.frameStress, s.nativeSpills, s.variableFrames);
+            s.typedPolls, s.typedStress, s.ownerSkipped, s.foreignSkipped, s.frameStress, s.nativeSpills, s.variableFrames,
+            s.precise, s.typedSlots, s.explicitPins, s.reentries, s.untracked, s.refusedPC, s.refusal);
 }
 
 #ifndef LLVM_NATIVE_FRAMES
@@ -1228,16 +1546,28 @@ NOINLINE void LlvmCollectWithMaps(Thread* thread, uintptr_t* ret, unsigned gener
                 scan.frameCount, scan.rootCount, Repeats, stop.QuadPart - start.QuadPart, frequency.QuadPart);
 
     for (unsigned f = 0; f < scan.frameCount; ++f)
-        if (scan.frames[f].independent)
+        if (scan.frames[f].independent
+#ifdef LLVM_NATIVE_FRAMES
+            && (!scan.precise || scan.locals.Find(scan.frames[f].method, true))
+#endif
+            )
             fprintf(stderr, "LLVMLOCAL rva=%u updated=%u\n",
                     static_cast<unsigned>(scan.frames[f].method - uintptr_t(&__ImageBase)), scan.frames[f].updated);
 
     fprintf(stderr, "LLVMGC mode=%u frames=%u paired=%u physical=%u shadow=%u matched=%u shadowOnly=%u "
                     "promotions=%u relocations=%u reported=%u mirrors=%u moved=%u copied=%u "
                     "distinct=%u seen=%u fallback=%u missRva=%u registrations=%u registeredSlots=%u "
-                    "localFrames=%u localLive=%u localReported=%u localMoved=%u homeMoved=%u localPins=%u cycles=%u anchorMiss=%u pinnedRva=%u sharedPins=%u\n",
+                    "localFrames=%u localLive=%u localReported=%u localMoved=%u homeMoved=%u localPins=%u cycles=%u anchorMiss=%u pinnedRva=%u sharedPins=%u"
+#ifdef LLVM_NATIVE_FRAMES
+                    " precise=%u typedSlots=%u explicitPins=%u reentries=%u"
+#endif
+                    "\n",
             move ? 2 : 1, scan.frameCount, scan.paired, scan.physical, scan.shadow, scan.matched, scan.shadowOnly,
             scan.promotions, scan.relocations, scan.reported, scan.mirrorCount, scan.moved, scan.copied, scan.distinct, scan.seen, scan.fallback, scan.firstMiss,
             scan.registrations, scan.registeredSlots, scan.localFrames, scan.localLive, scan.localReported,
-            scan.localMoved, scan.homeMoved, scan.localPins, cycles, scan.anchorMiss, scan.firstPinned, scan.sharedPins);
+            scan.localMoved, scan.homeMoved, scan.localPins, cycles, scan.anchorMiss, scan.firstPinned, scan.sharedPins
+#ifdef LLVM_NATIVE_FRAMES
+            , scan.precise, scan.typedSlots, scan.explicitPins, scan.reentries
+#endif
+            );
 }

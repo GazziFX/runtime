@@ -47,7 +47,7 @@ struct Image
                 name == ".llvm_stackmaps" || name == ".llvm_st" || name == ".llvgc" ||
                 name == ".llvmbg" || name == ".llvmpc" || name == ".llvmpi" ||
                 name == ".llvmpp" || name == ".llvmps" || name == ".llvmpv" ||
-                name == ".llvmpq" || name == ".llvmpn" || (pe && name == ".llvmpf"))
+                name == ".llvmpq" || name == ".llvmpn" || (pe && (name == ".llvmpf" || name == ".llvmds")))
             {
                 if (!sections.emplace(name.str(), section).second)
                     fail("multiple sections not supported: " + name);
@@ -457,6 +457,40 @@ struct Audit
 
     void verifyLocals(Image& pe)
     {
+        if (pe.sections.count(".llvmds"))
+        {
+            auto table = pe.bytes(".llvmds");
+            auto base = pe.coff->getImageBase();
+            uint64_t previous = 0;
+            auto* text = pe.coff->getCOFFSection(pe.sections.at(".text"));
+            for (size_t i = 0; i < table.data.size(); i += 16)
+            {
+                uint64_t rva = table.u64(i) - base;
+                if (rva > UINT32_MAX - 16 || (rva & 7))
+                    fail("invalid native layout pointer");
+                auto layout = pe.rva(uint32_t(rva), 16);
+                auto method = layout.u64(0);
+                auto words = layout.u32(8), flags = layout.u32(12);
+                if (method <= previous || method - base - text->VirtualAddress >= text->VirtualSize ||
+                    words > (1u << 21) || ((flags & 1) && !words) || ((flags & 4) && (flags >> 4)))
+                    fail("invalid or unordered native layout");
+                previous = method;
+                auto it = physical.find(method);
+                if (bool(flags & 8) != (it != physical.end() && it->second))
+                    fail("native layout and physical homes disagree");
+                if (words)
+                {
+                    auto kinds = pe.rva(uint32_t(rva + 16), words).data;
+                    if (kinds.back() != '-' || kinds.find_first_not_of("-obp") != StringRef::npos)
+                        fail("invalid native slot kind");
+                }
+                unsigned mod = table.u8(i+10) >> 6, rm = table.u8(i+10) & 7;
+                if (!words && !(flags >> 4) ? table.u64(i+8) != 0 :
+                    table.u16(i+8) != 0x8d4c || (table.u8(i+10) & 56) != 24 || mod == 3 ||
+                    !((rm == 4 && table.u8(i+11) == 36) || (rm == 5 && mod)))
+                    fail("invalid native local address");
+            }
+        }
         for (auto* t : {&allocators, &pinvoke, &polls, &stress, &frameStress, &framePoll, &frameNative})
             if (t->cursor != (pe.sections.count(t->section) ? pe.bytes(t->section).data.size() : 0))
                 fail(Twine("incomplete pinned PC table: ") + t->section);

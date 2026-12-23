@@ -1220,6 +1220,8 @@ void Llvm::annotateFunctions()
             if (funcIdx == ROOT_FUNC_IDX)
             {
                 llvmFunc->addFnAttr("dotnet.native-size", std::to_string(getShadowFrameSize(funcIdx)));
+                if (m_nativeRoots != nullptr)
+                    llvmFunc->addFnAttr("dotnet.native-roots", m_nativeRoots);
                 if (_compiler->opts.IsReversePInvoke())
                     llvmFunc->addFnAttr("dotnet.reverse-entry");
             }

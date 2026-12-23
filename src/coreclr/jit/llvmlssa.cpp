@@ -1931,6 +1931,11 @@ private:
             // type even when reused by successive spills, including GC fields in structs.
             unsigned slots = m_llvm->_shadowStackLocalsSize / TARGET_POINTER_SIZE;
             m_shadowGcMap = new (m_compiler->getAllocator(CMK_LSRA)) uint8_t[(slots + 7) / 8]();
+            if (m_llvm->m_context->NativeGcMaps && slots)
+            {
+                m_llvm->m_nativeRoots = new (m_compiler->getAllocator(CMK_LSRA)) char[slots + 1]();
+                memset(m_llvm->m_nativeRoots, '-', slots);
+            }
             for (unsigned lclNum : shadowFrameLocals)
             {
                 LclVarDsc* varDsc = m_compiler->lvaGetDesc(lclNum);
@@ -1950,6 +1955,11 @@ private:
                     {
                         unsigned slot = first + i;
                         m_shadowGcMap[slot / 8] |= static_cast<uint8_t>(1u << (slot % 8));
+                        if (m_llvm->m_nativeRoots)
+                        {
+                            bool byref = layout ? layout->GetGCPtrType(i) == TYP_BYREF : varDsc->TypeIs(TYP_BYREF);
+                            m_llvm->m_nativeRoots[slot] = varDsc->lvPinned ? 'p' : (byref ? 'b' : 'o');
+                        }
                     }
                 }
             }

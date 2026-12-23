@@ -455,6 +455,7 @@ public:
     }
     void ClearLlvmAnchor() { m_llvmAnchor.kind = LlvmGcAnchor::None; }
 #ifdef LLVM_NATIVE_FRAMES
+    void RestoreLlvmAnchor(const LlvmGcAnchor& saved) { m_llvmAnchor = saved; }
     void PublishLlvmStressAnchor(void* top, void* slot, LlvmGcAnchor::Kind kind, uintptr_t* token)
     {
         PublishLlvmAnchor(top, slot, kind);

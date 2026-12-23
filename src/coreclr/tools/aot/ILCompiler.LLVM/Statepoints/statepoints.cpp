@@ -6,6 +6,7 @@
 #include "llvm/Bitcode/BitcodeWriter.h"
 #include "llvm/IR/BuiltinGCs.h"
 #include "llvm/IR/InstIterator.h"
+#include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Statepoint.h"
 #include "llvm/IR/Verifier.h"
@@ -208,6 +209,10 @@ static void rewrite(StringRef input, StringRef output, StringRef manifest = {}, 
     std::map<std::string, unsigned> skipped;
     unsigned included = 0;
     PhysicalLocals locals(manifest, automatic);
+    if (native)
+        for (auto& f : m)
+            if (!f.isDeclaration())
+                materializeNativeAddresses(f);
     WinEH seh;
     uint64_t id = 1;
     for (Function& f : m)
@@ -357,6 +362,8 @@ static void rewrite(StringRef input, StringRef output, StringRef manifest = {}, 
         fail("missing rewrite in " + required.begin()->second);
     if (direct)
         emitNativeBoundaries(m);
+    if (native)
+        emitNativeRootLayouts(m);
     errs() << input << " eligible=" << included << " sites=" << sites << " relocates=" << relocates;
     if (automatic)
         errs() << " auto-frames=" << locals.selected;
