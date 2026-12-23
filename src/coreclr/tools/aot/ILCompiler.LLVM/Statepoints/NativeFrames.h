@@ -966,11 +966,67 @@ static void restoreFrameBases(Module& m)
     fn->eraseFromParent();
 }
 
-// The calling convention is final. Allocate spill slots and publish the
-// layout only after optimization and selection of the remaining GC homes.
-static void nativeFrames(Module& m, PhysicalLocals& locals)
+// Only the non-returning null edge can suspend this function. Do not rely
+// on branch weights: prove the frame has no other consumer or call site.
+static StoreInst* coldNullToken(Function& f, AllocaInst* storage)
+{
+    if (!f.hasGC() || f.getGC() != "coreclr" || !f.hasFnAttribute("dotnet.forwarding-frame") ||
+        f.hasPersonalityFn() || f.isVarArg() || f.hasFnAttribute("dotnet.parent-context") ||
+        f.hasFnAttribute("dotnet.native-filter") || !storage->hasOneUse())
+        return nullptr;
+    auto* store = dyn_cast<StoreInst>(storage->user_back());
+    if (!store || !store->isSimple() || store->getPointerOperand() != storage ||
+        store->getParent() == &f.getEntryBlock())
+        return nullptr;
+    auto* layout = f.getParent()->getNamedGlobal(("__unwind_info_" + f.getName()).str());
+    if (!layout || store->getValueOperand() != ConstantExpr::getPtrToInt(layout, Type::getInt64Ty(f.getContext())))
+        return nullptr;
+    auto* call = dyn_cast_or_null<CallInst>(store->getNextNode());
+    if (!call || call->arg_size() || call->hasOperandBundles() || call->isTailCall() ||
+        !call->getType()->isVoidTy() || !call->getCalledFunction() ||
+        call->getCalledFunction()->getName() != "S_P_CoreLib_Internal_Runtime_CompilerHelpers_ThrowHelpers__ThrowNullReferenceException" ||
+        !isa_and_nonnull<UnreachableInst>(call->getNextNode()))
+        return nullptr;
+    bool returns = false;
+    for (auto& i : instructions(f))
+    {
+        if ((isa<CallBase>(i) && &i != call) || (isa<AllocaInst>(i) && &i != storage) ||
+            isa<IndirectBrInst, ResumeInst>(i) || i.getParent()->hasAddressTaken())
+            return nullptr;
+        returns |= isa<ReturnInst>(i);
+    }
+    return returns ? store : nullptr;
+}
+
+// Keep the Win64 return slot and token in the caller. The shared leaf
+// cannot allocate, throw, poll or expose a second managed activation.
+static Function* createColdNullInit(Module& m, Constant* cookie)
 {
     auto& ctx = m.getContext();
+    IRBuilder<> b(ctx);
+    auto* ty = FunctionType::get(b.getVoidTy(), {b.getPtrTy(), b.getPtrTy(), b.getInt64Ty()}, false);
+    auto* fn = Function::Create(ty, Function::InternalLinkage, "dotnet.init.cold.null", &m);
+    fn->addFnAttr(Attribute::NoInline);
+    fn->addFnAttr(Attribute::NoUnwind);
+    fn->addFnAttr("gc-leaf-function");
+    b.SetInsertPoint(BasicBlock::Create(ctx, "entry", fn));
+    auto* base = fn->getArg(0);
+    auto at = [&](unsigned offset) { return b.CreateConstGEP1_64(b.getInt8Ty(), base, offset); };
+    b.CreateStore(b.getInt64(0), base, true);
+    b.CreateStore(base, at(8), true);
+    b.CreateStore(fn->getArg(1), at(16), true);
+    b.CreateStore(cookie, at(24), true);
+    b.CreateStore(fn->getArg(2), base, true);
+    b.CreateRetVoid();
+    return fn;
+}
+
+// The calling convention is final. Allocate spill slots and publish the
+// layout only after optimization and selection of the remaining GC homes.
+static Function* nativeFrames(Module& m, PhysicalLocals& locals, bool coldNull)
+{
+    auto& ctx = m.getContext();
+    Function* init = nullptr;
     auto* cookie = m.getOrInsertGlobal("RhpLlvmNativeFramesV4", Type::getInt8Ty(ctx));
     for (auto& method : m)
     {
@@ -1042,6 +1098,18 @@ static void nativeFrames(Module& m, PhysicalLocals& locals)
                     while (kinds[j] != '-') ++j;
                     b.CreateMemSet(at(first * 8), b.getInt8(0), (j - first) * 8, Align(8), true);
                 }
+            if (coldNull && !callback && bytes == 8 && !extra && kinds == "-" && !locals.homes.count(f))
+                if (auto* store = coldNullToken(*f, storage))
+                {
+                    if (!init) init = createColdNullInit(m, cookie);
+                    IRBuilder<> cold(store);
+                    auto* slot = cold.CreateIntrinsic(Intrinsic::addressofreturnaddress, {cold.getPtrTy()}, {});
+                    auto* call = cold.CreateCall(init, {storage, slot, store->getValueOperand()});
+                    call->addFnAttr(Attribute::get(ctx, "gc-leaf-function"));
+                    store->eraseFromParent();
+                    f->addFnAttr("dotnet.cold-null-frame");
+                    continue;
+                }
             auto* ret = b.CreateIntrinsic(Intrinsic::addressofreturnaddress, {b.getPtrTy()}, {});
             auto* token = at(bytes - 8);
             b.CreateStore(b.getInt64(0), token, true);
@@ -1051,6 +1119,7 @@ static void nativeFrames(Module& m, PhysicalLocals& locals)
             instrumentFrameAnchors(*f, token);
         }
     }
+    return init;
 }
 
 // Let frame lowering resolve the address of the fixed local allocation.

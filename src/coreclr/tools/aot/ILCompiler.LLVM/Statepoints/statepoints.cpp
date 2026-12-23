@@ -192,7 +192,8 @@ static void lowerNativeAbi(StringRef input, StringRef output)
 }
 
 static void rewrite(StringRef input, StringRef output, StringRef manifest = {}, bool automatic = false,
-                    StringRef leafModules = {}, bool direct = false, bool native = false, bool finalModule = false)
+                    StringRef leafModules = {}, bool direct = false, bool native = false, bool finalModule = false,
+                    bool coldNull = false)
 {
     LLVMContext ctx;
     auto buffer = check(errorOrToExpected(MemoryBuffer::getFile(input)));
@@ -302,11 +303,12 @@ static void rewrite(StringRef input, StringRef output, StringRef manifest = {}, 
                 if (auto* cast = dyn_cast<AddrSpaceCastInst>(&i))
                     if (cast->getDestAddressSpace() == 1)
                         fail("unprotected address space cast in " + f.getName());
+    Function* coldInit = nullptr;
     if (direct || native)
     {
         functions.clear();
         if (native)
-            nativeFrames(m, locals);
+            coldInit = nativeFrames(m, locals, coldNull);
         else
             lowerDirectAbi(m, locals);
     }
@@ -399,6 +401,21 @@ static void rewrite(StringRef input, StringRef output, StringRef manifest = {}, 
     }
     if (!required.empty())
         fail("missing rewrite in " + required.begin()->second);
+    if (coldNull)
+    {
+        unsigned count = 0;
+        if (coldInit)
+            for (auto* user : coldInit->users())
+            {
+                auto* call = cast<CallInst>(user);
+                auto* site = dyn_cast_or_null<GCStatepointInst>(call->getNextNode());
+                if (!site || !site->getActualCalledFunction() || !call->getFunction()->hasFnAttribute("dotnet.cold-null-frame") ||
+                    site->getActualCalledFunction()->getName() != "S_P_CoreLib_Internal_Runtime_CompilerHelpers_ThrowHelpers__ThrowNullReferenceException")
+                    fail("missing cold null statepoint in " + call->getFunction()->getName());
+                ++count;
+            }
+        errs() << "cold-null-frames=" << count << "\n";
+    }
     if (direct)
         emitNativeBoundaries(m);
     if (native)
@@ -594,12 +611,13 @@ static void compile(int argc, char** argv)
     bool automatic = argc >= 7 && StringRef(argv[6]) == "--auto-frames";
     bool direct = automatic && argc >= 9 && StringRef(argv[7]) == "--direct-abi";
     bool finalModule = automatic && argc >= 8 && StringRef(argv[7]) == "--native-final";
+    bool coldNull = finalModule && argc >= 9 && StringRef(argv[8]) == "--cold-null-frames";
     bool native = finalModule || (automatic && argc >= 8 && StringRef(argv[7]) == "--native-frames");
     bool leaves = direct || (automatic && argc >= 9 && StringRef(argv[7]) == "--leaf-abi");
     bool physical = argc >= 8 && StringRef(argv[6]) == "--physical-locals";
     auto run = [&](StringRef source, StringRef dest, ArrayRef<StringRef> flags) {
         SmallVector<StringRef, 32> args{clang, "-x", "ir", source, "-o", dest};
-        for (int i = leaves ? 9 : physical || native ? 8 : automatic ? 7 : 6; i < argc; i++)
+        for (int i = leaves || coldNull ? 9 : physical || native ? 8 : automatic ? 7 : 6; i < argc; i++)
             args.push_back(argv[i]);
         args.append(flags.begin(), flags.end());
         auto exe = check(errorOrToExpected(sys::findProgramByName(clang)));
@@ -622,7 +640,7 @@ static void compile(int argc, char** argv)
             if (StringRef(argv[i]).starts_with("-flto") || StringRef(argv[i]) == "-emit-llvm")
                 fail("LTO must finish before statepoint lowering");
     rewrite(finalModule ? input : StringRef(optimized), rewritten,
-            physical ? argv[7] : "", automatic, leaves ? argv[8] : "", direct, native, finalModule);
+            physical ? argv[7] : "", automatic, leaves ? argv[8] : "", direct, native, finalModule, coldNull);
     // Machine tail duplication can clone a shared resume/rethrow site
     // under the same ID. Preserve the one-to-one mapping verified below.
     run(rewritten, object, {"-Xclang", "-disable-llvm-passes", "-mllvm", "-disable-early-taildup",
