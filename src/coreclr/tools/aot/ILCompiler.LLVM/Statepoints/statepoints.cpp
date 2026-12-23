@@ -150,6 +150,7 @@ static void prepareLeafAbi(Module& m, StringRef files, bool direct)
 
 #include "DirectAbi.h"
 #include "NativeFrames.h"
+#include "BulkBarriers.h"
 
 // The importer can type a non-GC static base as a byref for stress.
 // The helper's result is dead here and the base denotes image data.
@@ -174,7 +175,7 @@ static void normalizeStaticStress(Function& f)
     }
 }
 
-static void lowerNativeAbi(StringRef input, StringRef output, unsigned copies = 0)
+static void lowerNativeAbi(StringRef input, StringRef output, unsigned copies = 0, unsigned bulk = 0)
 {
     LLVMContext ctx;
     auto buffer = check(errorOrToExpected(MemoryBuffer::getFile(input)));
@@ -182,7 +183,11 @@ static void lowerNativeAbi(StringRef input, StringRef output, unsigned copies = 
     const auto& triple = module->getTargetTriple();
     if (!triple.isOSWindows() || triple.getArch() != Triple::x86_64 || verifyModule(*module, &errs()))
         fail("expected verified Windows x64 bitcode");
-    if (copies) compactNativeCopies(*module, copies);
+    if (bulk || copies)
+    {
+        if (copies) compactNativeCopies(*module, copies);
+        if (bulk) BulkBarriers::run(*module, bulk);
+    }
     else nativeAbi(*module);
     if (verifyModule(*module, &errs()))
         fail("invalid early native ABI");
@@ -660,6 +665,15 @@ static void compile(int argc, char** argv)
 
 int main(int argc, char** argv)
 {
+    if (argc == 6 && StringRef(argv[1]) == "--bulk-write-barriers")
+    {
+        unsigned minimum = 0, copies = 0;
+        if (StringRef(argv[2]).getAsInteger(10, minimum) || !minimum ||
+            StringRef(argv[3]).getAsInteger(10, copies))
+            fail("expected positive minimum reference count and minimum plain copy size (0 disables)");
+        lowerNativeAbi(argv[4], argv[5], copies, minimum);
+        return 0;
+    }
     if (argc == 5 && StringRef(argv[1]) == "--compact-copies")
     {
         unsigned minimum = 0;
