@@ -1231,8 +1231,9 @@ void Llvm::annotateFunctions()
                 llvmFunc->addFnAttr("dotnet.parent-context");
             // The v4 pass checks the complete body after removing the shadow
             // argument. Do not erase independent NoInline requests below.
+            // Bit 0x400 keeps the v4 NoInline baseline independently of helper expansion.
             if (funcIdx == ROOT_FUNC_IDX && !_compiler->opts.IsReversePInvoke() &&
-                getShadowFrameSize(funcIdx) == 0)
+                getShadowFrameSize(funcIdx) == 0 && !(CompactOptions() & 0x400))
                 llvmFunc->addFnAttr("dotnet.inline-candidate");
             else
                 llvmFunc->addFnAttr(llvm::Attribute::NoInline);
