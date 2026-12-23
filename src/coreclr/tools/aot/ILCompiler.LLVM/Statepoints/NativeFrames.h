@@ -594,15 +594,132 @@ static SmallVector<AllocaInst*, 16> reloadNativeValues(Function& f)
     return slots;
 }
 
+// An AS0 allocation frontier is not a movable root. Mark the conversion
+// after initialization as a fresh object definition. Keeping this marker
+// effectful prevents hoisting it above the allocation check. RS4GC sees
+// an ordinary AS1 result and can relocate it across later safepoints.
+static void markNativeAllocation(Function& f)
+{
+    unsigned fast = 0;
+    for (auto& bb : f)
+    {
+        auto* ret = dyn_cast<ReturnInst>(bb.getTerminator());
+        if (!ret) continue;
+        auto* cast = dyn_cast<AddrSpaceCastInst>(ret->getReturnValue());
+        if (!cast) continue;
+        if (cast->getSrcAddressSpace() != 0 || cast->getDestAddressSpace() != 1 ||
+            !cast->hasOneUse() || cast->getParent() != &bb)
+            fail("invalid fast allocation result");
+        IRBuilder<> b(cast);
+        auto marker = f.getParent()->getOrInsertFunction("dotnet.allocated", b.getPtrTy(1), b.getPtrTy());
+        auto* fn = llvm::cast<Function>(marker.getCallee());
+        fn->addFnAttr("gc-leaf-function");
+        fn->setDoesNotThrow();
+        cast->replaceAllUsesWith(b.CreateCall(marker, {cast->getOperand(0)}));
+        cast->eraseFromParent();
+        ++fast;
+    }
+    if (fast != 1) fail("expected one initialized allocation");
+}
+
+static void restoreNativeAllocations(Module& m)
+{
+    auto* fn = m.getFunction("dotnet.allocated");
+    if (!fn) return;
+    unsigned sites = 0;
+    while (!fn->use_empty())
+    {
+        auto* call = dyn_cast<CallInst>(fn->user_back());
+        if (!call || call->getCalledFunction() != fn)
+            fail("invalid typed allocation marker");
+        IRBuilder<> b(call);
+        call->replaceAllUsesWith(b.CreateAddrSpaceCast(call->getArgOperand(0), b.getPtrTy(1)));
+        call->eraseFromParent();
+        ++sites;
+    }
+    fn->eraseFromParent();
+    errs() << "inline-allocations=" << sites << "\n";
+}
+
+// Keep the typed store as a call throughout O2. Early expansion lets PRE
+// carry the raw card address in an AS0 PHI across unrelated allocations.
+// After O2, inline the non-collecting fragment before address repair/RS4GC.
+static void prepareNativeBarriers(Module& m)
+{
+    for (StringRef name : {"RhpAssignRef.inline", "RhpCheckedAssignRef.inline"})
+        if (auto* f = m.getFunction(name))
+        {
+            if (!f->hasLocalLinkage() || !f->hasFnAttribute(Attribute::AlwaysInline) ||
+                f->arg_size() != 2 || f->getArg(1)->getType() != PointerType::get(m.getContext(), 1))
+                fail("invalid typed barrier: " + name);
+            f->removeFnAttr(Attribute::AlwaysInline);
+            f->addFnAttr(Attribute::NoInline);
+            f->addFnAttr("dotnet.inline-barrier");
+            f->addFnAttr("gc-leaf-function");
+        }
+}
+
+static void expandNativeBarriers(Module& m)
+{
+    unsigned sites = 0;
+    for (auto& f : make_early_inc_range(m))
+    {
+        if (!f.hasFnAttribute("dotnet.inline-barrier")) continue;
+        if (!f.hasLocalLinkage() || f.isDeclaration()) fail("missing typed barrier body");
+        for (auto& i : instructions(f))
+            if (auto* call = dyn_cast<CallBase>(&i); call && !isa<IntrinsicInst>(i) &&
+                !call->hasFnAttr("gc-leaf-function"))
+                fail("collecting edge in write barrier: " + f.getName());
+        f.removeFnAttr(Attribute::NoInline);
+        while (!f.use_empty())
+        {
+            auto* site = dyn_cast<CallBase>(f.user_back());
+            if (!site || site->getCalledFunction() != &f)
+                fail("indirect use of typed barrier");
+            InlineFunctionInfo info;
+            auto result = InlineFunction(*site, info);
+            if (!result.isSuccess())
+                fail(Twine("cannot expand typed barrier: ") + result.getFailureReason());
+            ++sites;
+        }
+        f.eraseFromParent();
+    }
+    errs() << "inline-barriers=" << sites << "\n";
+}
+
+// A frameless leaf cannot contribute a second frame marker or an unwind
+// token to its caller. Check after managed-edge lowering, when the body
+// and the final signature are both available. Keep all user NoInline flags.
+static bool canInlineNativeLeaf(Function& f)
+{
+    if (f.isVarArg() || f.hasPersonalityFn() || f.hasFnAttribute(Attribute::NoInline) ||
+        f.hasFnAttribute(Attribute::OptimizeNone) || f.hasFnAttribute("dotnet.reverse-entry") ||
+        f.hasFnAttribute("dotnet.native-filter") || f.hasFnAttribute("dotnet.parent-context") ||
+        f.getFnAttribute("dotnet.native-size").getValueAsString() != "0")
+        return false;
+    for (auto& bb : f)
+    {
+        if (bb.isEHPad() || bb.hasAddressTaken()) return false;
+        for (auto& i : bb)
+        {
+            if (isa<CallBase, AllocaInst, IndirectBrInst, ResumeInst, AddrSpaceCastInst,
+                    IntToPtrInst, PtrToIntInst>(i))
+                return false;
+        }
+    }
+    return true;
+}
+
 // Win64 v4. LSSA supplies the local layout, not a separate stack. All
 // references to an addressable method (including data and aliases) retain
 // its original symbol. Only managed edges lose argument zero. An unmanaged
 // calli can have the same IR type and must retain its first real parameter.
 static void nativeAbi(Module& m)
 {
+    prepareNativeBarriers(m);
     auto& ctx = m.getContext();
     unsigned edges = 0, indirect = 0, invokes = 0, filters = 0, reverse = 0, parents = 0;
-    unsigned bodies = 0, globals = 0;
+    unsigned bodies = 0, globals = 0, eligible = 0, allocators = 0;
     SmallVector<Function*, 64> definitions;
     SmallVector<CallBase*, 128> calls;
     SmallPtrSet<Function*, 32> declarations;
@@ -762,8 +879,18 @@ static void nativeAbi(Module& m)
                 fail("missing layout parameter: " + f->getName());
             f->getArg(0)->replaceAllUsesWith(frame);
             filters += filter;
-            ++bodies;
-            globals += !f->hasLocalLinkage();
+            if (f->hasFnAttribute("dotnet.inline-allocator"))
+            {
+                if (!f->hasLocalLinkage() || bytes || !f->hasFnAttribute(Attribute::AlwaysInline))
+                    fail("invalid allocator wrapper: " + f->getName());
+                markNativeAllocation(*f);
+                ++allocators;
+            }
+            else
+            {
+                ++bodies;
+                globals += !f->hasLocalLinkage();
+            }
         }
         if (f->arg_empty() || !f->getArg(0)->getType()->isPointerTy() || f->isVarArg())
             fail("unexpected v4 declaration: " + f->getName());
@@ -782,6 +909,17 @@ static void nativeAbi(Module& m)
             for (unsigned j = 1; j < f->arg_size(); ++j)
                 f->getArg(j)->replaceAllUsesWith(fn->getArg(j-1));
             fn->splice(fn->end(), f);
+            if (fn->hasFnAttribute("dotnet.inline-candidate"))
+            {
+                fn->removeFnAttr("dotnet.inline-candidate");
+                if (canInlineNativeLeaf(*fn))
+                {
+                    fn->addFnAttr("dotnet.inline-leaf");
+                    ++eligible;
+                }
+                else
+                    fn->addFnAttr(Attribute::NoInline);
+            }
         }
         f->replaceAllUsesWith(fn);
         f->eraseFromParent();
@@ -799,7 +937,8 @@ static void nativeAbi(Module& m)
                     fail("v4 signature mismatch in " + f.getName() + " -> " + dest->getName());
     errs() << "v4 methods=" << bodies << " external=" << globals << " managed=" << edges
            << " indirect=" << indirect << " invokes=" << invokes << " filters=" << filters
-           << " parents=" << parents << " reverse=" << reverse << "\n";
+           << " parents=" << parents << " reverse=" << reverse
+           << " eligibleLeaves=" << eligible << " allocatorWrappers=" << allocators << "\n";
 }
 
 
@@ -807,6 +946,10 @@ static void nativeAbi(Module& m)
 // stores. Remove the opaque pointer identity only after optimization.
 static void restoreFrameBases(Module& m)
 {
+
+    for (auto& f : m)
+        if (!f.isDeclaration() && f.hasFnAttribute("dotnet.inline-allocator"))
+            fail("unexpanded allocator wrapper: " + f.getName());
     auto* fn = m.getFunction("dotnet.frame.address");
     if (!fn) return;
     SmallPtrSet<Function*, 32> seen;

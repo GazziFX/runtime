@@ -15,6 +15,7 @@
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Transforms/Scalar/RewriteStatepointsForGC.h"
 #include "llvm/Transforms/Utils/Local.h"
+#include "llvm/Transforms/Utils/Cloning.h"
 
 #include "llvm/IR/SafepointIRVerifier.h"
 #include "llvm/Support/Program.h"
@@ -277,6 +278,10 @@ static void rewrite(StringRef input, StringRef output, StringRef manifest = {}, 
         }
         ++included;
     }
+    // Prove local homes while the store is still a single non-escaping
+    // use. The expanded code only compares addresses and updates GC tables.
+    // No collecting call is allowed in this fragment.
+    if (native) expandNativeBarriers(m);
     locals.protectByrefs();
     // Never let an unprotected stack-to-managed cast reach RS4GC.
     for (auto& f : m)
@@ -325,6 +330,7 @@ static void rewrite(StringRef input, StringRef output, StringRef manifest = {}, 
         trimAdapterRoots(m);
     if (tracePass) errs() << "Describing physical locals\n";
     locals.describe();
+    if (native) restoreNativeAllocations(m);
     if (verifyModule(m, &errs()))
         fail("invalid rewritten IR");
     if (!seh.edges.empty())

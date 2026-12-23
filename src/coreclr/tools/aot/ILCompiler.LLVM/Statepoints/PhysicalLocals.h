@@ -196,7 +196,8 @@ struct PhysicalLocals
                     if (!call->getCalledFunction() || !call->isArgOperand(&use) || call->getArgOperandNo(&use))
                         return false;
                     auto name = call->getCalledFunction()->getName();
-                    if (name != "RhpAssignRef" && name != "RhpCheckedAssignRef")
+                    if (name != "RhpAssignRef" && name != "RhpCheckedAssignRef" &&
+                        !call->getCalledFunction()->hasFnAttribute("dotnet.inline-barrier"))
                         return false;
                 }
                 else if (!isa<LoadInst>(user) && !(isa<StoreInst>(user) && use.getOperandNo() == 1))

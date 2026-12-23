@@ -47,6 +47,7 @@ class RuntimeHelpers
     const llvm::DenseMap<Value*, unsigned>& compactSizes;
     llvm::IRBuilder<> ir;
     Type* ptr;
+    Type* objectPtr;
     llvm::IntegerType* sizeType;
     llvm::SmallVector<std::pair<llvm::CallBase*, Function*>, 0> threadCalls;
 
@@ -391,8 +392,8 @@ class RuntimeHelpers
     void allocation(StringRef name, bool array)
     {
         Function* helper = module.getFunction(name);
-        FunctionType* signature = array ? FunctionType::get(ptr, {ptr, ptr, sizeType}, false)
-                                        : FunctionType::get(ptr, {ptr, ptr}, false);
+        FunctionType* signature = array ? FunctionType::get(objectPtr, {ptr, ptr, sizeType}, false)
+                                        : FunctionType::get(objectPtr, {ptr, ptr}, false);
         if ((helper == nullptr) || !helper->isDeclaration() || (helper->getFunctionType() != signature))
         {
             return;
@@ -426,6 +427,14 @@ class RuntimeHelpers
 
     void allocationBody(Function* helper, Function* fn, bool array, unsigned fixedSize)
     {
+        if (objectPtr != ptr)
+        {
+            // The allocation slow edge has the original managed ABI. Lower
+            // both edges in nativeAbi before the wrapper is inlined by O2.
+            fn->addFnAttr("dotnet.inline-allocator");
+            fn->addFnAttr("dotnet.native-size", "0");
+            fn->addParamAttr(0, llvm::Attribute::get(module.getContext(), "dotnet.shadow"));
+        }
         Value* mt = fn->getArg(1);
         auto* slow = block(fn, "slow");
         auto* fast = block(fn, "fast");
@@ -466,7 +475,8 @@ class RuntimeHelpers
         {
             ir.CreateStore(ir.CreateTruncOrBitCast(fn->getArg(2), ir.getInt32Ty()), offset(obj, Array_m_Length));
         }
-        ir.CreateRet(obj);
+        // The bump pointer is not an object until initialization completes.
+        ir.CreateRet(objectPtr == ptr ? obj : ir.CreateAddrSpaceCast(obj, objectPtr));
 
         ir.SetInsertPoint(slow);
         llvm::SmallVector<Value*, 3> args;
@@ -474,7 +484,10 @@ class RuntimeHelpers
         {
             args.push_back(fn->getArg(arg.getArgNo()));
         }
-        ir.CreateRet(ir.CreateCall(helper, args));
+        auto* result = ir.CreateCall(helper, args);
+        if (objectPtr != ptr)
+            result->addFnAttr(llvm::Attribute::get(module.getContext(), "dotnet.managed-edge"));
+        ir.CreateRet(result);
     }
 
     // Tell LLVM that the access is to a known region of memory (see "LlvmMemoryRegion").
@@ -530,6 +543,8 @@ class RuntimeHelpers
         Function* fn = Function::Create(type, Function::InternalLinkage, name, &module);
         fn->addFnAttr(llvm::Attribute::NoInline);
         fn->addFnAttr(llvm::Attribute::Cold);
+        if (objectPtr != ptr)
+            fn->addFnAttr("gc-leaf-function");
         fn->addFnAttr(llvm::Attribute::NoUnwind);
         ir.SetInsertPoint(block(fn, "entry"));
         return fn;
@@ -660,7 +675,7 @@ class RuntimeHelpers
     {
         Function* helper = module.getFunction(name);
         if ((helper == nullptr) || !helper->isDeclaration() ||
-            (helper->getFunctionType() != FunctionType::get(ir.getVoidTy(), {ptr, ptr}, false)))
+            (helper->getFunctionType() != FunctionType::get(ir.getVoidTy(), {ptr, objectPtr}, false)))
         {
             return;
         }
@@ -673,6 +688,8 @@ class RuntimeHelpers
         llvm::StoreInst* store = inRegion(ir.CreateAlignedStore(ref, dst, llvm::Align(TARGET_POINTER_SIZE)),
                                           LlvmMemoryRegion::Heap);
         store->setAtomic(llvm::AtomicOrdering::Release);
+        if (objectPtr != ptr)
+            ref = ir.CreateAddrSpaceCast(ref, ptr);
         if (checked)
         {
             auto* heap = block(fn, "heap");
@@ -685,7 +702,7 @@ class RuntimeHelpers
         if (target.isOSWindows() && target.getArch() == llvm::Triple::x86_64)
         {
             const int mode = JitConfig.JitLlvmSplitWriteBarrier();
-            if (mode == 2)
+            if (mode == 2 || objectPtr != ptr)
             {
                 emitSharedExit(fn, dst, ref, done);
                 ir.SetInsertPoint(done);
@@ -703,7 +720,8 @@ class RuntimeHelpers
 public:
     explicit RuntimeHelpers(SingleThreadedCompilationContext& context)
         : module(context.Module), compactSizes(context.CompactAllocationSizes), ir(module.getContext()),
-          ptr(ir.getPtrTy()), sizeType(ir.getIntPtrTy(module.getDataLayout()))
+          ptr(ir.getPtrTy()), objectPtr(context.NativeGcMaps ? ir.getPtrTy(1) : ptr),
+          sizeType(ir.getIntPtrTy(module.getDataLayout()))
     {
     }
 
@@ -806,6 +824,25 @@ public:
         const auto& triple = module.getTargetTriple();
         int compact = (triple.isOSWindows() && triple.getArch() == llvm::Triple::x86_64)
                           ? JitConfig.JitLlvmCompact() : 0;
+        if (objectPtr != ptr)
+        {
+            // P/Invoke, dispatch and StelemRef depend on shadow-frame or
+            // exception contracts that are not part of these fast paths.
+            if (!(compact & 2))
+            {
+                barrier("RhpAssignRef", false);
+                barrier("RhpCheckedAssignRef", true);
+            }
+            if (!(compact & 4))
+            {
+                allocation("RhpNewFast", false);
+                allocation("RhpNewArrayFast", true);
+                allocation("RhpNewPtrArrayFast", true);
+                allocation("RhNewString", true);
+                passThread();
+            }
+            return;
+        }
         if (compact & 16)
             shareHelper("RhpResolveInterfaceDispatch");
         else

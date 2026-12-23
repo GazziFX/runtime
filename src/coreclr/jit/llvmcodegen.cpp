@@ -1229,7 +1229,13 @@ void Llvm::annotateFunctions()
                 llvmFunc->addFnAttr("dotnet.native-filter");
             else
                 llvmFunc->addFnAttr("dotnet.parent-context");
-            llvmFunc->addFnAttr(llvm::Attribute::NoInline);
+            // The v4 pass checks the complete body after removing the shadow
+            // argument. Do not erase independent NoInline requests below.
+            if (funcIdx == ROOT_FUNC_IDX && !_compiler->opts.IsReversePInvoke() &&
+                getShadowFrameSize(funcIdx) == 0)
+                llvmFunc->addFnAttr("dotnet.inline-candidate");
+            else
+                llvmFunc->addFnAttr(llvm::Attribute::NoInline);
             // Until native lowering the front end still describes each
             // callee's locals at the end of its caller's LSSA range. LLVM
             // tail recursion elimination would carry that advanced address

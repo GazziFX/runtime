@@ -1521,9 +1521,9 @@ static bool FinishSingleThreadedCompilation(SingleThreadedCompilationContext* co
     context->FinishDebugInfo();
 
     Module& module = context->Module;
-    // The hand-written helper bodies assume all pointers are in AS0. Use the
-    // out-of-line runtime entry points until the helpers support typed roots.
-    if (!module.getTargetTriple().isWasm() && !context->NativeGcMaps)
+    // Only the Win64 v4 helper path implements typed references. Keep the
+    // earlier native-map experiments on their original runtime entry points.
+    if (!module.getTargetTriple().isWasm() && (!context->NativeGcMaps || (JitConfig.JitLlvmCompact() & 0x200)))
     {
         context->InlineRuntimeHelpers();
     }
