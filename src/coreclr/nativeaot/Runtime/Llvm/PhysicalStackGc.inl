@@ -483,6 +483,14 @@ namespace
                 }
                 else if (homes)
                     return miss(7);
+                else if (l.flags & RootLayout::Mapped)
+                {
+                    // In v4 every collecting call in an RS4GC body has a
+                    // statepoint, even when no addressable LSSA homes remain.
+                    // Typed transition-only frames are outside RS4GC. Their
+                    // root layout cannot stand in for a missing spill map.
+                    return miss(12);
+                }
                 if (!frameCount && outer)
                 {
                     if (transitionPC || (!mapped && !allocating))
@@ -1604,7 +1612,7 @@ NOINLINE void LlvmCollectWithMaps(Thread* thread, uintptr_t* ret, unsigned gener
                     "distinct=%u seen=%u fallback=%u missRva=%u registrations=%u registeredSlots=%u "
                     "localFrames=%u localLive=%u localReported=%u localMoved=%u homeMoved=%u localPins=%u cycles=%u anchorMiss=%u pinnedRva=%u sharedPins=%u"
 #ifdef LLVM_NATIVE_FRAMES
-                    " precise=%u typedSlots=%u explicitPins=%u reentries=%u"
+                    " precise=%u typedSlots=%u explicitPins=%u reentries=%u refusal=%u"
 #endif
                     "\n",
             move ? 2 : 1, scan.frameCount, scan.paired, scan.physical, scan.shadow, scan.matched, scan.shadowOnly,
@@ -1612,7 +1620,7 @@ NOINLINE void LlvmCollectWithMaps(Thread* thread, uintptr_t* ret, unsigned gener
             scan.registrations, scan.registeredSlots, scan.localFrames, scan.localLive, scan.localReported,
             scan.localMoved, scan.homeMoved, scan.localPins, cycles, scan.anchorMiss, scan.firstPinned, scan.sharedPins
 #ifdef LLVM_NATIVE_FRAMES
-            , scan.precise, scan.typedSlots, scan.explicitPins, scan.reentries
+            , scan.precise, scan.typedSlots, scan.explicitPins, scan.reentries, scan.refusal
 #endif
             );
 }

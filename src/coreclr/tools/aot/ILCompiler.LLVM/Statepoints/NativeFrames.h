@@ -1,27 +1,231 @@
 // Licensed to the .NET Foundation under one or more agreements.
 // The .NET Foundation licenses this file to you under the MIT license.
 
+// Shared liveness test for explicit AS1 spills and final AS0 verification.
+// For PHIs include the terminator of the incoming edge (possibly an invoke).
+struct NativeCallLiveness
+{
+    DenseMap<Instruction*, unsigned> before;
+    DenseMap<BasicBlock*, unsigned> totals;
+
+    static bool stops(Instruction& i)
+    {
+        return isa<GCStatepointInst>(i) || (isa<CallBase>(i) && !isa<IntrinsicInst>(i));
+    }
+
+    explicit NativeCallLiveness(Function& f, bool verify = false)
+    {
+        for (auto& bb : f)
+        {
+            unsigned epoch = 0;
+            for (auto& i : bb)
+            {
+                before[&i] = epoch;
+                if (stops(i) && (!verify || isa<GCStatepointInst>(i) ||
+                                 !cast<CallBase>(i).hasFnAttr("gc-leaf-function")))
+                    ++epoch;
+            }
+            totals[&bb] = epoch;
+        }
+    }
+
+    Use* crossing(Value& value, Function& f, Use* only = nullptr) const
+    {
+        auto* def = dyn_cast<Instruction>(&value);
+        auto* origin = def ? def->getParent() : &f.getEntryBlock();
+        unsigned after = def ? before.lookup(def) + stops(*def) : 0;
+        SmallPtrSet<BasicBlock*, 16> visited;
+        SmallVector<BasicBlock*, 16> pending;
+        auto crosses = [&](BasicBlock* block, unsigned limit)
+        {
+            if (block == origin)
+                return limit > after;
+            if (limit)
+                return true;
+            if (visited.insert(block).second)
+                for (auto* pred : predecessors(block))
+                    pending.push_back(pred);
+            return false;
+        };
+        for (auto& use : value.uses())
+        {
+            if (only && only != &use) continue;
+            auto* user = cast<Instruction>(use.getUser());
+            auto* phi = dyn_cast<PHINode>(user);
+            auto* block = phi ? phi->getIncomingBlock(use) : user->getParent();
+            if (crosses(block, phi ? totals.lookup(block) : before.lookup(user)))
+                return &use;
+            while (!pending.empty())
+            {
+                auto* pred = pending.pop_back_val();
+                if (crosses(pred, totals.lookup(pred)))
+                    return &use;
+            }
+        }
+        return nullptr;
+    }
+};
+
+// Integer addresses can survive LICM even when a pinned local is cleared
+// before a poll and assigned again on the next iteration (ObjectHeader).
+// Rebuild the address for memory accesses only. Integer observations of an
+// address, e.g. its alignment or identity before the call, must not change.
+static void processIntegerAddresses(Function& f, bool verifyOnly)
+{
+    if (llvm::none_of(instructions(f), [](Instruction& i) { return isa<IntToPtrInst>(i); }))
+        return;
+    using Recipe = SmallVector<Instruction*, 4>;
+    SmallVector<std::pair<Use*, Recipe>, 8> candidates;
+    for (auto& i : instructions(f))
+    {
+        if (!isa<LoadInst, StoreInst, AtomicCmpXchgInst, AtomicRMWInst, MemIntrinsic>(i))
+            continue;
+        auto inspect = [&](Use& address)
+        {
+            Value* value = address.get();
+            if (value->getType()->getPointerAddressSpace() != 0)
+                return;
+            Recipe steps;
+            while (auto* gep = dyn_cast<GetElementPtrInst>(value))
+            {
+                steps.push_back(gep);
+                value = gep->getPointerOperand();
+            }
+            auto* raw = dyn_cast<IntToPtrInst>(value);
+            if (!raw || !raw->getSrcTy()->isIntegerTy(64))
+                return;
+            steps.push_back(raw);
+            value = raw->getOperand(0);
+            while (auto* op = dyn_cast<BinaryOperator>(value))
+            {
+                if ((op->getOpcode() != Instruction::Add && op->getOpcode() != Instruction::Sub) ||
+                    !isa<ConstantInt>(op->getOperand(1)))
+                    return;
+                steps.push_back(op);
+                value = op->getOperand(0);
+            }
+            auto* base = dyn_cast<PtrToIntInst>(value);
+            if (!base || base->getSrcTy()->getPointerAddressSpace() != 1)
+                return;
+            steps.push_back(base);
+            candidates.emplace_back(&address, std::move(steps));
+        };
+        inspect(i.getOperandUse(isa<StoreInst>(i) ? 1 : 0));
+        if (isa<MemTransferInst>(i))
+            inspect(i.getOperandUse(1));
+    }
+    if (candidates.empty()) return;
+    NativeCallLiveness calls(f, true);
+    SmallVector<WeakTrackingVH, 8> unused;
+    for (auto& [use, steps] : candidates)
+    {
+        Use* edge = use;
+        bool crosses = false;
+        for (auto* step : steps)
+        {
+            if (calls.crossing(*step, f, edge))
+            {
+                crosses = true;
+                break;
+            }
+            edge = &step->getOperandUse(0);
+        }
+        if (!crosses) continue;
+        if (verifyOnly)
+        {
+            errs() << "unrelocated integer address in " << f.getName()
+                   << "\n  definition: " << *steps.back() << "\n  use: " << *use->getUser() << "\n";
+            fail("raw managed address crosses a GC call");
+        }
+        Value* current = steps.back()->getOperand(0);
+        for (auto* step : llvm::reverse(steps))
+        {
+            auto* copy = step->clone();
+            copy->setOperand(0, current);
+            copy->insertBefore(cast<Instruction>(use->getUser())->getIterator());
+            current = copy;
+        }
+        use->set(current);
+        if (steps.front()->use_empty())
+            unused.emplace_back(steps.front());
+    }
+    if (!unused.empty()) RecursivelyDeleteTriviallyDeadInstructions(unused);
+}
+
+// The stack map census starts from gc.relocate. It cannot detect a missing
+// relocate when an AS0 alias, invisible to RS4GC, survives the call instead.
+static void verifyNativeAddresses(Function& f)
+{
+    processIntegerAddresses(f, true);
+    SmallVector<Instruction*, 16> work;
+    for (auto& i : instructions(f))
+        if (auto* a = dyn_cast<AddrSpaceCastInst>(&i))
+            if (a->getSrcAddressSpace() == 1 && a->getDestAddressSpace() == 0)
+                work.push_back(a);
+    if (work.empty()) return;
+    NativeCallLiveness calls(f, true);
+    SmallPtrSet<Instruction*, 16> seen;
+    for (size_t j = 0; j < work.size(); ++j)
+    {
+        auto* def = work[j];
+        if (auto* bad = calls.crossing(*def, f))
+        {
+            errs() << "unrelocated AS0 address in " << f.getName() << "\n  definition: ";
+            def->getParent()->printAsOperand(errs(), false);
+            errs() << " " << *def << "\n  use: ";
+            auto* user = cast<Instruction>(bad->getUser());
+            user->getParent()->printAsOperand(errs(), false);
+            errs() << " " << *user << "\n";
+            fail("raw managed address crosses a GC call");
+        }
+        for (auto* u : def->users())
+        {
+            auto* i = cast<Instruction>(u);
+            if (isa<GetElementPtrInst, PHINode, SelectInst, FreezeInst, BitCastInst>(i) &&
+                i->getType()->isPointerTy() && i->getType()->getPointerAddressSpace() == 0 &&
+                seen.insert(i).second)
+                work.push_back(i);
+        }
+    }
+}
+
 // Clang may hoist an AS1 -> AS0 cast out of a loop, in particular the
 // destination of RhpAssignRef. A raw pointer across a statepoint is not
 // relocated. Keep the AS1 operand live up to each use so RS4GC (or the
 // explicit reload path below) can relocate the base before the conversion.
 static void materializeNativeAddresses(Function& f)
 {
-    SmallVector<AddrSpaceCastInst*, 16> addresses;
+    processIntegerAddresses(f, false);
+    SmallVector<Instruction*, 16> addresses;
     for (auto& i : instructions(f))
-        if (auto* cast = dyn_cast<AddrSpaceCastInst>(&i))
-            if (cast->getSrcAddressSpace() == 1 && cast->getDestAddressSpace() == 0)
-                addresses.push_back(cast);
-    for (auto* address : addresses)
+        if (auto* a = dyn_cast<AddrSpaceCastInst>(&i))
+            if (a->getSrcAddressSpace() == 1 && a->getDestAddressSpace() == 0)
+                addresses.push_back(a);
+
+    // Clone from the outermost GEP back to its cast, keeping the original
+    // element type, flags and variable indices. The only value crossing a
+    // collection is then the AS1 base, even on the explicit spill path.
+    for (size_t j = 0; j < addresses.size(); ++j)
+        for (auto* u : addresses[j]->users())
+            if (auto* gep = dyn_cast<GetElementPtrInst>(u))
+                if (gep->getPointerOperand() == addresses[j])
+                    addresses.push_back(gep);
+    for (auto* address : llvm::reverse(addresses))
     {
+        DenseMap<Instruction*, Instruction*> copies;
         while (!address->use_empty())
         {
             auto& use = *address->use_begin();
             auto* before = cast<Instruction>(use.getUser());
             if (auto* phi = dyn_cast<PHINode>(before))
                 before = phi->getIncomingBlock(use)->getTerminator();
-            auto* local = address->clone();
-            local->insertBefore(before->getIterator());
+            // Multiple edges from the same block must have the same PHI value.
+            auto*& local = copies[before];
+            if (!local)
+            {
+                local = address->clone();
+                local->insertBefore(before->getIterator());
+            }
             use.set(local);
         }
         address->eraseFromParent();
@@ -259,63 +463,13 @@ static SmallVector<AllocaInst*, 16> reloadNativeValues(Function& f)
         return slots;
     auto* entry = &*f.getEntryBlock().getFirstInsertionPt();
     SmallVector<Value*, 16> live;
-    // A block boundary alone does not imply a GC. Number potentially
-    // collecting calls in each block. Follow predecessors backwards from
-    // a use until its definition, including loop backedges. Phi operands
-    // are used at the end of their incoming edge (after an invoke).
-    auto stops = [](Instruction& i) { return isa<CallBase>(i) && !isa<IntrinsicInst>(i); };
-    DenseMap<Instruction*, unsigned> before;
-    DenseMap<BasicBlock*, unsigned> totals;
-    for (auto& bb : f)
-    {
-        unsigned epoch = 0;
-        for (auto& i : bb)
-        {
-            before[&i] = epoch;
-            epoch += stops(i);
-        }
-        totals[&bb] = epoch;
-    }
+    NativeCallLiveness calls(f);
+    auto stops = NativeCallLiveness::stops;
     auto consider = [&](Value& value)
     {
-        if (!value.getType()->isPointerTy() || value.getType()->getPointerAddressSpace() != 1)
-            return;
-        auto* def = dyn_cast<Instruction>(&value);
-        auto* origin = def ? def->getParent() : &f.getEntryBlock();
-        unsigned after = def ? before.lookup(def) + stops(*def) : 0;
-        SmallPtrSet<BasicBlock*, 16> visited;
-        SmallVector<BasicBlock*, 16> pending;
-        auto crosses = [&](BasicBlock* block, unsigned limit)
-        {
-            if (block == origin)
-                return limit > after;
-            if (limit)
-                return true;
-            if (visited.insert(block).second)
-                for (auto* pred : predecessors(block))
-                    pending.push_back(pred);
-            return false;
-        };
-        for (auto& use : value.uses())
-        {
-            auto* user = cast<Instruction>(use.getUser());
-            auto* phi = dyn_cast<PHINode>(user);
-            auto* block = phi ? phi->getIncomingBlock(use) : user->getParent();
-            if (crosses(block, phi ? totals.lookup(block) : before.lookup(user)))
-            {
-                live.push_back(&value);
-                return;
-            }
-        }
-        while (!pending.empty())
-        {
-            auto* block = pending.pop_back_val();
-            if (crosses(block, totals.lookup(block)))
-            {
-                live.push_back(&value);
-                return;
-            }
-        }
+        if (value.getType()->isPointerTy() && value.getType()->getPointerAddressSpace() == 1 &&
+            calls.crossing(value, f))
+            live.push_back(&value);
     };
     for (auto& arg : f.args()) consider(arg);
     for (auto& i : instructions(f)) consider(i);

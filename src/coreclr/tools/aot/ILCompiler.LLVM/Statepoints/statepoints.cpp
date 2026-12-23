@@ -384,7 +384,11 @@ static void rewrite(StringRef input, StringRef output, StringRef manifest = {}, 
     if (direct)
         emitNativeBoundaries(m);
     if (native)
+    {
+        for (auto& f : m)
+            if (!f.isDeclaration()) verifyNativeAddresses(f);
         emitNativeRootLayouts(m);
+    }
     errs() << input << " eligible=" << included << " sites=" << sites << " relocates=" << relocates;
     if (automatic)
         errs() << " auto-frames=" << locals.selected;
@@ -430,6 +434,10 @@ static Sites readSites(StringRef bitcode, std::set<std::string>* shared = nullpt
             }
         }
     }
+    // Verify saved v4 bitcode as well, including objects from older drivers.
+    if (m->getNamedValue("RhpLlvmNativeFramesV4"))
+        for (auto& f : *m)
+            if (!f.isDeclaration()) verifyNativeAddresses(f);
     return expectedSites(*m);
 }
 
