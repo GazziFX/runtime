@@ -150,6 +150,7 @@ static void prepareLeafAbi(Module& m, StringRef files, bool direct)
 
 #include "DirectAbi.h"
 #include "NativeFrames.h"
+#include "DedupHomes.h"
 #include "BulkBarriers.h"
 
 // The importer can type a non-GC static base as a byref for stress.
@@ -199,7 +200,7 @@ static void lowerNativeAbi(StringRef input, StringRef output, unsigned copies = 
 
 static void rewrite(StringRef input, StringRef output, StringRef manifest = {}, bool automatic = false,
                     StringRef leafModules = {}, bool direct = false, bool native = false, bool finalModule = false,
-                    bool coldNull = false, unsigned shared = 0, bool joinHomes = false)
+                    bool coldNull = false, unsigned shared = 0, bool joinHomes = false, bool dedup = false)
 {
     LLVMContext ctx;
     auto buffer = check(errorOrToExpected(MemoryBuffer::getFile(input)));
@@ -349,6 +350,8 @@ static void rewrite(StringRef input, StringRef output, StringRef manifest = {}, 
     if (direct)
         trimAdapterRoots(m);
     if (tracePass) errs() << "Describing physical locals\n";
+    if (dedup)
+        DuplicateHomes().run(m, locals);
     locals.describe();
     if (native) restoreNativeAllocations(m);
     if (verifyModule(m, &errs()))
@@ -450,8 +453,9 @@ static void rewrite(StringRef input, StringRef output, StringRef manifest = {}, 
 }
 
 #include "ValidateStackMaps.h"
+#include "CompactTokens.h"
 
-static Sites readSites(StringRef bitcode, std::set<std::string>* shared = nullptr)
+static Sites readSites(StringRef bitcode, std::set<std::string>* shared = nullptr, CompactTokens* tokens = nullptr)
 {
     LLVMContext ctx;
     auto buffer = check(errorOrToExpected(MemoryBuffer::getFile(bitcode)));
@@ -460,6 +464,8 @@ static Sites readSites(StringRef bitcode, std::set<std::string>* shared = nullpt
     {
         for (auto& f : *m)
         {
+            if (tokens && f.hasFnAttribute("dotnet.dedup-from"))
+                tokens->request(f);
             for (auto& i : instructions(f))
             {
                 auto* store = dyn_cast<StoreInst>(&i);
@@ -633,6 +639,8 @@ static void compile(int argc, char** argv)
     int firstFlag = leaves || coldNull || shared ? 9 : physical || native ? 8 : automatic ? 7 : 6;
     bool joinHomes = finalModule && firstFlag < argc && StringRef(argv[firstFlag]) == "--join-native-homes";
     if (joinHomes) ++firstFlag;
+    bool dedup = joinHomes && firstFlag < argc && StringRef(argv[firstFlag]) == "--dedup-native-homes";
+    if (dedup) ++firstFlag;
     auto run = [&](StringRef source, StringRef dest, ArrayRef<StringRef> flags) {
         SmallVector<StringRef, 32> args{clang, "-x", "ir", source, "-o", dest};
         for (int i = firstFlag; i < argc; i++)
@@ -658,7 +666,7 @@ static void compile(int argc, char** argv)
             if (StringRef(argv[i]).starts_with("-flto") || StringRef(argv[i]) == "-emit-llvm")
                 fail("LTO must finish before statepoint lowering");
     rewrite(finalModule ? input : StringRef(optimized), rewritten,
-            physical ? argv[7] : "", automatic, leaves ? argv[8] : "", direct, native, finalModule, coldNull, shared, joinHomes);
+            physical ? argv[7] : "", automatic, leaves ? argv[8] : "", direct, native, finalModule, coldNull, shared, joinHomes, dedup);
     // Machine tail duplication can clone a shared resume/rethrow site
     // under the same ID. Preserve the one-to-one mapping verified below.
     run(rewritten, object, {"-Xclang", "-disable-llvm-passes", "-mllvm", "-disable-early-taildup",
@@ -711,6 +719,7 @@ int main(int argc, char** argv)
         auto list = check(errorOrToExpected(MemoryBuffer::getFile(argv[argc-1])));
         Audit audit;
         std::set<std::string> shared;
+        CompactTokens tokens;
         StringRef lines = list->getBuffer();
         while (!lines.empty())
         {
@@ -720,7 +729,8 @@ int main(int argc, char** argv)
             if (line.empty())
                 continue;
             auto [object, rewritten] = line.split('|');
-            audit.verify(object, readSites(rewritten, &shared), image.get(), pack);
+            audit.verify(object, readSites(rewritten, &shared, &tokens), image.get(), pack);
+            if (pack) tokens.objects.push_back(object.str());
         }
         if (!audit.sites || (image && (!image->rebased.empty() ||
             audit.cursor != image->bytes(indexed ? ".llvgc" : ".llvm_st").data.size())))
@@ -730,6 +740,8 @@ int main(int argc, char** argv)
                 fail("shared physical unwind token " + name);
         if (image)
             audit.verifyLocals(*image);
+        else
+            tokens.apply();
         if (checkAuto && audit.declared.empty())
             fail("no automatic frames: check the Win64 LLVM JIT and GC metadata");
         if (checkManifest && audit.declared != PhysicalLocals(argv[5]).requested)
