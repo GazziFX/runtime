@@ -659,9 +659,91 @@ static void prepareNativeBarriers(Module& m)
         }
 }
 
-static void expandNativeBarriers(Module& m)
+// A byte copy of a value must not touch padding or a managed reference.
+// Accept only contiguous layouts with exact, byte-sized scalar leaves.
+static bool plainCopyType(Type* t, const DataLayout& dl)
 {
-    unsigned sites = 0;
+    if (auto* st = dyn_cast<StructType>(t))
+    {
+        if (st->isOpaque() || dl.getStructLayout(st)->hasPadding()) return false;
+        for (auto* field : st->elements())
+            if (!plainCopyType(field, dl)) return false;
+        return true;
+    }
+    if (auto* at = dyn_cast<ArrayType>(t))
+        return plainCopyType(at->getElementType(), dl);
+    return t->isFloatTy() || t->isDoubleTy() ||
+           t->isIntegerTy(8) || t->isIntegerTy(16) || t->isIntegerTy(32) || t->isIntegerTy(64);
+}
+
+// Permit address calculations and a direct guard (e.g. the receiver null
+// check). Never sink a read across a call, another access or a merge.
+static bool simpleCopyPath(LoadInst* load, StoreInst* store)
+{
+    bool guard = false;
+    for (auto* i = load->getNextNode(); i; i = i->getNextNode())
+    {
+        if (i == store) return true;
+        if (auto* br = dyn_cast<BranchInst>(i))
+        {
+            if (guard || store->getParent()->getSinglePredecessor() != br->getParent()) return false;
+            guard = true;
+            i = &store->getParent()->front();
+            if (i == store) return true;
+        }
+        if (!isa<GetElementPtrInst, CastInst, ICmpInst>(i)) return false;
+    }
+    return false;
+}
+
+static void compactNativeCopies(Module& m, unsigned minimum)
+{
+    const auto& dl = m.getDataLayout();
+    unsigned total = 0;
+    for (auto& f : m)
+    {
+        if (!f.hasFnAttribute("dotnet.win64-v4") || f.isDeclaration()) continue;
+        SmallVector<StoreInst*, 8> stores;
+        for (auto& i : instructions(f))
+        {
+            auto* store = dyn_cast<StoreInst>(&i);
+            if (!store || !store->isSimple()) continue;
+            auto* load = dyn_cast<LoadInst>(store->getValueOperand());
+            if (!load || !load->isSimple() || !load->hasOneUse()) continue;
+            auto* t = load->getType();
+            if (t->isAggregateType() && t->isSized() && plainCopyType(t, dl) &&
+                dl.getTypeStoreSize(t) >= minimum && simpleCopyPath(load, store))
+                stores.push_back(store);
+        }
+        uint64_t bytes = 0;
+        for (auto* store : stores)
+        {
+            auto* load = cast<LoadInst>(store->getValueOperand());
+            uint64_t n = dl.getTypeStoreSize(load->getType()).getFixedValue();
+            IRBuilder<> builder(store);
+            builder.CreateMemMove(store->getPointerOperand(), store->getAlign(),
+                                  load->getPointerOperand(), load->getAlign(), n);
+            bytes += n;
+            store->eraseFromParent();
+            load->eraseFromParent();
+        }
+        total += stores.size();
+        if (!stores.empty())
+            errs() << "copy " << stores.size() << " " << bytes << " " << f.getName() << "\n";
+    }
+    errs() << "compact-copies=" << total << "\n";
+}
+
+static void expandNativeBarriers(Module& m, unsigned threshold)
+{
+    unsigned sites = 0, shared = 0;
+    DenseMap<Function*, unsigned> count;
+    if (threshold)
+        for (auto& f : m)
+            if (f.hasFnAttribute("dotnet.inline-barrier"))
+                for (auto* u : f.users())
+                    if (auto* call = dyn_cast<CallBase>(u))
+                        ++count[call->getFunction()];
     for (auto& f : make_early_inc_range(m))
     {
         if (!f.hasFnAttribute("dotnet.inline-barrier")) continue;
@@ -670,20 +752,39 @@ static void expandNativeBarriers(Module& m)
             if (auto* call = dyn_cast<CallBase>(&i); call && !isa<IntrinsicInst>(i) &&
                 !call->hasFnAttr("gc-leaf-function"))
                 fail("collecting edge in write barrier: " + f.getName());
-        f.removeFnAttr(Attribute::NoInline);
-        while (!f.use_empty())
+        SmallVector<CallBase*, 32> expand;
+        for (auto* u : f.users())
         {
-            auto* site = dyn_cast<CallBase>(f.user_back());
+            auto* site = dyn_cast<CallBase>(u);
             if (!site || site->getCalledFunction() != &f)
                 fail("indirect use of typed barrier");
+            if (threshold && count.lookup(site->getFunction()) >= threshold)
+                ++shared;
+            else
+                expand.push_back(site);
+        }
+        f.removeFnAttr(Attribute::NoInline);
+        for (auto* site : expand)
+        {
             InlineFunctionInfo info;
             auto result = InlineFunction(*site, info);
             if (!result.isSuccess())
                 fail(Twine("cannot expand typed barrier: ") + result.getFailureReason());
             ++sites;
         }
-        f.eraseFromParent();
+        if (f.use_empty())
+            f.eraseFromParent();
+        else
+        {
+            if (!threshold || !f.hasFnAttribute("gc-leaf-function"))
+                fail("unverified shared barrier");
+            f.removeFnAttr("dotnet.inline-barrier");
+            f.addFnAttr(Attribute::NoInline);
+            f.addFnAttr("dotnet.shared-barrier");
+            f.setName((f.getName() + ".shared").str());
+        }
     }
+    if (threshold) errs() << "shared-barriers=" << shared << "\n";
     errs() << "inline-barriers=" << sites << "\n";
 }
 

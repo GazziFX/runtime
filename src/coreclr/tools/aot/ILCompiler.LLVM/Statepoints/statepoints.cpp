@@ -174,7 +174,7 @@ static void normalizeStaticStress(Function& f)
     }
 }
 
-static void lowerNativeAbi(StringRef input, StringRef output)
+static void lowerNativeAbi(StringRef input, StringRef output, unsigned copies = 0)
 {
     LLVMContext ctx;
     auto buffer = check(errorOrToExpected(MemoryBuffer::getFile(input)));
@@ -182,7 +182,8 @@ static void lowerNativeAbi(StringRef input, StringRef output)
     const auto& triple = module->getTargetTriple();
     if (!triple.isOSWindows() || triple.getArch() != Triple::x86_64 || verifyModule(*module, &errs()))
         fail("expected verified Windows x64 bitcode");
-    nativeAbi(*module);
+    if (copies) compactNativeCopies(*module, copies);
+    else nativeAbi(*module);
     if (verifyModule(*module, &errs()))
         fail("invalid early native ABI");
     std::error_code ec;
@@ -193,7 +194,7 @@ static void lowerNativeAbi(StringRef input, StringRef output)
 
 static void rewrite(StringRef input, StringRef output, StringRef manifest = {}, bool automatic = false,
                     StringRef leafModules = {}, bool direct = false, bool native = false, bool finalModule = false,
-                    bool coldNull = false)
+                    bool coldNull = false, unsigned shared = 0)
 {
     LLVMContext ctx;
     auto buffer = check(errorOrToExpected(MemoryBuffer::getFile(input)));
@@ -294,7 +295,7 @@ static void rewrite(StringRef input, StringRef output, StringRef manifest = {}, 
     // Prove local homes while the store is still a single non-escaping
     // use. The expanded code only compares addresses and updates GC tables.
     // No collecting call is allowed in this fragment.
-    if (native) expandNativeBarriers(m);
+    if (native) expandNativeBarriers(m, shared);
     locals.protectByrefs();
     // Never let an unprotected stack-to-managed cast reach RS4GC.
     for (auto& f : m)
@@ -612,12 +613,19 @@ static void compile(int argc, char** argv)
     bool direct = automatic && argc >= 9 && StringRef(argv[7]) == "--direct-abi";
     bool finalModule = automatic && argc >= 8 && StringRef(argv[7]) == "--native-final";
     bool coldNull = finalModule && argc >= 9 && StringRef(argv[8]) == "--cold-null-frames";
+    unsigned shared = 0;
+    if (finalModule && argc >= 9)
+    {
+        StringRef flag(argv[8]);
+        if (flag.consume_front("--shared-barriers=") && (flag.getAsInteger(10, shared) || !shared))
+            fail("expected positive shared barrier threshold");
+    }
     bool native = finalModule || (automatic && argc >= 8 && StringRef(argv[7]) == "--native-frames");
     bool leaves = direct || (automatic && argc >= 9 && StringRef(argv[7]) == "--leaf-abi");
     bool physical = argc >= 8 && StringRef(argv[6]) == "--physical-locals";
     auto run = [&](StringRef source, StringRef dest, ArrayRef<StringRef> flags) {
         SmallVector<StringRef, 32> args{clang, "-x", "ir", source, "-o", dest};
-        for (int i = leaves || coldNull ? 9 : physical || native ? 8 : automatic ? 7 : 6; i < argc; i++)
+        for (int i = leaves || coldNull || shared ? 9 : physical || native ? 8 : automatic ? 7 : 6; i < argc; i++)
             args.push_back(argv[i]);
         args.append(flags.begin(), flags.end());
         auto exe = check(errorOrToExpected(sys::findProgramByName(clang)));
@@ -640,7 +648,7 @@ static void compile(int argc, char** argv)
             if (StringRef(argv[i]).starts_with("-flto") || StringRef(argv[i]) == "-emit-llvm")
                 fail("LTO must finish before statepoint lowering");
     rewrite(finalModule ? input : StringRef(optimized), rewritten,
-            physical ? argv[7] : "", automatic, leaves ? argv[8] : "", direct, native, finalModule, coldNull);
+            physical ? argv[7] : "", automatic, leaves ? argv[8] : "", direct, native, finalModule, coldNull, shared);
     // Machine tail duplication can clone a shared resume/rethrow site
     // under the same ID. Preserve the one-to-one mapping verified below.
     run(rewritten, object, {"-Xclang", "-disable-llvm-passes", "-mllvm", "-disable-early-taildup",
@@ -652,6 +660,14 @@ static void compile(int argc, char** argv)
 
 int main(int argc, char** argv)
 {
+    if (argc == 5 && StringRef(argv[1]) == "--compact-copies")
+    {
+        unsigned minimum = 0;
+        if (StringRef(argv[2]).getAsInteger(10, minimum) || !minimum)
+            fail("expected positive minimum copy size");
+        lowerNativeAbi(argv[3], argv[4], minimum);
+        return 0;
+    }
     if (sys::Process::GetEnv("ILC_TRACE_GC_PASSES"))
         sys::PrintStackTraceOnErrorSignal(argv[0]);
     bool checkAuto = argc == 5 && StringRef(argv[4]) == "--auto-frames" &&
