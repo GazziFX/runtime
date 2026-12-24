@@ -201,7 +201,7 @@ static void lowerNativeAbi(StringRef input, StringRef output, unsigned copies = 
 static void rewrite(StringRef input, StringRef output, StringRef manifest = {}, bool automatic = false,
                     StringRef leafModules = {}, bool direct = false, bool native = false, bool finalModule = false,
                     bool coldNull = false, unsigned shared = 0, bool joinHomes = false, bool dedup = false,
-                    bool reuse = false)
+                    bool reuse = false, bool shortZero = false, StringRef leafList = {})
 {
     LLVMContext ctx;
     auto buffer = check(errorOrToExpected(MemoryBuffer::getFile(input)));
@@ -316,7 +316,7 @@ static void rewrite(StringRef input, StringRef output, StringRef manifest = {}, 
     {
         functions.clear();
         if (native)
-            coldInit = nativeFrames(m, locals, coldNull, joinHomes);
+            coldInit = nativeFrames(m, locals, coldNull, joinHomes, shortZero);
         else
             lowerDirectAbi(m, locals);
     }
@@ -432,6 +432,7 @@ static void rewrite(StringRef input, StringRef output, StringRef manifest = {}, 
     {
         for (auto& f : m)
             if (!f.isDeclaration()) verifyNativeAddresses(f);
+        if (!leafList.empty()) trimLeafFrames(m, leafList);
         emitNativeRootLayouts(m);
     }
     errs() << input << " eligible=" << included << " sites=" << sites << " relocates=" << relocates;
@@ -626,23 +627,41 @@ static void compile(int argc, char** argv)
     bool automatic = argc >= 7 && StringRef(argv[6]) == "--auto-frames";
     bool direct = automatic && argc >= 9 && StringRef(argv[7]) == "--direct-abi";
     bool finalModule = automatic && argc >= 8 && StringRef(argv[7]) == "--native-final";
-    bool coldNull = finalModule && argc >= 9 && StringRef(argv[8]) == "--cold-null-frames";
-    unsigned shared = 0;
-    if (finalModule && argc >= 9)
-    {
-        StringRef flag(argv[8]);
-        if (flag.consume_front("--shared-barriers=") && (flag.getAsInteger(10, shared) || !shared))
-            fail("expected positive shared barrier threshold");
-    }
     bool native = finalModule || (automatic && argc >= 8 && StringRef(argv[7]) == "--native-frames");
     bool leaves = direct || (automatic && argc >= 9 && StringRef(argv[7]) == "--leaf-abi");
     bool physical = argc >= 8 && StringRef(argv[6]) == "--physical-locals";
-    int firstFlag = leaves || coldNull || shared ? 9 : physical || native ? 8 : automatic ? 7 : 6;
+    int firstFlag = leaves ? 9 : physical || native ? 8 : automatic ? 7 : 6;
+    bool coldNull = finalModule && firstFlag < argc && StringRef(argv[firstFlag]) == "--cold-null-frames";
+    if (coldNull) ++firstFlag;
+    unsigned shared = 0;
+    if (finalModule && firstFlag < argc)
+    {
+        StringRef flag(argv[firstFlag]);
+        if (flag.consume_front("--shared-barriers="))
+        {
+            if (flag.getAsInteger(10, shared) || !shared)
+                fail("expected positive shared barrier threshold");
+            ++firstFlag;
+        }
+    }
     bool joinHomes = finalModule && firstFlag < argc && StringRef(argv[firstFlag]) == "--join-native-homes";
     if (joinHomes) ++firstFlag;
     bool dedup = joinHomes && firstFlag < argc && StringRef(argv[firstFlag]) == "--dedup-native-homes";
     bool reuse = joinHomes && firstFlag < argc && StringRef(argv[firstFlag]) == "--share-native-homes";
     if (dedup || reuse) ++firstFlag;
+    bool shortZero = finalModule && firstFlag < argc && StringRef(argv[firstFlag]) == "--short-frame-zero";
+    if (shortZero) ++firstFlag;
+    StringRef leafList;
+    if (finalModule && firstFlag < argc)
+    {
+        StringRef flag(argv[firstFlag]);
+        if (flag.consume_front("--trim-leaves="))
+        {
+            if (flag.empty()) fail("expected leaf manifest");
+            leafList = flag;
+            ++firstFlag;
+        }
+    }
     auto run = [&](StringRef source, StringRef dest, ArrayRef<StringRef> flags) {
         SmallVector<StringRef, 32> args{clang, "-x", "ir", source, "-o", dest};
         for (int i = firstFlag; i < argc; i++)
@@ -669,7 +688,7 @@ static void compile(int argc, char** argv)
                 fail("LTO must finish before statepoint lowering");
     rewrite(finalModule ? input : StringRef(optimized), rewritten,
             physical ? argv[7] : "", automatic, leaves ? argv[8] : "", direct, native, finalModule, coldNull, shared,
-            joinHomes, dedup, reuse);
+            joinHomes, dedup, reuse, shortZero, leafList);
     // Machine tail duplication can clone a shared resume/rethrow site
     // under the same ID. Preserve the one-to-one mapping verified below.
     run(rewritten, object, {"-Xclang", "-disable-llvm-passes", "-mllvm", "-disable-early-taildup",

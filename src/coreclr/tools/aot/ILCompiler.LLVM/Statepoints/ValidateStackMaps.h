@@ -559,24 +559,26 @@ struct Audit
         if (!pe.sections.count(".llvmpf") && physical.empty())
             return;
         Bytes table = pe.bytes(".llvmpf");
-        if (table.data.size() != physical.size() * 32)
+        bool compact = table.data.size() == 8 + physical.size() * 12;
+        if (!compact && table.data.size() != physical.size() * 32)
             fail("wrong physical frame table size");
         uint64_t base = pe.coff->getImageBase();
         auto* section = pe.coff->getCOFFSection(pe.sections.at(".llvmpf"));
         std::set<uint32_t> pointers;
         std::set<uint64_t> tokens;
-        for (size_t p = 0; p < table.data.size(); p += 32)
+        if (compact) pointers.insert(0);
+        for (size_t p = compact ? 8 : 0; p < table.data.size(); p += compact ? 12 : 32)
         {
-            auto method = physical.find(table.u64(p));
-            uint64_t token = table.u64(p + 8) - base;
-            uint64_t version = table.u64(p + 24) - base;
-            if (method == physical.end() || table.u64(p + 16) != method->second ||
+            auto method = physical.find(compact ? base + table.u32(p) : table.u64(p));
+            uint64_t token = compact ? table.u32(p + 4) : table.u64(p + 8) - base;
+            uint64_t version = (compact ? table.u64(0) : table.u64(p + 24)) - base;
+            if (method == physical.end() || (compact ? table.u32(p + 8) : table.u64(p + 16)) != method->second ||
                 token > UINT32_MAX || !tokens.insert(token).second || version > UINT32_MAX ||
-                pe.rva(static_cast<uint32_t>(version), 1).u8(0) != 1)
+                pe.rva(static_cast<uint32_t>(version), 1).u8(0) != (compact ? 2 : 1))
                 fail("invalid physical frame descriptor");
             unsigned count = method->second;
             auto native = nativeTokens.find(method->first);
-            if (native != nativeTokens.end() && native->second != table.u64(p + 8))
+            if (native != nativeTokens.end() && native->second != base + token)
                 fail("incorrect native boundary token");
             auto info = pe.rva(static_cast<uint32_t>(token), 1 + (count + 8) / 8);
             if ((info.u8(0) & 63) != count + 1)
@@ -584,8 +586,9 @@ struct Audit
             for (unsigned i = 0; i <= count; ++i)
                 if (((info.u8(1 + i / 8) >> (i % 8)) & 1) != (i < count))
                     fail("unexpected physical frame bitmap");
-            for (unsigned offset : {0, 8, 24})
-                pointers.insert(static_cast<uint32_t>(p) + offset);
+            if (!compact)
+                for (unsigned offset : {0, 8, 24})
+                    pointers.insert(static_cast<uint32_t>(p) + offset);
             physical.erase(method);
         }
         for (auto r : pe.coff->base_relocs())

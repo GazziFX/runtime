@@ -1124,7 +1124,7 @@ static Function* createColdNullInit(Module& m, Constant* cookie)
 
 // The calling convention is final. Allocate spill slots and publish the
 // layout only after optimization and selection of the remaining GC homes.
-static Function* nativeFrames(Module& m, PhysicalLocals& locals, bool coldNull, bool joinHomes)
+static Function* nativeFrames(Module& m, PhysicalLocals& locals, bool coldNull, bool joinHomes, bool shortZero)
 {
     auto& ctx = m.getContext();
     Function* init = nullptr;
@@ -1235,7 +1235,19 @@ static Function* nativeFrames(Module& m, PhysicalLocals& locals, bool coldNull, 
                 }
             auto* ret = b.CreateIntrinsic(Intrinsic::addressofreturnaddress, {b.getPtrTy()}, {});
             auto* token = at(bytes - 8);
-            b.CreateStore(b.getInt64(0), token, true);
+            Value* clear = b.getInt64(0);
+            if (shortZero)
+            {
+                if (m.getTargetTriple().getArch() != Triple::x86_64 || !m.getTargetTriple().isOSWindows())
+                    fail("short frame zero requires Windows x64");
+                // A 32-bit XOR clears the full register. Keep the volatile store at its original position.
+                auto* ty = FunctionType::get(b.getInt64Ty(), false);
+                auto* zero = InlineAsm::get(ty, "xorl ${0:k}, ${0:k}", "=r,~{dirflag},~{fpsr},~{flags}", true);
+                auto* xorReg = b.CreateCall(ty, zero, {});
+                xorReg->addFnAttr(Attribute::get(ctx, "gc-leaf-function"));
+                clear = xorReg;
+            }
+            b.CreateStore(clear, token, true);
             b.CreateStore(token, at(bytes), true);
             b.CreateStore(ret, at(bytes + 8), true);
             b.CreateStore(cookie, at(bytes + 16), true);
@@ -1243,6 +1255,65 @@ static Function* nativeFrames(Module& m, PhysicalLocals& locals, bool coldNull, 
         }
     }
     return init;
+}
+
+// Each manifest line contains a group and a symbol separated by a tab.
+// Keep the first matching signature in each group as a control. Remove only
+// unused frame allocations in proven identity leaves, retaining every entry.
+static void trimLeafFrames(Module& m, StringRef file)
+{
+    auto buffer = check(errorOrToExpected(MemoryBuffer::getFile(file)));
+    StringRef lines = buffer->getBuffer();
+    std::map<std::string, SmallVector<Function*, 2>> leaders;
+    unsigned edits = 0;
+    while (!lines.empty())
+    {
+        auto [line, rest] = lines.split('\n');
+        lines = rest;
+        auto [group, name] = line.trim().split('\t');
+        if (group.empty() || name.empty()) fail("expected group and symbol in leaf manifest");
+        auto* f = m.getFunction(name);
+        if (!f || f->isDeclaration() || f->size() != 1 || !f->hasExternalLinkage() ||
+            f->hasPersonalityFn() || f->isVarArg() || f->getCallingConv() != CallingConv::C ||
+            !f->hasFnAttribute("dotnet.inline-leaf") || !f->hasFnAttribute("dotnet.win64-v4") ||
+            f->getFnAttribute("dotnet.native-size").getValueAsString() != "0" ||
+            f->getFnAttribute("dotnet.native-spills").getValueAsString() != "0" ||
+            f->hasFnAttribute("dotnet.physical-locals") || f->hasFnAttribute("dotnet.reverse-entry") ||
+            f->hasFnAttribute("dotnet.parent-context") || f->hasFnAttribute("dotnet.native-filter"))
+            continue;
+        auto& block = f->getEntryBlock();
+        auto* slot = dyn_cast<AllocaInst>(&block.front());
+        auto* ret = dyn_cast<ReturnInst>(block.getTerminator());
+        auto* arg = ret ? dyn_cast_or_null<Argument>(ret->getReturnValue()) : nullptr;
+        if (block.size() != 2 || !slot || !slot->use_empty() || slot->getName() != "native.locals" ||
+            !arg || !arg->getType()->isPointerTy() || block.hasAddressTaken())
+            continue;
+        auto& variants = leaders[group.str()];
+        Function* dst = nullptr;
+        for (auto* candidate : variants)
+        {
+            auto* prior = cast<ReturnInst>(candidate->getEntryBlock().getTerminator());
+            if (candidate == f) fail("duplicate leaf in manifest");
+            if (f->getFunctionType() == candidate->getFunctionType() &&
+                f->getAttributes() == candidate->getAttributes() &&
+                f->hasGC() == candidate->hasGC() && (!f->hasGC() || f->getGC() == candidate->getGC()) &&
+                cast<Argument>(prior->getReturnValue())->getArgNo() == arg->getArgNo())
+            {
+                dst = candidate;
+                break;
+            }
+        }
+        if (!dst)
+        {
+            variants.push_back(f);
+            continue;
+        }
+        slot->eraseFromParent();
+        errs() << "LEAF\t" << name << "\t" << dst->getName() << "\n";
+        ++edits;
+    }
+    if (verifyModule(m, &errs())) fail("invalid trimmed leaf module");
+    errs() << "edited-leaves=" << edits << "\n";
 }
 
 // Let frame lowering resolve the address of the fixed local allocation.

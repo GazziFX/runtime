@@ -3,7 +3,11 @@
 
 // The link guard prevents physical-local code from being run with an old
 // runtime that would silently ignore the address in a compatibility frame.
+#ifdef LLVM_COMPACT_LOCALS
+extern "C" { uint8_t RhpLlvmPhysicalLocalsV2 = 2; }
+#else
 extern "C" { uint8_t RhpLlvmPhysicalLocalsV1 = 1; }
+#endif
 extern "C" IMAGE_DOS_HEADER __ImageBase;
 
 namespace
@@ -47,16 +51,38 @@ namespace
 
     struct LocalRootTable
     {
+#ifdef LLVM_COMPACT_LOCALS
+        struct Rva
+        {
+            uint32_t offset;
+            operator uintptr_t() const { return uintptr_t(&__ImageBase) + offset; }
+        };
+        struct Entry
+        {
+            Rva method, token;
+            uint32_t count;
+        };
+        static_assert(sizeof(Entry) == 12);
+#else
         struct Entry
         {
             uintptr_t method, token, count;
             const uint8_t* version;
         };
+#endif
         MapBytes table;
 
         LocalRootTable()
         {
             table.Find(".llvmpf");
+#ifdef LLVM_COMPACT_LOCALS
+            if (!table.Contains(0, sizeof(uintptr_t)) ||
+                table.Read<uintptr_t>(0) != uintptr_t(&RhpLlvmPhysicalLocalsV2) ||
+                RhpLlvmPhysicalLocalsV2 != 2)
+                RhFailFast();
+            table.data += sizeof(uintptr_t);
+            table.size -= sizeof(uintptr_t);
+#endif
             if (table.size % sizeof(Entry))
                 RhFailFast();
         }
@@ -68,7 +94,16 @@ namespace
             {
                 if ((byMethod ? p[i].method : p[i].token) == value)
                 {
+#ifdef LLVM_COMPACT_LOCALS
+                    auto* base = reinterpret_cast<const uint8_t*>(&__ImageBase);
+                    auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + __ImageBase.e_lfanew);
+                    size_t limit = nt->OptionalHeader.SizeOfImage;
+                    if (p[i].count > 32 || !p[i].method.offset || p[i].method.offset >= limit ||
+                        !p[i].token.offset || p[i].token.offset >= limit ||
+                        1 + (p[i].count + 8) / 8 > limit - p[i].token.offset)
+#else
                     if (p[i].version != &RhpLlvmPhysicalLocalsV1 || p[i].count > 32)
+#endif
                         RhFailFast();
                     return p + i;
                 }
