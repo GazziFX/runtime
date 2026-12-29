@@ -7,9 +7,10 @@
 
 struct TypedHomes
 {
-    bool share;
+    bool dedup, share;
     unsigned clears = 0;
     unsigned methods = 0, words = 0, pairs = 0, complete = 0;
+    unsigned sharedMethods = 0, sharedWords = 0, sharedPairs = 0;
 
     uint64_t duplicates(Function& f, ArrayType* array, MemSetInst* zero, unsigned n, uint64_t possible,
                         unsigned& sites, DenseMap<Instruction*, unsigned>& accesses)
@@ -74,9 +75,12 @@ struct TypedHomes
         auto& ctx = f.getContext();
         const auto& dl = m.getDataLayout();
         auto bit = [](unsigned i) { return uint64_t(1) << i; };
-        uint64_t possible = 0;
+        uint64_t possible = 0, objects = 0;
         for (unsigned j = 0; j < n; ++j)
+        {
+            if (kinds[j] == 'o') objects |= bit(j);
             if (share || kinds[j] == 'o') possible |= bit(j);
+        }
         if (!possible) return;
 
         DenseMap<Instruction*, unsigned> accesses;
@@ -124,22 +128,26 @@ struct TypedHomes
         }
         if (!zero || !possible) return;
 
-        unsigned sites = 0;
+        // Keep the original numbering until the one descriptor rewrite.
+        // Dedup can eliminate object copies only. Recompute liveness with
+        // those stores excluded, including from the possible leader set.
+        unsigned sites = 0, reuseSites = 0;
+        uint64_t removed = dedup && (possible & objects)
+            ? duplicates(f, array, zero, n, possible & objects, sites, accesses) : 0;
+        // Both reductions share the ILC bitmap length constraint. Never
+        // truncate a sharing group after computing which clears to skip.
+        while (llvm::popcount(removed) > n % 8) removed &= removed - 1;
+        unsigned afterDedup = n - llvm::popcount(removed);
         HomeLiveness plan;
-        uint64_t mask = share ? plan.assign(f, kinds, possible, sites, accesses)
-                              : duplicates(f, array, zero, n, possible, sites, accesses);
+        uint64_t reused = share ? plan.assign(f, kinds, possible & ~removed, afterDedup % 8,
+                                             reuseSites, accesses) : 0;
+        uint64_t mask = removed | reused;
         if (!mask) return;
-        // ILC owns the unwind record. Keep bitmap length, flags, function
-        // pointer, offsets and all following stack-trace data unchanged.
         unsigned kept = n - llvm::popcount(mask);
-        while (kept / 8 != n / 8)
-        {
-            mask &= mask - 1;
-            ++kept;
-        }
-        if (!mask) return;
+        if ((removed & reused) || kept/8 != n/8 || (removed && reused && sites != reuseSites))
+            fail("inconsistent home reduction in " + f.getName());
         auto index = [&](unsigned j) {
-            if (share && j < n) j = plan.leader[j];
+            if (j < n && (reused & bit(j))) j = plan.leader[j];
             return j - llvm::popcount(mask & (bit(j)-1));
         };
         std::string layout;
@@ -157,7 +165,7 @@ struct TypedHomes
         storage->takeName(block);
         for (auto [inst, j] : accesses)
         {
-            if (share ? plan.ignored.contains(inst) : (mask & bit(j)) != 0) inst->eraseFromParent();
+            if ((removed & bit(j)) || plan.ignored.contains(inst)) inst->eraseFromParent();
             else if (index(j) != j)
             {
                 if (auto* st = dyn_cast<StoreInst>(inst)) st->setAlignment(Align(8));
@@ -166,7 +174,7 @@ struct TypedHomes
         }
         for (auto [gep, j] : addresses)
         {
-            if (share || j >= n || !(mask & bit(j)))
+            if (j >= n || !(removed & bit(j)))
             {
                 IRBuilder<> ir(gep);
                 gep->replaceAllUsesWith(ir.CreateConstGEP1_64(ir.getInt8Ty(), storage, index(j)*8));
@@ -198,19 +206,26 @@ struct TypedHomes
         f.addFnAttr("dotnet.gc-prefix", std::to_string(kept));
         f.addFnAttr("dotnet.native-size", std::to_string((kept+1)*8));
         f.addFnAttr("dotnet.native-roots", layout);
-        f.addFnAttr(share ? "dotnet.shared-from" : "dotnet.dedup-from", std::to_string(n));
-        ++methods;
-        words += n - kept;
-        pairs += sites * (n - kept);
-        if (share)
+        // CompactTokens must see just one request from original to final.
+        f.addFnAttr(reused ? "dotnet.shared-from" : "dotnet.dedup-from", std::to_string(n));
+        if (removed)
         {
+            ++methods;
+            words += n - afterDedup;
+            pairs += sites * (n - afterDedup);
+            errs() << "dedup " << n << " " << afterDedup << " " << sites << " " << removed << " " << f.getName() << "\n";
+        }
+        if (reused)
+        {
+            ++sharedMethods;
+            sharedWords += afterDedup - kept;
+            sharedPairs += reuseSites * (afterDedup - kept);
             clears += plan.ignored.size();
-            errs() << "reuse " << n << " " << kept << " " << sites << " " << mask << " " << plan.ignored.size();
-            for (unsigned i = 0; i < n; ++i) errs() << (i ? "," : " ") << index(i);
+            errs() << "reuse " << n << " " << kept << " " << reuseSites << " " << reused << " " << plan.ignored.size();
+            for (unsigned i = 0; i < n; ++i)
+                errs() << (i ? "," : " ") << ((removed & bit(i)) ? -1 : int(index(i)));
             errs() << " " << f.getName() << "\n";
         }
-        else
-            errs() << "dedup " << n << " " << kept << " " << sites << " " << mask << " " << f.getName() << "\n";
     }
 
     void run(Module& m, PhysicalLocals& locals)
@@ -219,9 +234,9 @@ struct TypedHomes
             if (desc.getSection() == ".llvmpf" && desc.hasInitializer())
                 reduce(locals, *cast<Function>(desc.getInitializer()->getOperand(0)), desc);
         if (share)
-            errs() << "reuse-methods=" << methods << " reuse-words=" << words
-                   << " reuse-pairs=" << pairs << " reuse-clears=" << clears << "\n";
-        else
+            errs() << "reuse-methods=" << sharedMethods << " reuse-words=" << sharedWords
+                   << " reuse-pairs=" << sharedPairs << " reuse-clears=" << clears << "\n";
+        if (dedup)
             errs() << "dedup-methods=" << methods << " dedup-words=" << words
                    << " dedup-pairs=" << pairs << " dedup-whole=" << complete << "\n";
     }

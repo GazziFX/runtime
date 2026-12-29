@@ -75,7 +75,7 @@ static StringRef shadowReason(Function& f, const PhysicalLocals& locals, bool pr
         {
             if (cb->isMustTailCall())
                 return "musttail";
-            if (cb->isInlineAsm())
+            if (cb->isInlineAsm() && !PhysicalLocals::isKeepAlive(*cb))
                 return "asm";
         }
     }
@@ -176,7 +176,8 @@ static void normalizeStaticStress(Function& f)
     }
 }
 
-static void lowerNativeAbi(StringRef input, StringRef output, unsigned copies = 0, unsigned bulk = 0)
+static void lowerNativeAbi(StringRef input, StringRef output, unsigned copies = 0, unsigned bulk = 0,
+                           bool transitive = false)
 {
     LLVMContext ctx;
     auto buffer = check(errorOrToExpected(MemoryBuffer::getFile(input)));
@@ -189,7 +190,7 @@ static void lowerNativeAbi(StringRef input, StringRef output, unsigned copies = 
         if (copies) compactNativeCopies(*module, copies);
         if (bulk) BulkBarriers::run(*module, bulk);
     }
-    else nativeAbi(*module);
+    else nativeAbi(*module, transitive);
     if (verifyModule(*module, &errs()))
         fail("invalid early native ABI");
     std::error_code ec;
@@ -201,7 +202,8 @@ static void lowerNativeAbi(StringRef input, StringRef output, unsigned copies = 
 static void rewrite(StringRef input, StringRef output, StringRef manifest = {}, bool automatic = false,
                     StringRef leafModules = {}, bool direct = false, bool native = false, bool finalModule = false,
                     bool coldNull = false, unsigned shared = 0, bool joinHomes = false, bool dedup = false,
-                    bool reuse = false, bool shortZero = false, StringRef leafList = {})
+                    bool reuse = false, bool shortZero = false, StringRef leafList = {},
+                    bool entryToken = false, bool noGC = false)
 {
     LLVMContext ctx;
     auto buffer = check(errorOrToExpected(MemoryBuffer::getFile(input)));
@@ -316,7 +318,7 @@ static void rewrite(StringRef input, StringRef output, StringRef manifest = {}, 
     {
         functions.clear();
         if (native)
-            coldInit = nativeFrames(m, locals, coldNull, joinHomes, shortZero);
+            coldInit = nativeFrames(m, locals, coldNull, joinHomes, shortZero, entryToken, noGC);
         else
             lowerDirectAbi(m, locals);
     }
@@ -352,7 +354,7 @@ static void rewrite(StringRef input, StringRef output, StringRef manifest = {}, 
         trimAdapterRoots(m);
     if (tracePass) errs() << "Describing physical locals\n";
     if (dedup || reuse)
-        TypedHomes{reuse}.run(m, locals);
+        TypedHomes{dedup, reuse}.run(m, locals);
     locals.describe();
     if (native) restoreNativeAllocations(m);
     if (verifyModule(m, &errs()))
@@ -647,10 +649,15 @@ static void compile(int argc, char** argv)
     bool joinHomes = finalModule && firstFlag < argc && StringRef(argv[firstFlag]) == "--join-native-homes";
     if (joinHomes) ++firstFlag;
     bool dedup = joinHomes && firstFlag < argc && StringRef(argv[firstFlag]) == "--dedup-native-homes";
+    if (dedup) ++firstFlag;
     bool reuse = joinHomes && firstFlag < argc && StringRef(argv[firstFlag]) == "--share-native-homes";
-    if (dedup || reuse) ++firstFlag;
+    if (reuse) ++firstFlag;
     bool shortZero = finalModule && firstFlag < argc && StringRef(argv[firstFlag]) == "--short-frame-zero";
     if (shortZero) ++firstFlag;
+    bool entryToken = finalModule && firstFlag < argc && StringRef(argv[firstFlag]) == "--entry-frame-token";
+    if (entryToken) ++firstFlag;
+    bool noGC = finalModule && firstFlag < argc && StringRef(argv[firstFlag]) == "--nogc-reloads";
+    if (noGC) ++firstFlag;
     StringRef leafList;
     if (finalModule && firstFlag < argc)
     {
@@ -688,7 +695,7 @@ static void compile(int argc, char** argv)
                 fail("LTO must finish before statepoint lowering");
     rewrite(finalModule ? input : StringRef(optimized), rewritten,
             physical ? argv[7] : "", automatic, leaves ? argv[8] : "", direct, native, finalModule, coldNull, shared,
-            joinHomes, dedup, reuse, shortZero, leafList);
+            joinHomes, dedup, reuse, shortZero, leafList, entryToken, noGC);
     // Machine tail duplication can clone a shared resume/rethrow site
     // under the same ID. Preserve the one-to-one mapping verified below.
     run(rewritten, object, {"-Xclang", "-disable-llvm-passes", "-mllvm", "-disable-early-taildup",
@@ -791,9 +798,10 @@ int main(int argc, char** argv)
         fixObject(argv[2], argv[3]);
         return 0;
     }
-    if (argc == 5 && StringRef(argv[2]) == "-o" && StringRef(argv[4]) == "--native-abi-only")
+    if ((argc == 5 || (argc == 6 && StringRef(argv[5]) == "--transitive-leaves")) &&
+        StringRef(argv[2]) == "-o" && StringRef(argv[4]) == "--native-abi-only")
     {
-        lowerNativeAbi(argv[1], argv[3]);
+        lowerNativeAbi(argv[1], argv[3], 0, 0, argc == 6);
         return 0;
     }
     if (argc == 5 && StringRef(argv[2]) == "-o" && StringRef(argv[4]) == "--auto-frames")

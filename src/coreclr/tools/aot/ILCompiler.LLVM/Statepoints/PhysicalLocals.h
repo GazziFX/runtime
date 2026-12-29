@@ -526,6 +526,18 @@ struct PhysicalLocals
                n == "RhAllocateNewArray";
     }
 
+    // The JIT's last-use marker has no instructions, no memory access
+    // and no safepoint. Other inline assembly still requires fallback.
+    static bool isKeepAlive(const CallBase& call)
+    {
+        auto* marker = dyn_cast<InlineAsm>(call.getCalledOperand());
+        return marker && marker->hasSideEffects() && marker->getAsmString().empty() &&
+               marker->getConstraintString() == "r" && isa<CallInst>(call) && !call.hasOperandBundles() &&
+               call.getType()->isVoidTy() && call.doesNotThrow() && call.hasFnAttr("gc-leaf-function") &&
+               call.arg_size() == 1 && call.getArgOperand(0)->getType()->isPointerTy() &&
+               call.getArgOperand(0)->getType()->getPointerAddressSpace() == 1;
+    }
+
     static void mapPinnedCalls(Function& f, bool native)
     {
         if ((!native && !frameBase(f)) || (native && !f.hasFnAttribute("dotnet.win64-v4")) ||
@@ -539,7 +551,7 @@ struct PhysicalLocals
                     return;
             if (auto* call = dyn_cast<CallBase>(&i))
             {
-                if (call->isMustTailCall() || call->isInlineAsm() || isa<CallBrInst>(i))
+                if (call->isMustTailCall() || (call->isInlineAsm() && !isKeepAlive(*call)) || isa<CallBrInst>(i))
                     return;
                 if (auto* callee = call->getCalledFunction())
                 {

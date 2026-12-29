@@ -160,4 +160,74 @@ namespace LlvmGcInfo
         }
         return false;
     }
+
+    // Per-walk sparse index into immutable LGC1 tables. Arbitrary link
+    // order, overlaps, truncated sections and excess tables retain the
+    // original first-match semantics. No global cache or lazy allocation.
+    struct ModuleIndex
+    {
+        static constexpr unsigned Stride = 4;
+        static constexpr unsigned Capacity = 16;
+        struct Entry { uint32_t start, offset; };
+        Entry entries[Capacity];
+        unsigned count;
+        uint32_t cursor, end;
+        const uint8_t* data;
+        size_t size;
+
+        void Init(const uint8_t* src, size_t length)
+        {
+            data = src;
+            size = length;
+            count = size < 256 * 1024 || size > UINT32_MAX ? UINT32_MAX : 0;
+            cursor = end = 0;
+        }
+
+        bool Find(uint32_t pc, Record& out)
+        {
+            if (count == UINT32_MAX) return LlvmGcInfo::Lookup(data, size, pc, out);
+            if (pc < end)
+            {
+                unsigned blocks = (count + Stride - 1) / Stride;
+                unsigned lo = 0, hi = blocks;
+                while (lo < hi)
+                {
+                    unsigned mid = lo + (hi - lo) / 2;
+                    if (entries[mid].start <= pc) lo = mid + 1;
+                    else hi = mid;
+                }
+                if (lo)
+                {
+                    size_t pos = entries[lo - 1].offset;
+                    size_t limit = lo == blocks ? cursor : entries[lo].offset;
+                    while (pos < limit)
+                    {
+                        Table table;
+                        if (!table.Open(data + pos, limit - pos)) return false;
+                        if (pc - table.textRva < table.textSize) return table.Lookup(pc, out);
+                        pos += table.size;
+                    }
+                }
+            }
+            // Index only the prefix actually traversed. On a range gap
+            // the unexamined suffix might still be out of order. Never
+            // search it after a matching range with a missing exact PC.
+            while (cursor < size)
+            {
+                Table table;
+                if (count == Capacity * Stride || !table.Open(data + cursor, size - cursor) ||
+                    table.textRva < end)
+                {
+                    count = UINT32_MAX;
+                    return LlvmGcInfo::Lookup(data, size, pc, out);
+                }
+                if (count % Stride == 0) entries[count / Stride] = {table.textRva, cursor};
+                ++count;
+                end = table.textRva + table.textSize;
+                cursor += table.size;
+                if (pc - table.textRva < table.textSize) return table.Lookup(pc, out);
+            }
+            return false;
+        }
+    };
 }

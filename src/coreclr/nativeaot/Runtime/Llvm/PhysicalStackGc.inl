@@ -27,6 +27,7 @@ namespace
     {
         MapBytes maps, approved;
         bool indexed = false;
+        LlvmGcInfo::ModuleIndex modules;
 
         bool IsApproved(uintptr_t method) const
         {
@@ -50,13 +51,13 @@ namespace
         // Consecutive v3 tables emitted by ilc-statepoints, in link order.
         // Frame sizes exclude the saved RIP. Only direct RSP spills are
         // supported. Stop at a gap to avoid guessing the caller PC.
-        bool Lookup(uintptr_t pc, Site& site) const
+        bool Lookup(uintptr_t pc, Site& site)
         {
             if (indexed)
             {
                 uintptr_t base = reinterpret_cast<uintptr_t>(&__ImageBase);
                 if (pc - base > UINT32_MAX ||
-                    !LlvmGcInfo::Lookup(maps.data, maps.size, static_cast<uint32_t>(pc - base), site.record))
+                    !modules.Find(static_cast<uint32_t>(pc - base), site.record))
                     return false;
                 site.method = base + site.record.method;
                 site.frameSize = site.record.frameSize;
@@ -399,7 +400,7 @@ namespace
 
         unsigned explicitPins = 0, reentries = 0, typedSlots = 0, refusal = 0;
         bool precise = false;
-        NOINLINE bool WalkNative(const NativeIndex& index, const PhysicalMaps& tables, uintptr_t* ret,
+        NOINLINE bool WalkNative(const NativeIndex& index, PhysicalMaps& tables, uintptr_t* ret,
                                  uintptr_t high, uintptr_t transitionPC)
         {
             auto* outer = suspended ? &target->GetLlvmAnchor() : nullptr;
@@ -679,6 +680,8 @@ namespace
             tables.indexed = tables.maps.data != nullptr;
             if (!tables.indexed)
                 tables.maps.Find(".llvm_st");
+            else
+                tables.modules.Init(tables.maps.data, tables.maps.size);
             // Legacy allowlists were audited only for explicit GC_Collect.
             if (!suspended)
                 tables.approved.Find(".llvmmv");

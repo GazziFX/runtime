@@ -8,12 +8,23 @@ struct NativeCallLiveness
     DenseMap<Instruction*, unsigned> before;
     DenseMap<BasicBlock*, unsigned> totals;
 
-    static bool stops(Instruction& i)
+    bool verify;
+    const SmallPtrSetImpl<Function*>* safe;
+
+    bool stops(Instruction& i) const
     {
-        return isa<GCStatepointInst>(i) || (isa<CallBase>(i) && !isa<IntrinsicInst>(i));
+        if (isa<GCStatepointInst>(i)) return true;
+        auto* call = dyn_cast<CallBase>(&i);
+        if (!call || isa<IntrinsicInst>(i)) return false;
+        if ((verify || safe) && call->hasFnAttr("gc-leaf-function")) return false;
+        if (safe && isa<CallInst>(call) && !call->hasOperandBundles() && !call->isMustTailCall())
+            if (auto* target = call->getCalledFunction(); target && safe->contains(target))
+                return false;
+        return true;
     }
 
-    explicit NativeCallLiveness(Function& f, bool verify = false)
+    explicit NativeCallLiveness(Function& f, bool verify = false, const SmallPtrSetImpl<Function*>* safe = nullptr)
+        : verify(verify), safe(safe)
     {
         for (auto& bb : f)
         {
@@ -21,8 +32,7 @@ struct NativeCallLiveness
             for (auto& i : bb)
             {
                 before[&i] = epoch;
-                if (stops(i) && (!verify || isa<GCStatepointInst>(i) ||
-                                 !cast<CallBase>(i).hasFnAttr("gc-leaf-function")))
+                if (stops(i))
                     ++epoch;
             }
             totals[&bb] = epoch;
@@ -74,8 +84,33 @@ static void processIntegerAddresses(Function& f, bool verifyOnly)
 {
     if (llvm::none_of(instructions(f), [](Instruction& i) { return isa<IntToPtrInst>(i); }))
         return;
-    using Recipe = SmallVector<Instruction*, 4>;
+    // Each step names the operand that carries the managed address.
+    // InstCombine may commute add %address, %offset to add %offset, %address.
+    // Accept an integer parameter as a scalar offset in addition to the
+    // existing constants. Do not guess which of two derived values is a base.
+    struct Step { Instruction* op; unsigned base; };
+    using Recipe = SmallVector<Step, 4>;
     SmallVector<std::pair<Use*, Recipe>, 8> candidates;
+    SmallVector<Use*, 4> unsupported;
+    // Keep the original SSA offset, including widened indices computed
+    // from scalar fields (e.g. MethodTable). Do not reload those fields
+    // after a collection or accept another pointer disguised as an offset.
+    auto displacement = [](Value* v) {
+        SmallVector<Value*, 8> pending{v};
+        SmallPtrSet<Value*, 16> seen;
+        while (!pending.empty())
+        {
+            Value* current = pending.pop_back_val();
+            if (!current->getType()->isIntegerTy()) return false;
+            if (isa<ConstantInt, Argument>(current) || !seen.insert(current).second) continue;
+            if (isa<LoadInst>(current) && current->getType()->getIntegerBitWidth() < 64) continue;
+            if (!isa<SExtInst, ZExtInst, BinaryOperator, SelectInst>(current)) return false;
+            for (auto& input : cast<Instruction>(current)->operands())
+                if (!isa<SelectInst>(current) || input.getOperandNo() != 0)
+                    pending.push_back(input.get());
+        }
+        return true;
+    };
     for (auto& i : instructions(f))
     {
         if (!isa<LoadInst, StoreInst, AtomicCmpXchgInst, AtomicRMWInst, MemIntrinsic>(i))
@@ -88,66 +123,116 @@ static void processIntegerAddresses(Function& f, bool verifyOnly)
             Recipe steps;
             while (auto* gep = dyn_cast<GetElementPtrInst>(value))
             {
-                steps.push_back(gep);
+                steps.push_back({gep, 0});
                 value = gep->getPointerOperand();
             }
             auto* raw = dyn_cast<IntToPtrInst>(value);
             if (!raw || !raw->getSrcTy()->isIntegerTy(64))
                 return;
-            steps.push_back(raw);
+            steps.push_back({raw, 0});
             value = raw->getOperand(0);
             while (auto* op = dyn_cast<BinaryOperator>(value))
             {
-                if ((op->getOpcode() != Instruction::Add && op->getOpcode() != Instruction::Sub) ||
-                    !isa<ConstantInt>(op->getOperand(1)))
+                unsigned input = 0;
+                if (op->getOpcode() != Instruction::Add && op->getOpcode() != Instruction::Sub)
+                {
+                    unsupported.push_back(&address);
                     return;
-                steps.push_back(op);
-                value = op->getOperand(0);
+                }
+                if (!displacement(op->getOperand(1)))
+                {
+                    if (op->getOpcode() != Instruction::Add || !displacement(op->getOperand(0)))
+                    {
+                        unsupported.push_back(&address);
+                        return;
+                    }
+                    input = 1;
+                }
+                steps.push_back({op, input});
+                value = op->getOperand(input);
             }
             auto* base = dyn_cast<PtrToIntInst>(value);
             if (!base || base->getSrcTy()->getPointerAddressSpace() != 1)
+            {
+                if (isa<PHINode, SelectInst, FreezeInst, CastInst>(value))
+                    unsupported.push_back(&address);
                 return;
-            steps.push_back(base);
+            }
+            steps.push_back({base, 0});
             candidates.emplace_back(&address, std::move(steps));
         };
         inspect(i.getOperandUse(isa<StoreInst>(i) ? 1 : 0));
         if (isa<MemTransferInst>(i))
             inspect(i.getOperandUse(1));
     }
-    if (candidates.empty()) return;
+    if (candidates.empty() && unsupported.empty()) return;
     NativeCallLiveness calls(f, true);
+    // The GC map cannot detect a missing root. For unsupported arithmetic
+    // trace the data edges back to a managed ptrtoint, tracking whether any
+    // edge crossed a collection. Numeric observations alone are not uses
+    // as a memory address. Do not follow load addresses or select conditions.
+    for (Use* use : unsupported)
+    {
+        SmallVector<std::pair<Use*, bool>, 8> pending{{use, false}};
+        SmallPtrSet<Instruction*, 16> seen[2];
+        while (!pending.empty())
+        {
+            auto [edge, past] = pending.pop_back_val();
+            auto* op = dyn_cast<Instruction>(edge->get());
+            if (!op) continue;
+            bool crosses = past || calls.crossing(*op, f, edge);
+            if (!seen[crosses].insert(op).second) continue;
+            if (auto* ptr = dyn_cast<PtrToIntInst>(op))
+            {
+                if (crosses && ptr->getSrcTy()->getPointerAddressSpace() == 1)
+                    fail("ambiguous integer managed address crosses a GC call in " + f.getName());
+                continue;
+            }
+            if (isa<GetElementPtrInst>(op))
+                pending.emplace_back(&op->getOperandUse(0), crosses);
+            else if (isa<BinaryOperator, CastInst, PHINode, SelectInst, FreezeInst>(op))
+                for (auto& input : op->operands())
+                    if (!isa<SelectInst>(op) || input.getOperandNo() != 0)
+                        pending.emplace_back(&input, crosses);
+        }
+    }
     SmallVector<WeakTrackingVH, 8> unused;
     for (auto& [use, steps] : candidates)
     {
         Use* edge = use;
         bool crosses = false;
-        for (auto* step : steps)
+        for (auto [step, input] : steps)
         {
             if (calls.crossing(*step, f, edge))
             {
                 crosses = true;
                 break;
             }
-            edge = &step->getOperandUse(0);
+            edge = &step->getOperandUse(input);
         }
         if (!crosses) continue;
         if (verifyOnly)
         {
             errs() << "unrelocated integer address in " << f.getName()
-                   << "\n  definition: " << *steps.back() << "\n  use: " << *use->getUser() << "\n";
+                   << "\n  definition: " << *steps.back().op << "\n  use: " << *use->getUser() << "\n";
             fail("raw managed address crosses a GC call");
         }
-        Value* current = steps.back()->getOperand(0);
-        for (auto* step : llvm::reverse(steps))
+        Value* current = steps.back().op->getOperand(0);
+        for (auto [step, input] : llvm::reverse(steps))
         {
             auto* copy = step->clone();
-            copy->setOperand(0, current);
+            copy->setOperand(input, current);
+            if (auto* op = dyn_cast<BinaryOperator>(copy))
+            {
+                op->setHasNoUnsignedWrap(false);
+                op->setHasNoSignedWrap(false);
+            }
             copy->insertBefore(cast<Instruction>(use->getUser())->getIterator());
             current = copy;
         }
         use->set(current);
-        if (steps.front()->use_empty())
-            unused.emplace_back(steps.front());
+        if (steps.front().op->use_empty())
+            unused.emplace_back(steps.front().op);
     }
     if (!unused.empty()) RecursivelyDeleteTriviallyDeadInstructions(unused);
 }
@@ -456,15 +541,14 @@ static void shareNativeSlots(Function& f, SmallVectorImpl<AllocaInst*>& slots)
 // LSSA can leave a copy of a reference in a nonvolatile register. For
 // functions outside RS4GC give long-lived AS1 values an addressable home
 // and reload on use. A use on a phi edge belongs to its predecessor.
-static SmallVector<AllocaInst*, 16> reloadNativeValues(Function& f)
+static SmallVector<AllocaInst*, 16> reloadNativeValues(Function& f, const SmallPtrSetImpl<Function*>* safe)
 {
     SmallVector<AllocaInst*, 16> slots;
     if (f.hasGC() || f.hasFnAttribute("dotnet.native-filter"))
         return slots;
     auto* entry = &*f.getEntryBlock().getFirstInsertionPt();
     SmallVector<Value*, 16> live;
-    NativeCallLiveness calls(f);
-    auto stops = NativeCallLiveness::stops;
+    NativeCallLiveness calls(f, false, safe);
     auto consider = [&](Value& value)
     {
         if (value.getType()->isPointerTy() && value.getType()->getPointerAddressSpace() == 1 &&
@@ -504,7 +588,7 @@ static SmallVector<AllocaInst*, 16> reloadNativeValues(Function& f)
         DenseMap<Value*, Value*> current;
         for (auto& i : make_early_inc_range(bb))
         {
-            if (stops(i))
+            if (calls.stops(i))
                 current.clear();
             else if (auto* s = dyn_cast<StoreInst>(&i))
             {
@@ -562,7 +646,7 @@ static SmallVector<AllocaInst*, 16> reloadNativeValues(Function& f)
             }
             for (auto& i : make_early_inc_range(*bb))
             {
-                if (stops(i))
+                if (calls.stops(i))
                     values.clear();
                 else if (auto* st = dyn_cast<StoreInst>(&i))
                 {
@@ -791,9 +875,10 @@ static void expandNativeBarriers(Module& m, unsigned threshold)
 // A frameless leaf cannot contribute a second frame marker or an unwind
 // token to its caller. Check after managed-edge lowering, when the body
 // and the final signature are both available. Keep all user NoInline flags.
-static bool canInlineNativeLeaf(Function& f)
+static bool nativeChainCandidate(Function& f, bool forInlining, SmallVectorImpl<Function*>& deps)
 {
-    if (f.isVarArg() || f.hasPersonalityFn() || f.hasFnAttribute(Attribute::NoInline) ||
+    if (f.isDeclaration() || !f.hasFnAttribute("dotnet.win64-v4") || f.isVarArg() || f.hasPersonalityFn() ||
+        (forInlining && f.hasFnAttribute(Attribute::NoInline)) ||
         f.hasFnAttribute(Attribute::OptimizeNone) || f.hasFnAttribute("dotnet.reverse-entry") ||
         f.hasFnAttribute("dotnet.native-filter") || f.hasFnAttribute("dotnet.parent-context") ||
         f.getFnAttribute("dotnet.native-size").getValueAsString() != "0")
@@ -803,19 +888,73 @@ static bool canInlineNativeLeaf(Function& f)
         if (bb.isEHPad() || bb.hasAddressTaken()) return false;
         for (auto& i : bb)
         {
+            if (auto* call = dyn_cast<CallInst>(&i))
+            {
+                auto* target = call->getCalledFunction();
+                if (!target || target->isDeclaration() || target->isInterposable() ||
+                    target->getCallingConv() != call->getCallingConv() || call->hasOperandBundles() ||
+                    call->isMustTailCall() || (forInlining && call->hasFnAttr(Attribute::NoInline)))
+                    return false;
+                deps.push_back(target);
+                continue;
+            }
             if (isa<CallBase, AllocaInst, IndirectBrInst, ResumeInst, AddrSpaceCastInst,
                     IntToPtrInst, PtrToIntInst>(i))
+                return false;
+            // Explicit spill forwarding uses a stricter proof. No memory
+            // accesses, traps, branches, polls, or implicit transitions.
+            if (!forInlining && !isa<ReturnInst, GetElementPtrInst, ICmpInst, SelectInst,
+                                     TruncInst, ZExtInst, SExtInst, BitCastInst, FreezeInst>(i) &&
+                (!isa<BinaryOperator>(i) || !i.getType()->isIntegerTy() ||
+                 i.getOpcode() == Instruction::SDiv || i.getOpcode() == Instruction::UDiv ||
+                 i.getOpcode() == Instruction::SRem || i.getOpcode() == Instruction::URem))
                 return false;
         }
     }
     return true;
 }
 
+// Resolve after all symbol replacements. A dependency on a rejected
+// definition or a cycle keeps the entire upstream chain unproven.
+static void proveNativeChains(Module& m, SmallPtrSetImpl<Function*>& safe, bool forInlining, bool transitive)
+{
+    DenseMap<Function*, unsigned> pending;
+    DenseMap<Function*, SmallVector<Function*, 2>> callers;
+    SmallVector<Function*, 64> ready;
+    SmallVector<Function*, 4> deps;
+    for (auto& f : m)
+    {
+        if (forInlining && !f.hasFnAttribute("dotnet.inline-candidate")) continue;
+        if (!forInlining && f.isInterposable()) continue;
+        deps.clear();
+        if (!nativeChainCandidate(f, forInlining, deps)) continue;
+        if (deps.empty()) ready.push_back(&f);
+        else if (transitive)
+        {
+            pending[&f] = deps.size();
+            for (auto* target : deps) callers[target].push_back(&f);
+        }
+    }
+    unsigned leaves = ready.size();
+    while (!ready.empty())
+    {
+        auto* f = ready.pop_back_val();
+        safe.insert(f);
+        auto it = callers.find(f);
+        if (it != callers.end())
+            for (auto* caller : it->second)
+                if (!--pending[caller]) ready.push_back(caller);
+    }
+    if (transitive)
+        errs() << (forInlining ? "inline-chains=" : "nogc-chains=") << safe.size() - leaves
+               << (forInlining ? " inline-base=" : " nogc-base=") << leaves << "\n";
+}
+
 // Win64 v4. LSSA supplies the local layout, not a separate stack. All
 // references to an addressable method (including data and aliases) retain
 // its original symbol. Only managed edges lose argument zero. An unmanaged
 // calli can have the same IR type and must retain its first real parameter.
-static void nativeAbi(Module& m)
+static void nativeAbi(Module& m, bool transitive = false)
 {
     prepareNativeBarriers(m);
     auto& ctx = m.getContext();
@@ -1010,21 +1149,24 @@ static void nativeAbi(Module& m)
             for (unsigned j = 1; j < f->arg_size(); ++j)
                 f->getArg(j)->replaceAllUsesWith(fn->getArg(j-1));
             fn->splice(fn->end(), f);
-            if (fn->hasFnAttribute("dotnet.inline-candidate"))
-            {
-                fn->removeFnAttr("dotnet.inline-candidate");
-                if (canInlineNativeLeaf(*fn))
-                {
-                    fn->addFnAttr("dotnet.inline-leaf");
-                    ++eligible;
-                }
-                else
-                    fn->addFnAttr(Attribute::NoInline);
-            }
         }
         f->replaceAllUsesWith(fn);
         f->eraseFromParent();
     }
+    SmallPtrSet<Function*, 32> safe;
+    proveNativeChains(m, safe, true, transitive);
+    for (auto& f : m)
+        if (!f.isDeclaration() && f.hasFnAttribute("dotnet.win64-v4") && f.hasFnAttribute("dotnet.inline-candidate"))
+        {
+            f.removeFnAttr("dotnet.inline-candidate");
+            if (safe.contains(&f))
+            {
+                f.addFnAttr("dotnet.inline-leaf");
+                ++eligible;
+            }
+            else
+                f.addFnAttr(Attribute::NoInline);
+        }
     if (auto* old = m.getFunction("RhpReversePInvoke"); old && old->use_empty())
         old->eraseFromParent();
     if (m.getNamedValue("RhpShadowStackLimit") || m.getNamedValue("RhpGetCurrentThreadShadowStackBottom") ||
@@ -1122,12 +1264,39 @@ static Function* createColdNullInit(Module& m, Constant* cookie)
     return fn;
 }
 
+// For an otherwise empty frame with an unconditional first token store,
+// publish the real token once, before the self pointer, return slot and
+// cookie. No access, call, branch or exception may precede the store.
+static StoreInst* entryFrameToken(Function& f, AllocaInst* storage)
+{
+    if (f.hasPersonalityFn() || f.isVarArg() || f.hasFnAttribute("dotnet.parent-context") ||
+        f.hasFnAttribute("dotnet.native-filter") || !storage->hasOneUse())
+        return nullptr;
+    auto* store = dyn_cast<StoreInst>(storage->user_back());
+    if (!store || !store->isSimple() || store->getPointerOperand() != storage ||
+        store->getParent() != &f.getEntryBlock()) return nullptr;
+    for (auto& i : f.getEntryBlock())
+    {
+        if (&i == store) break;
+        if (!isa<AllocaInst, GetElementPtrInst, BitCastInst>(i)) return nullptr;
+    }
+    StringRef prefix = f.hasFnAttribute("dotnet.promoted-homes") ? "__native_unwind_info_" : "__unwind_info_";
+    auto* layout = f.getParent()->getNamedGlobal((prefix + f.getName()).str());
+    if (!layout || store->getValueOperand() != ConstantExpr::getPtrToInt(layout, Type::getInt64Ty(f.getContext())))
+        return nullptr;
+    return store;
+}
+
 // The calling convention is final. Allocate spill slots and publish the
 // layout only after optimization and selection of the remaining GC homes.
-static Function* nativeFrames(Module& m, PhysicalLocals& locals, bool coldNull, bool joinHomes, bool shortZero)
+static Function* nativeFrames(Module& m, PhysicalLocals& locals, bool coldNull, bool joinHomes, bool shortZero,
+                              bool entryToken, bool noGC)
 {
     auto& ctx = m.getContext();
     Function* init = nullptr;
+    SmallPtrSet<Function*, 32> safe;
+    if (noGC) proveNativeChains(m, safe, false, true);
+    unsigned folded = 0, spillCount = 0;
     auto* cookie = m.getOrInsertGlobal("RhpLlvmNativeFramesV4", Type::getInt8Ty(ctx));
     for (auto& method : m)
     {
@@ -1140,7 +1309,8 @@ static Function* nativeFrames(Module& m, PhysicalLocals& locals, bool coldNull, 
             f->getFnAttribute("dotnet.native-size").getValueAsString().getAsInteger(10, bytes))
             fail("invalid frame size in " + f->getName());
         auto* original = dyn_cast_or_null<AllocaInst>(PhysicalLocals::frameBase(*f));
-        auto spills = reloadNativeValues(*f);
+        auto spills = reloadNativeValues(*f, noGC ? &safe : nullptr);
+        spillCount += spills.size();
         unsigned extra = spills.size() * 8;
         f->addFnAttr("dotnet.native-spills", std::to_string(spills.size()));
         IRBuilder<> b(&*f->getEntryBlock().getFirstInsertionPt());
@@ -1233,10 +1403,17 @@ static Function* nativeFrames(Module& m, PhysicalLocals& locals, bool coldNull, 
                     f->addFnAttr("dotnet.cold-null-frame");
                     continue;
                 }
+            auto* first = entryToken && !callback && bytes == 8 && !extra && kinds == "-" && !locals.homes.count(f)
+                ? entryFrameToken(*f, storage) : nullptr;
             auto* ret = b.CreateIntrinsic(Intrinsic::addressofreturnaddress, {b.getPtrTy()}, {});
             auto* token = at(bytes - 8);
             Value* clear = b.getInt64(0);
-            if (shortZero)
+            if (first)
+            {
+                clear = first->getValueOperand();
+                ++folded;
+            }
+            else if (shortZero)
             {
                 if (m.getTargetTriple().getArch() != Triple::x86_64 || !m.getTargetTriple().isOSWindows())
                     fail("short frame zero requires Windows x64");
@@ -1251,9 +1428,11 @@ static Function* nativeFrames(Module& m, PhysicalLocals& locals, bool coldNull, 
             b.CreateStore(token, at(bytes), true);
             b.CreateStore(ret, at(bytes + 8), true);
             b.CreateStore(cookie, at(bytes + 16), true);
+            if (first) first->eraseFromParent();
             instrumentFrameAnchors(*f, token);
         }
     }
+    errs() << "entry-tokens=" << folded << " native-spills=" << spillCount << "\n";
     return init;
 }
 

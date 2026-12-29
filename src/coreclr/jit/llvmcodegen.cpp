@@ -5268,7 +5268,19 @@ void Llvm::buildKeepAlive(GenTreeUnOp* keepAliveNode)
     //  <-- We insert KeepAlive s.t. we don't finalize away "handle" while it is still in use by the native call. -->
     //  GC.KeepAlive(obj)
     //
-    // In the shadow stack model this is handled in lowering so we don't need to do anything here.
+    // Shadow lowering alone cannot preserve a last use once the v4
+    // backend promotes write-only homes. Keep the AS1 value live at
+    // this exact point through optimization and statepoint rewriting.
+    GenTree* operand = keepAliveNode->gtGetOp1();
+    if (m_context->NativeGcMaps && (CompactOptions() & 0x200) && varTypeIsGC(operand))
+    {
+        Value* value = consumeValue(operand, getLlvmTypeForVarType(operand->TypeGet()));
+        auto* type = llvm::FunctionType::get(_builder.getVoidTy(), {value->getType()}, false);
+        auto* use = llvm::InlineAsm::get(type, "", "r", /*hasSideEffects*/ true);
+        auto* call = _builder.CreateCall(type, use, {value});
+        call->addFnAttr(llvm::Attribute::get(call->getContext(), "gc-leaf-function"));
+        call->setDoesNotThrow();
+    }
 }
 
 void Llvm::buildILOffset(GenTreeILOffset* ilOffsetNode)

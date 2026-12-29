@@ -77,12 +77,12 @@ struct HomeLiveness
         return true;
     }
 
-    Mask assign(Function& f, StringRef kinds, Mask possible, unsigned& sites,
+    Mask assign(Function& f, StringRef kinds, Mask possible, unsigned budget, unsigned& sites,
                 const DenseMap<Instruction*, unsigned>& access)
     {
         unsigned n = kinds.size()-1;
         for (unsigned j = 0; j < n; ++j) leader[j] = j;
-        if (n < 2 || !(n % 8) || llvm::popcount(possible) < 2) return 0;
+        if (n < 2 || !budget || llvm::popcount(possible) < 2) return 0;
         DenseMap<BasicBlock*, unsigned> order;
         blocks.resize(f.size());
         unsigned number = 0;
@@ -149,7 +149,7 @@ struct HomeLiveness
         for (unsigned j = 0; j < n; ++j)
         {
             groups[j] = bit(j);
-            if (!(possible & bit(j)) || llvm::popcount(removed) == n%8) continue;
+            if (!(possible & bit(j)) || llvm::popcount(removed) == budget) continue;
             for (unsigned i = 0; i < j; ++i)
             {
                 if (leader[i] != i || !(possible & bit(i)) || kinds[i] != kinds[j] ||
