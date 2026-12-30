@@ -92,6 +92,18 @@ if(CLR_CMAKE_TARGET_WIN32 AND CLR_CMAKE_TARGET_ARCH_AMD64)
     $<TARGET_OBJECTS:Runtime.Llvm.GC.Workstation> $<TARGET_OBJECTS:Runtime.Llvm.GC.Server>)
   target_compile_definitions(Runtime.Llvm.NativeFrames.ServerGC PRIVATE FEATURE_SVR_GC)
   target_link_libraries(Runtime.Llvm.NativeFrames.ServerGC PRIVATE llvm_gc_svr_descriptor)
+  option(CLR_LLVM_REGISTER_ROOTS "Build Win64 workstation NativeFrames with register GC roots" OFF)
+  if(CLR_LLVM_REGISTER_ROOTS)
+    find_program(LLVM_REGISTER_CLANG NAMES clang.exe clang REQUIRED)
+    set(register_entries "${CMAKE_CURRENT_BINARY_DIR}/RegisterRoots.obj")
+    add_custom_command(OUTPUT "${register_entries}"
+      COMMAND "${LLVM_REGISTER_CLANG}" --target=x86_64-pc-windows-msvc -c
+              "${CMAKE_CURRENT_SOURCE_DIR}/amd64/RegisterRoots.s" -o "${register_entries}"
+      DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/amd64/RegisterRoots.s" VERBATIM)
+    set_source_files_properties("${register_entries}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+    target_sources(Runtime.Llvm.NativeFrames PRIVATE "${register_entries}")
+    target_compile_definitions(Runtime.Llvm.NativeFrames PRIVATE LLVM_REGISTER_ROOTS)
+  endif()
   set(LLVM_FRAME_TARGETS Runtime.Llvm.NativeFrames Runtime.Llvm.NativeFrames.ServerGC)
   foreach(t ${LLVM_FRAME_TARGETS})
     target_compile_definitions(${t} PRIVATE LLVM_NATIVE_FRAMES)

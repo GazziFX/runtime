@@ -40,6 +40,9 @@ extern "C" { thread_local void* RhpNativeStackLimit = nullptr; }
 #endif
 #if defined(TARGET_WINDOWS) && defined(HOST_AMD64)
 #include "Llvm/PhysicalStackGc.inl"
+#ifdef LLVM_NATIVE_FRAMES
+#include "Llvm/NativeTrace.inl"
+#endif
 #endif
 #endif
 #include "NativeContext.h"
@@ -466,6 +469,17 @@ void Thread::GcScanRootsWorker_Wasm(ScanFunc * pfnEnumCallback, ScanContext * pv
     if (!physical && pvCallbackData->promotion && start != end)
     {
         ++t_stop.untracked;
+#ifdef LLVM_REGISTER_ROOTS
+        // The slow helper saves nonvolatile registers just below the managed
+        // return PC. Include those slots in the fallback and GC-off scans too.
+        const auto& a = GetLlvmAnchor();
+        if (a.top == start && !a.qcall && (a.kind == LlvmGcAnchor::Poll ||
+            a.kind == LlvmGcAnchor::Stress || a.kind == LlvmGcAnchor::Allocation))
+        {
+            if (uintptr_t(start) - uintptr_t(low) < 9 * sizeof(uintptr_t)) RhFailFast();
+            start -= 9;
+        }
+#endif
         EnumGcRefsInRegionConservatively(start, end, pfnEnumCallback, pvCallbackData);
     }
 #else

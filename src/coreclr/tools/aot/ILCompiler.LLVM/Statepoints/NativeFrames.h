@@ -76,14 +76,73 @@ struct NativeCallLiveness
     }
 };
 
+// Recover base + displacement for two shapes produced by O2. Only retry
+// functions rejected by the normal address analysis. The second pass must
+// still prove that every memory use has a single relocatable managed base.
+static void splitNativeAddressPhis(Function& f)
+{
+    // Split a loop-carried integer address into its invariant managed
+    // base and a zero-based byte counter. The original ptrtoint still
+    // supplies numeric comparisons. Only memory uses get a fresh base.
+    SmallVector<PHINode*, 4> cursors;
+    for (auto& bb : f)
+        for (auto& phi : bb.phis())
+            if (phi.getType()->isIntegerTy(64) && phi.getNumIncomingValues() == 2 &&
+                !bb.isEHPad() && llvm::any_of(phi.incoming_values(), [](Value* v) { return isa<PtrToIntInst>(v); }))
+                cursors.push_back(&phi);
+    if (!cursors.empty())
+    {
+        DominatorTree dt(f);
+        for (auto* phi : cursors)
+        {
+            unsigned entry = isa<PtrToIntInst>(phi->getIncomingValue(0)) ? 0 : 1;
+            auto* base = cast<PtrToIntInst>(phi->getIncomingValue(entry));
+            auto* inc = dyn_cast<BinaryOperator>(phi->getIncomingValue(1 - entry));
+            if (!inc || inc->getOpcode() != Instruction::Add || inc->getOperand(0) != phi ||
+                !isa<ConstantInt>(inc->getOperand(1)) || inc->hasNoSignedWrap() || inc->hasNoUnsignedWrap() ||
+                base->getSrcTy()->getPointerAddressSpace() != 1 || !dt.dominates(base, phi) ||
+                !dt.dominates(phi->getParent(), phi->getIncomingBlock(1 - entry))) continue;
+            auto* delta = PHINode::Create(phi->getType(), 2, "cursor.delta", phi->getIterator());
+            delta->addIncoming(ConstantInt::get(phi->getType(), 0), phi->getIncomingBlock(entry));
+            auto* next = BinaryOperator::CreateAdd(delta, inc->getOperand(1), "cursor.next", inc->getIterator());
+            delta->addIncoming(next, phi->getIncomingBlock(1 - entry));
+            auto* addr = BinaryOperator::CreateAdd(base, delta, "cursor.address", phi->getParent()->getFirstInsertionPt());
+            phi->replaceAllUsesWith(addr);
+            phi->eraseFromParent();
+        }
+    }
+    // A merged field load is unambiguous only for the same SSA base.
+    // Leave integer comparisons and any other users of the PHI intact.
+    for (auto& i : instructions(f))
+    {
+        auto* raw = dyn_cast<IntToPtrInst>(&i);
+        if (!raw || !raw->hasOneUse() || !raw->getSrcTy()->isIntegerTy(64) ||
+            raw->getAddressSpace() != 0) continue;
+        if (!isa<LoadInst>(raw->user_back())) continue;
+        auto* phi = dyn_cast<PHINode>(raw->getOperand(0));
+        if (!phi || phi->getNumIncomingValues() != 2) continue;
+        auto* a = dyn_cast<BinaryOperator>(phi->getIncomingValue(0));
+        auto* b = dyn_cast<BinaryOperator>(phi->getIncomingValue(1));
+        if (!a || !b || a->getOpcode() != Instruction::Add || b->getOpcode() != Instruction::Add ||
+            !isa<ConstantInt>(a->getOperand(1)) || !isa<ConstantInt>(b->getOperand(1)) ||
+            a->getOperand(0) != b->getOperand(0)) continue;
+        auto* base = dyn_cast<PtrToIntInst>(a->getOperand(0));
+        if (!base || base->getSrcTy()->getPointerAddressSpace() != 1) continue;
+        auto* delta = PHINode::Create(phi->getType(), 2, "field.delta", phi->getIterator());
+        delta->addIncoming(a->getOperand(1), phi->getIncomingBlock(0));
+        delta->addIncoming(b->getOperand(1), phi->getIncomingBlock(1));
+        raw->setOperand(0, BinaryOperator::CreateAdd(base, delta, "field.address", raw->getIterator()));
+    }
+}
+
 // Integer addresses can survive LICM even when a pinned local is cleared
 // before a poll and assigned again on the next iteration (ObjectHeader).
 // Rebuild the address for memory accesses only. Integer observations of an
 // address, e.g. its alignment or identity before the call, must not change.
-static void processIntegerAddresses(Function& f, bool verifyOnly)
+static bool tryProcessIntegerAddresses(Function& f, bool verifyOnly)
 {
     if (llvm::none_of(instructions(f), [](Instruction& i) { return isa<IntToPtrInst>(i); }))
-        return;
+        return true;
     // Each step names the operand that carries the managed address.
     // InstCombine may commute add %address, %offset to add %offset, %address.
     // Accept an integer parameter as a scalar offset in addition to the
@@ -103,6 +162,17 @@ static void processIntegerAddresses(Function& f, bool verifyOnly)
             Value* current = pending.pop_back_val();
             if (!current->getType()->isIntegerTy()) return false;
             if (isa<ConstantInt, Argument>(current) || !seen.insert(current).second) continue;
+            if (auto* phi = dyn_cast<PHINode>(current))
+            {
+                for (auto& incoming : phi->incoming_values())
+                {
+                    if (isa<ConstantInt>(incoming)) continue;
+                    auto* op = dyn_cast<BinaryOperator>(incoming.get());
+                    if (!op || op->getOpcode() != Instruction::Add || op->getOperand(0) != phi ||
+                        !isa<ConstantInt>(op->getOperand(1))) return false;
+                }
+                continue;
+            }
             if (isa<LoadInst>(current) && current->getType()->getIntegerBitWidth() < 64) continue;
             if (!isa<SExtInst, ZExtInst, BinaryOperator, SelectInst>(current)) return false;
             for (auto& input : cast<Instruction>(current)->operands())
@@ -165,7 +235,7 @@ static void processIntegerAddresses(Function& f, bool verifyOnly)
         if (isa<MemTransferInst>(i))
             inspect(i.getOperandUse(1));
     }
-    if (candidates.empty() && unsupported.empty()) return;
+    if (candidates.empty() && unsupported.empty()) return true;
     NativeCallLiveness calls(f, true);
     // The GC map cannot detect a missing root. For unsupported arithmetic
     // trace the data edges back to a managed ptrtoint, tracking whether any
@@ -185,7 +255,7 @@ static void processIntegerAddresses(Function& f, bool verifyOnly)
             if (auto* ptr = dyn_cast<PtrToIntInst>(op))
             {
                 if (crosses && ptr->getSrcTy()->getPointerAddressSpace() == 1)
-                    fail("ambiguous integer managed address crosses a GC call in " + f.getName());
+                    return false;
                 continue;
             }
             if (isa<GetElementPtrInst>(op))
@@ -235,6 +305,18 @@ static void processIntegerAddresses(Function& f, bool verifyOnly)
             unused.emplace_back(steps.front().op);
     }
     if (!unused.empty()) RecursivelyDeleteTriviallyDeadInstructions(unused);
+    return true;
+}
+
+static void processIntegerAddresses(Function& f, bool verifyOnly)
+{
+    if (tryProcessIntegerAddresses(f, verifyOnly)) return;
+    if (!verifyOnly)
+    {
+        splitNativeAddressPhis(f);
+        if (tryProcessIntegerAddresses(f, false)) return;
+    }
+    fail("ambiguous integer managed address crosses a GC call in " + f.getName());
 }
 
 // The stack map census starts from gc.relocate. It cannot detect a missing
@@ -1287,16 +1369,159 @@ static StoreInst* entryFrameToken(Function& f, AllocaInst* storage)
     return store;
 }
 
+// Coalesce ordinary entry zeroes with the mandatory volatile root clear.
+// The mask describes bytes to write, never bytes to report to the GC.
+// Stop at the first possible observer. A prior write rules out moving
+// any later clear over it, even when it wrote a non-root member.
+static StoreInst* mergeNativeInitializers(IRBuilder<>& b, AllocaInst* storage, StringRef kinds,
+                                          BitVector& clear, unsigned& removed)
+{
+    auto& f = *storage->getFunction();
+    auto& dl = f.getDataLayout();
+    unsigned limit = (kinds.size() - 1) * 8;
+    BitVector touched(limit);
+    StoreInst* token = nullptr;
+    auto* layout = f.getParent()->getNamedGlobal(("__unwind_info_" + f.getName()).str());
+    for (auto it = b.GetInsertPoint(); it != f.getEntryBlock().end(); )
+    {
+        auto& i = *it++;
+        auto* st = dyn_cast<StoreInst>(&i);
+        auto* ms = dyn_cast<MemSetInst>(&i);
+        if (!st && !ms)
+        {
+            if (i.isTerminator() || i.mayReadOrWriteMemory() || i.mayHaveSideEffects() || isa<CallBase>(i))
+                break;
+            continue;
+        }
+        uint64_t len;
+        bool zero;
+        if (st)
+        {
+            auto* v = st->getValueOperand();
+            auto size = dl.getTypeStoreSize(v->getType());
+            if (st->isAtomic() || size.isScalable()) break;
+            len = size.getFixedValue();
+            zero = (isa<ConstantInt>(v) && cast<ConstantInt>(v)->isZero() && v->getType()->getIntegerBitWidth() == len * 8) ||
+                   (isa<ConstantPointerNull>(v) && !dl.isNonIntegralPointerType(v->getType()));
+        }
+        else
+        {
+            auto* n = dyn_cast<ConstantInt>(ms->getLength());
+            if (!n || n->getValue().getActiveBits() > 32 || ms->isVolatile() || ms->isTailCall() ||
+                ms->hasOperandBundles()) break;
+            len = n->getZExtValue();
+            auto* value = dyn_cast<ConstantInt>(ms->getValue());
+            zero = value && value->isZero();
+        }
+        auto* ptr = st ? st->getPointerOperand() : ms->getRawDest();
+        int64_t offset = 0;
+        if (ptr->getType()->getPointerAddressSpace() != 0) break;
+        auto* a = dyn_cast<AllocaInst>(GetPointerBaseWithConstantOffset(ptr, offset, dl));
+        if (!a || !a->isStaticAlloca() || offset < 0) break;
+        auto capacity = a->getAllocationSize(dl);
+        if (!capacity || capacity->isScalable() || uint64_t(offset) > capacity->getFixedValue() ||
+            len > capacity->getFixedValue() - offset) break;
+        if (a != storage)
+        {
+            if (st && st->isVolatile()) break;
+            continue;
+        }
+        if (st && st->isVolatile())
+        {
+            if (offset >= limit + 32 && len == 8 && isa<Argument>(st->getValueOperand())) continue;
+            break;
+        }
+        if (offset == limit && st && len == 8 && !token && layout &&
+            st->getValueOperand() == ConstantExpr::getPtrToInt(layout, b.getInt64Ty()))
+        {
+            if (!f.hasPersonalityFn() && !f.isVarArg()) token = st;
+            continue;
+        }
+        if (!len || uint64_t(offset) + len > limit) break;
+        unsigned begin = unsigned(offset), end = unsigned(offset + len);
+        if (zero && clear.find_first_in(begin, end) >= 0 && touched.find_first_in(begin, end) < 0)
+        {
+            clear.set(begin, end);
+            if (&i == &*b.GetInsertPoint()) b.SetInsertPoint(i.getNextNode());
+            i.eraseFromParent();
+            ++removed;
+        }
+        else
+            touched.set(begin, end);
+    }
+    return token;
+}
+
+// Win64 leaf helpers, called only from fixed frames with existing calls.
+// R10 holds the token address, RAX the return slot. The helper consumes
+// R11 and never touches an argument register or the stack pointer.
+static Function* createHeaderLeaf(Module& m, bool clear)
+{
+    auto& ctx = m.getContext();
+    IRBuilder<> b(ctx);
+    auto* ty = FunctionType::get(b.getVoidTy(), false);
+    auto* f = Function::Create(ty, Function::InternalLinkage,
+        clear ? "dotnet.init.empty" : "dotnet.init.token", &m);
+    f->addFnAttr(Attribute::Naked);
+    f->addFnAttr(Attribute::NoInline);
+    f->addFnAttr(Attribute::NoUnwind);
+    f->addFnAttr("gc-leaf-function");
+    b.SetInsertPoint(BasicBlock::Create(ctx, "entry", f));
+    std::string text = clear ? "movq $$0, (%r10)\n" : "movq %r11, (%r10)\n";
+    text += "movq %r10, 8(%r10)\n"
+            "movq %rax, 16(%r10)\n"
+            "leaq RhpLlvmNativeFramesV4(%rip), %r11\n"
+            "movq %r11, 24(%r10)\n"
+            "retq";
+    auto* body = b.CreateCall(InlineAsm::get(ty, text, "~{memory}", true));
+    body->addFnAttr(Attribute::get(ctx, "gc-leaf-function"));
+    b.CreateUnreachable();
+    return f;
+}
+
+static void emitHeaderLeaf(IRBuilder<>& b, Function* helper, Value* token, Value* ret, Value* initial)
+{
+    auto& ctx = b.getContext();
+    SmallVector<Value*, 4> inputs{helper, token, ret};
+    std::string constraints = "={r11},i,{r10},{rax}";
+    if (initial)
+    {
+        inputs.push_back(initial);
+        constraints += ",0";
+    }
+    constraints += ",~{memory}";
+    SmallVector<Type*, 4> types;
+    for (auto* arg : inputs) types.push_back(arg->getType());
+    auto* ty = FunctionType::get(b.getInt64Ty(), types, false);
+    auto* call = b.CreateCall(InlineAsm::get(ty, "callq ${1:c}", constraints, true), inputs);
+    call->addFnAttr(Attribute::get(ctx, "gc-leaf-function"));
+    call->setDoesNotThrow();
+}
+
+static bool canShareHeader(Function& f)
+{
+    if (f.hasPersonalityFn() || f.hasFnAttribute("dotnet.native-filter") ||
+        f.hasFnAttribute("dotnet.reverse-entry") || f.hasFnAttribute("dotnet.parent-context") ||
+        variableNativeFrame(f)) return false;
+    return llvm::any_of(instructions(f), [](const Instruction& i) {
+        auto* call = dyn_cast<CallInst>(&i);
+        return call && !call->isInlineAsm() && !call->isTailCall() && !isa<IntrinsicInst>(i) &&
+            !call->hasFnAttr("gc-leaf-function");
+    });
+}
+
 // The calling convention is final. Allocate spill slots and publish the
 // layout only after optimization and selection of the remaining GC homes.
 static Function* nativeFrames(Module& m, PhysicalLocals& locals, bool coldNull, bool joinHomes, bool shortZero,
-                              bool entryToken, bool noGC)
+                              bool entryToken, bool noGC, bool compact, bool registers, bool deferTokens)
 {
     auto& ctx = m.getContext();
     Function* init = nullptr;
     SmallPtrSet<Function*, 32> safe;
     if (noGC) proveNativeChains(m, safe, false, true);
-    unsigned folded = 0, spillCount = 0;
+    Function* header[2]{};
+    unsigned initialized = 0, merged = 0, early = 0, shortened = 0;
+    unsigned folded = 0, spillCount = 0, deferred = 0;
     auto* cookie = m.getOrInsertGlobal("RhpLlvmNativeFramesV4", Type::getInt8Ty(ctx));
     for (auto& method : m)
     {
@@ -1318,7 +1543,14 @@ static Function* nativeFrames(Module& m, PhysicalLocals& locals, bool coldNull, 
         // argument after lowering. It has no LSSA locals of its own.
         auto* home = joinHomes && !callback && !extra && locals.canJoin(*f, original, bytes)
                          ? locals.homes.lookup(f) : nullptr;
-        Type* layout = ArrayType::get(b.getInt8Ty(), bytes + 24 + (callback ? 32 : 0) + extra);
+        // The register-aware runtime walks active frames by PC and Win64
+        // unwind info. A fixed frame needs only its ordinary unwind token.
+        // Keep the full header where the slot is used as a dynamic anchor,
+        // by a funclet, or as the base for additional spill storage.
+        bool tokenOnly = registers && compact && bytes && !extra && !home && !callback &&
+            !f->hasFnAttribute("dotnet.native-filter") && !f->hasFnAttribute("dotnet.parent-context") &&
+            !f->hasPersonalityFn() && !f->isVarArg() && !variableNativeFrame(*f);
+        Type* layout = ArrayType::get(b.getInt8Ty(), bytes + (tokenOnly ? 0 : 24) + (callback ? 32 : 0) + extra);
         if (home)
         {
             auto* type = StructType::get(ctx, {home->getAllocatedType(), ArrayType::get(b.getInt64Ty(), 4)});
@@ -1327,6 +1559,14 @@ static Function* nativeFrames(Module& m, PhysicalLocals& locals, bool coldNull, 
                 dl.getTypeAllocSize(type) != bytes + 24)
                 fail("unexpected joined frame layout: " + f->getName());
             layout = type;
+        }
+        // This pass runs after the last DCE. An unused 24-byte placeholder
+        // would otherwise force stack adjustment even in a trivial leaf.
+        // Unaddressed layouts still get their method and flags in .llvmdx.
+        if (compact && !bytes && !extra && !callback && (!original || original->use_empty()))
+        {
+            if (original) original->eraseFromParent();
+            continue;
         }
         auto* storage = b.CreateAlloca(layout, nullptr, "native.locals");
         storage->setAlignment(Align(16));
@@ -1383,7 +1623,24 @@ static Function* nativeFrames(Module& m, PhysicalLocals& locals, bool coldNull, 
             auto kinds = f->getFnAttribute("dotnet.native-roots").getValueAsString();
             if (kinds.size() != bytes / 8 || kinds.back() != '-' || kinds.find_first_not_of("-obp") != StringRef::npos)
                 fail("missing or invalid native root layout: " + f->getName());
-            if (!locals.homes.count(f))
+            StoreInst* initial = nullptr;
+            if (compact && !callback && bytes > 8 && bytes <= 65536 && !locals.homes.count(f) &&
+                !f->hasFnAttribute("dotnet.native-filter") && !f->hasFnAttribute("dotnet.parent-context"))
+            {
+                BitVector clear(bytes - 8);
+                for (unsigned j = 0; j + 1 < kinds.size(); ++j)
+                    if (kinds[j] != '-') clear.set(j * 8, j * 8 + 8);
+                initial = mergeNativeInitializers(b, storage, kinds, clear, merged);
+                if (initial) ++early;
+                for (int j = clear.find_first(); j >= 0; )
+                {
+                    int end = clear.find_next_unset(j);
+                    if (end < 0) end = clear.size();
+                    b.CreateMemSet(at(j), b.getInt8(0), end - j, commonAlignment(Align(16), j), true);
+                    j = clear.find_next(end - 1);
+                }
+            }
+            else if (!locals.homes.count(f))
                 for (unsigned j = 0; j < kinds.size(); )
                 {
                     if (kinds[j] == '-') { ++j; continue; }
@@ -1391,6 +1648,39 @@ static Function* nativeFrames(Module& m, PhysicalLocals& locals, bool coldNull, 
                     while (kinds[j] != '-') ++j;
                     b.CreateMemSet(at(first * 8), b.getInt8(0), (j - first) * 8, Align(8), true);
                 }
+            if (tokenOnly)
+            {
+                auto* token = bytes == 8 ? static_cast<Value*>(storage) : at(bytes - 8);
+                // The cold path stores its token immediately before its only
+                // call. Keep that store on the cold path, with no entry work.
+                bool simple = bytes == 8 && kinds == "-" && !locals.homes.count(f);
+                auto* cold = coldNull && simple ? coldNullToken(*f, storage) : nullptr;
+                auto* first = entryToken && simple ? entryFrameToken(*f, storage) : initial;
+                // The only use is the constant store. A forwarding frame has
+                // a zero-root .llvmpf entry with exactly that same token.
+                // Keep an address for each activation, including recursion.
+                if (deferTokens && simple && (cold || first) && storage->hasOneUse() &&
+                    f->hasGC() && f->hasFnAttribute("dotnet.forwarding-frame"))
+                {
+                    (cold ? cold : first)->eraseFromParent();
+                    f->addFnAttr("dotnet.deferred-token");
+                    ++deferred;
+                }
+                else if (!cold)
+                {
+                    if (first)
+                    {
+                        first->setVolatile(true);
+                        ++folded;
+                    }
+                    else
+                        b.CreateStore(b.getInt64(0), token, true);
+                    instrumentFrameAnchors(*f, token);
+                }
+                f->addFnAttr("dotnet.token-only");
+                ++shortened;
+                continue;
+            }
             if (coldNull && !callback && bytes == 8 && !extra && kinds == "-" && !locals.homes.count(f))
                 if (auto* store = coldNullToken(*f, storage))
                 {
@@ -1404,9 +1694,19 @@ static Function* nativeFrames(Module& m, PhysicalLocals& locals, bool coldNull, 
                     continue;
                 }
             auto* first = entryToken && !callback && bytes == 8 && !extra && kinds == "-" && !locals.homes.count(f)
-                ? entryFrameToken(*f, storage) : nullptr;
+                ? entryFrameToken(*f, storage) : initial;
             auto* ret = b.CreateIntrinsic(Intrinsic::addressofreturnaddress, {b.getPtrTy()}, {});
             auto* token = at(bytes - 8);
+            if (compact && canShareHeader(*f))
+            {
+                auto*& helper = header[first != nullptr];
+                if (!helper) helper = createHeaderLeaf(m, !first);
+                emitHeaderLeaf(b, helper, token, ret, first ? first->getValueOperand() : nullptr);
+                if (first) { first->eraseFromParent(); ++folded; }
+                instrumentFrameAnchors(*f, token);
+                ++initialized;
+                continue;
+            }
             Value* clear = b.getInt64(0);
             if (first)
             {
@@ -1432,6 +1732,10 @@ static Function* nativeFrames(Module& m, PhysicalLocals& locals, bool coldNull, 
             instrumentFrameAnchors(*f, token);
         }
     }
+    errs() << "merged-clears=" << merged << " early-tokens=" << early << "\n";
+    errs() << "deferred-tokens=" << deferred << "\n";
+    errs() << "token-only-frames=" << shortened << "\n";
+    errs() << "shared-headers=" << initialized << "\n";
     errs() << "entry-tokens=" << folded << " native-spills=" << spillCount << "\n";
     return init;
 }
@@ -1531,7 +1835,9 @@ static void emitNativeRootLayouts(Module& m)
         bool addressed = !kinds.empty() || extra;
         std::string label = ".Ldotnet_frame_" + std::to_string(++serial);
         std::string data = ".section .llvmlt,\"dr\"\n" + label + ": .long " +
-            std::to_string(kinds.size()) + "," + std::to_string(flags) + "\n";
+            std::to_string(kinds.size() | (f.hasFnAttribute("dotnet.token-only") ? 0x80000000u : 0u) |
+                           (f.hasFnAttribute("dotnet.deferred-token") ? 0x40000000u : 0u)) +
+            "," + std::to_string(flags) + "\n";
         data += addressed ? "1: leaq $0, %r11\n.fill 8-(.-1b),1,0\n" : ".quad 0\n";
         for (size_t j = 0; j < kinds.size(); j += 16)
         {

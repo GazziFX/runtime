@@ -1,6 +1,15 @@
 // Licensed to the .NET Foundation under one or more agreements.
 // The .NET Foundation licenses this file to you under the MIT license.
 
+// Only these FCALL bodies run behind the Win64 register-save entries.
+#ifdef LLVM_REGISTER_ROOTS
+#define RhpNewFast LgcrBody_RhpNewFast
+#define RhpNewFinalizable LgcrBody_RhpNewFinalizable
+#define RhpNewArrayFast LgcrBody_RhpNewArrayFast
+#define RhpNewPtrArrayFast LgcrBody_RhpNewPtrArrayFast
+#define RhNewString LgcrBody_RhNewString
+#endif
+
 #include "common.h"
 #include "CommonTypes.h"
 #include "CommonMacros.h"
@@ -14,6 +23,7 @@
 #include "regdisplay.h"
 #include "StackFrameIterator.h"
 #include "thread.h"
+#include "RegisterRoots.h"
 #include "threadstore.h"
 #include "threadstore.inl"
 #include "thread.inl"
@@ -22,6 +32,15 @@
 #include "TypeManager.h"
 #include "MethodTable.inl"
 #include "ObjectLayout.h"
+
+#ifdef LLVM_REGISTER_ROOTS
+#ifdef FEATURE_COMPACT_OBJECT_HEADERS
+#error RegisterRoots.s requires standard Win64 object headers
+#endif
+static_assert(offsetof(RuntimeThreadLocals, m_eeAllocContext) == 0);
+static_assert(offsetof(ee_alloc_context, m_rgbAllocContextBuffer) == 8);
+extern "C" const uint8_t RhpLlvmRegisterRootsV2 = 1;
+#endif
 
 //
 // LLVM allocators take a shadow stack argument to avoid saving it on the fast path.
@@ -53,12 +72,12 @@ void FinalizeFinalizableObjects();
 
 // Capture the return slot in the outer FCALL, never in the GC slow path.
 #ifdef LLVM_WIN64_GC_ANCHORS
-#define ALLOCATION_CALLER _AddressOfReturnAddress()
+#define ALLOCATION_CALLER LLVM_ENTRY_RETURN_SLOT()
 #else
 #define ALLOCATION_CALLER nullptr
 #endif
 #ifdef LLVM_NATIVE_FRAMES
-#define ALLOCATION_TRANSITION (reinterpret_cast<uintptr_t*>(_AddressOfReturnAddress()) + 1)
+#define ALLOCATION_TRANSITION (LLVM_ENTRY_RETURN_SLOT() + 1)
 #else
 #define ALLOCATION_TRANSITION pShadowStack
 #endif

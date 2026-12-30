@@ -2,7 +2,7 @@
 // The .NET Foundation licenses this file to you under the MIT license.
 
 #ifdef LLVM_NATIVE_FRAMES
-uintptr_t* LlvmFindNativeFrame(Thread*, uintptr_t*, uintptr_t*);
+void LlvmVisitNativeFrames(Thread*, uintptr_t*, bool (*)(uintptr_t, void*), void*);
 #else
 #include "../../Llvm/ShadowStack.inl"
 #endif
@@ -20,17 +20,14 @@ namespace
             return false;
 
 #ifdef LLVM_NATIVE_FRAMES
-        uintptr_t method;
-        auto* next = reinterpret_cast<uintptr_t*>(frame);
-        while (ep_stack_contents_get_next_available_frame(contents) < EP_MAX_STACK_DEPTH)
+        LlvmVisitNativeFrames(thread, reinterpret_cast<uintptr_t*>(frame), [](uintptr_t method, void* state)
         {
-            auto* p = LlvmFindNativeFrame(thread, next, &method);
-            if (!p)
-                break;
-            if (method)
-                ep_stack_contents_append(contents, method, nullptr);
-            next = reinterpret_cast<uintptr_t*>(p[2]) + 1;
-        }
+            auto* stack = static_cast<EventPipeStackContents*>(state);
+            if (ep_stack_contents_get_next_available_frame(stack) >= EP_MAX_STACK_DEPTH)
+                return false;
+            ep_stack_contents_append(stack, method, nullptr);
+            return true;
+        }, contents);
 #else
         void* bottom = thread->GetShadowStackBottom();
         void* low;

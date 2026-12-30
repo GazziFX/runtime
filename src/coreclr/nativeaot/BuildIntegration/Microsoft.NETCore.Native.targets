@@ -231,7 +231,10 @@ The .NET Foundation licenses this file to you under the MIT license.
     <!-- NAOT-LLVM: the linker for link-time optimization on Windows. The MSVC linker cannot read bitcode. -->
     <IlcLlvmLldLink Condition="'$(IlcLlvmLldLink)' == '' and '$([System.IO.Path]::GetDirectoryName(`$(IlcLlvmClang)`))' != ''">$([System.IO.Path]::GetDirectoryName(`$(IlcLlvmClang)`))\lld-link.exe</IlcLlvmLldLink>
     <IlcLlvmLldLink Condition="'$(IlcLlvmLldLink)' == ''">lld-link</IlcLlvmLldLink>
-    <IlcLlvmClangOptimization Condition="'$(IlcLlvmClangOptimization)' == '' and '$(Optimize)' == 'true' and '$(OptimizationPreference)' == 'Size'">-Oz</IlcLlvmClangOptimization>
+    <!-- Win64 v4 uses minsize, runtime allocation and the runtime test in RhpGcPoll.
+         Keep typed write barriers until statepoint lowering can share them. -->
+    <_CompactLlvmNativeCode Condition="'$(LlvmNativeFrames)' == 'true' and '$(Optimize)' == 'true' and '$(OptimizationPreference)' != 'Speed' and '$(LlvmCompactNativeCode)' != 'false'">true</_CompactLlvmNativeCode>
+    <IlcLlvmClangOptimization Condition="'$(IlcLlvmClangOptimization)' == '' and '$(Optimize)' == 'true' and ('$(OptimizationPreference)' == 'Size' or '$(_CompactLlvmNativeCode)' == 'true')">-Oz</IlcLlvmClangOptimization>
     <IlcLlvmClangOptimization Condition="'$(IlcLlvmClangOptimization)' == '' and '$(Optimize)' == 'true'">-O2</IlcLlvmClangOptimization>
     <IlcLlvmClangOptimization Condition="'$(IlcLlvmClangOptimization)' == ''">-O0</IlcLlvmClangOptimization>
     <!-- NAOT-LLVM: Link-time optimization of the modules of native LLVM applications (IlcLlvmLto, "thin" or "full") lets LLVM
@@ -243,7 +246,9 @@ The .NET Foundation licenses this file to you under the MIT license.
     <LlvmAutomaticGcFrames Condition="'$(LlvmNativeFrames)' == 'true' and '$(LlvmAutomaticGcFrames)' == ''">true</LlvmAutomaticGcFrames>
     <LlvmNativeGcMaps Condition="'$(LlvmRewriteStatepoints)' == 'true' and '$(LlvmNativeGcMaps)' == ''">true</LlvmNativeGcMaps>
     <IlcLlvmLto Condition="'$(LlvmRewriteStatepoints)' != 'true' and '$(IlcLlvmLto)' == '' and '$(_targetOS)' == 'win' and '$(_targetArchitecture)' == 'x64' and '$(Optimize)' == 'true' and '$(NativeLib)' != 'Static' and Exists('$(IlcLlvmLldLink)')">thin</IlcLlvmLto>
-    <_IlcNativeLlvmLto Condition="'$(IlcLlvmLto)' != '' and '$(NativeLib)' != 'Static'">true</_IlcNativeLlvmLto>
+    <!-- Full LTO for GC maps must end at optimized IR, before RS4GC. -->
+    <_IlcStatepointFullLto Condition="'$(LlvmRewriteStatepoints)' == 'true' and '$(IlcLlvmLto)' == 'full'">true</_IlcStatepointFullLto>
+    <_IlcNativeLlvmLto Condition="'$(_IlcStatepointFullLto)' != 'true' and '$(IlcLlvmLto)' != '' and '$(NativeLib)' != 'Static'">true</_IlcNativeLlvmLto>
   </PropertyGroup>
 
   <PropertyGroup Condition="'$(IlcCompileDependsOn)'=='' and '$(NativeCompilationDuringPublish)' != 'false'">
@@ -282,6 +287,8 @@ The .NET Foundation licenses this file to you under the MIT license.
         Text="LlvmNativeLeafAbi requires LlvmAutomaticGcFrames on Win64." />
     <Error Condition="'$(LlvmNativeDirectAbi)' == 'true' and ('$(LlvmNativeLeafAbi)' != 'true' or '$(LlvmCompactGcInfo)' != 'true')"
         Text="LlvmNativeDirectAbi requires LlvmNativeLeafAbi and LlvmCompactGcInfo." />
+    <Error Condition="'$(LlvmRegisterRoots)' == 'true' and ('$(LlvmNativeFrames)' != 'true' or '$(ServerGarbageCollection)' == 'true' or '$(IlcLinkServerGC)' == 'true')"
+           Text="LlvmRegisterRoots requires a Win64 NativeFrames workstation runtime built with register roots." />
     <Error Condition="'$(LlvmNativeFrames)' == 'true' and ('$(LlvmNativeLeafAbi)' == 'true' or '$(LlvmNativeDirectAbi)' == 'true' or '$(LlvmAutomaticGcFrames)' != 'true' or '$(LlvmCompactGcInfo)' != 'true' or '$(RuntimeIdentifier)' != 'win-x64')"
         Text="LlvmNativeFrames requires win-x64, automatic frames and compact GCInfo, and excludes the legacy leaf and direct ABIs." />
     <Error Condition="'$(LlvmCompactGcInfo)' == 'true' and '$(LlvmRewriteStatepoints)' != 'true'"
@@ -289,8 +296,12 @@ The .NET Foundation licenses this file to you under the MIT license.
     <Error Condition="'$(LlvmRewriteStatepoints)' == 'true' and
         ('$(_IlcNativeLlvm)' != 'true' or '$(_targetOS)' != 'win' or '$(_targetArchitecture)' != 'x64'
          or ('$(LlvmNativeGcMaps)' != 'true' and '$(LlvmNativeGcMaps)' != '1')
-         or '$(NativeLib)' == 'Static' or '$(IlcLlvmLto)' != '')"
-        Text="LlvmRewriteStatepoints requires Windows x64 LLVM, LlvmNativeGcMaps, an EXE or DLL and no LTO." />
+         or '$(NativeLib)' == 'Static' or ('$(IlcLlvmLto)' != '' and '$(_IlcStatepointFullLto)' != 'true'))"
+        Text="LlvmRewriteStatepoints requires Windows x64 LLVM, LlvmNativeGcMaps and an EXE or DLL. ThinLTO is unsupported." />
+    <Error Condition="'$(_IlcStatepointFullLto)' == 'true' and
+        ('$(LlvmRegisterRoots)' != 'true' or '$(_CompactLlvmNativeCode)' != 'true' or '$(IlcLlvmClangOptimization)' != '-Oz'
+         or !Exists('$(LlvmFullLtoScript)') or !Exists('$(LlvmFullLtoTool)') or '$(LlvmFullLtoPython)' == '')"
+        Text="Full LTO before GC lowering requires the CompactFastFullLTO profile, register roots and the matching tools." />
     <!-- NAOT-LLVM: Link-time optimization of WebAssembly applications (IlcLlvmLto). -->
     <Error Condition="'$(IlcLlvmLto)' != '' and '$(IlcLlvmLto)' != 'full' and '$(IlcLlvmLto)' != 'thin'"
       Text="IlcLlvmLto must be 'full' or 'thin', or empty to compile without link-time optimization." />
@@ -492,7 +503,7 @@ The .NET Foundation licenses this file to you under the MIT license.
       <IlcArg Condition="$(StackTraceSupport) != 'false' and $(StackTraceLineNumberSupport) == 'true'" Include="--stacktracedata:lines" />
       <IlcArg Condition="$(IlcScanReflection) != 'false'" Include="--scanreflection" />
       <IlcArg Include="--methodbodyfolding:$(_IlcMethodBodyFoldingValue)" />
-      <IlcArg Condition="$(Optimize) == 'true' and $(OptimizationPreference) == 'Size'" Include="--Os" />
+      <IlcArg Condition="$(Optimize) == 'true' and ('$(OptimizationPreference)' == 'Size' or '$(_CompactLlvmNativeCode)' == 'true')" Include="--Os" />
       <IlcArg Condition="$(Optimize) == 'true' and $(OptimizationPreference) == 'Speed'" Include="--Ot" />
       <IlcArg Condition="'$(_linuxLibcFlavor)' == 'bionic'" Include="--noinlinetls" />
       <IlcArg Condition="$(IlcInstructionSet) != ''" Include="--instruction-set:$(IlcInstructionSet)" />
@@ -528,7 +539,8 @@ The .NET Foundation licenses this file to you under the MIT license.
       <!-- 0x80 opts into the closed-world Win64 leaf ABI before module serialization. -->
       <IlcArg Condition="'$(LlvmNativeLeafAbi)' == 'true' and '$(LlvmNativeDirectAbi)' != 'true'" Include="--codegenopt:JitLlvmCompact=80" />
       <IlcArg Condition="'$(LlvmNativeDirectAbi)' == 'true'" Include="--codegenopt:JitLlvmCompact=180" />
-      <IlcArg Condition="'$(LlvmNativeFrames)' == 'true'" Include="--codegenopt:JitLlvmCompact=200" />
+      <IlcArg Condition="'$(LlvmNativeFrames)' == 'true' and '$(_CompactLlvmNativeCode)' != 'true'" Include="--codegenopt:JitLlvmCompact=200" />
+      <IlcArg Condition="'$(_CompactLlvmNativeCode)' == 'true'" Include="--codegenopt:JitLlvmCompact=20D" />
       <IlcArg Condition="'$(NativeCodeGen)' == 'llvm' and '$(LlvmNativeGcMaps)' != ''" Include="--codegenopt:LlvmNativeGcMaps=$(LlvmNativeGcMaps)" />
       <IlcArg Condition="'$(NativeCodeGen)' == 'llvm'" Include="--codegenopt:LlvmExceptionHandlingModel=$(IlcLlvmExceptionHandlingModel)" />
       <!-- NAOT-LLVM: ILC derives the triple of WebAssembly from the target OS, the compile and link steps read it back from the target.txt it writes. -->
@@ -725,6 +737,8 @@ The .NET Foundation licenses this file to you under the MIT license.
       <_LeafAbiArg Condition="'$(_LeafModules)' != ''">--leaf-abi &quot;$(_LeafModules)&quot;</_LeafAbiArg>
       <_LeafAbiArg Condition="'$(LlvmNativeDirectAbi)' == 'true'">--direct-abi &quot;$(_LeafModules)&quot;</_LeafAbiArg>
       <_LeafAbiArg Condition="'$(LlvmNativeFrames)' == 'true'">--native-frames</_LeafAbiArg>
+      <_LeafAbiArg Condition="'$(_CompactLlvmNativeCode)' == 'true'">$(_LeafAbiArg) --compact-native-code</_LeafAbiArg>
+      <_LeafAbiArg Condition="'$(LlvmRegisterRoots)' == 'true'">$(_LeafAbiArg) --register-roots</_LeafAbiArg>
       <_CompileLlvmArgsFile>$(NativeIntermediateOutputPath)$(TargetName).clang.txt</_CompileLlvmArgsFile>
       <!-- NAOT-LLVM: link-time optimization of the modules of the methods, see "IlcLlvmLto". -->
       <_CompileLlvmLtoArgs Condition="'$(_IlcNativeLlvmLto)' == 'true'">-flto=$(IlcLlvmLto)</_CompileLlvmLtoArgs>
@@ -738,6 +752,30 @@ The .NET Foundation licenses this file to you under the MIT license.
     <!-- Stack trace relocations depend on decisions in every method module. -->
     <WriteLinesToFile Condition="'$(_LeafModules)' != ''" File="$(_LeafModules)" Lines="@(LlvmObjects->'%(FullPath)')" Overwrite="true" WriteOnlyWhenDifferent="true" />
     <WriteLinesToFile File="$(_CompileLlvmArgsFile)" Lines="$(IlcLlvmClang) $(_CompileLlvmArgs) $(_CompileLlvmLtoArgs)$(_StatepointCompiler) $(_PhysicalLocalsArg) $(_FrameSelection) $(_LeafAbiArg)" Overwrite="true" WriteOnlyWhenDifferent="true" />
+
+    <!-- Run before MSBuild filters CompileLlvmNativeObjects to changed files.
+         The compiler cache keys on every input and emits the complete list.
+         Packing, linking and validation must see exactly the same order. -->
+    <PropertyGroup Condition="'$(_IlcStatepointFullLto)' == 'true'">
+      <_FullLtoList>$(NativeIntermediateOutputPath)full-lto.inputs</_FullLtoList>
+      <LlvmFullLtoJobs Condition="'$(LlvmFullLtoJobs)' == ''">4</LlvmFullLtoJobs>
+      <LlvmFullLtoPartitions Condition="'$(LlvmFullLtoPartitions)' == ''">12</LlvmFullLtoPartitions>
+    </PropertyGroup>
+    <WriteLinesToFile Condition="'$(_IlcStatepointFullLto)' == 'true'" File="$(_FullLtoList)"
+                      Lines="@(LlvmObjects->'%(FullPath)')" Overwrite="true" WriteOnlyWhenDifferent="true" />
+    <Exec Condition="'$(_IlcStatepointFullLto)' == 'true'"
+          Command="&quot;$(LlvmFullLtoPython)&quot; -B &quot;$(LlvmFullLtoScript)&quot; --list &quot;$(_FullLtoList)&quot; --target &quot;$(TargetName)&quot; --driver &quot;$(_StatepointCompiler)&quot; --clang &quot;$(IlcLlvmClang)&quot; --lto &quot;$(LlvmFullLtoTool)&quot; --jobs $(LlvmFullLtoJobs) --partitions $(LlvmFullLtoPartitions) -- $(_CompileLlvmArgs)" />
+    <ReadLinesFromFile Condition="'$(_IlcStatepointFullLto)' == 'true'" File="$(NativeIntermediateOutputPath)full-lto/objects.list">
+      <Output TaskParameter="Lines" ItemName="_FullLtoOutputs" />
+    </ReadLinesFromFile>
+    <ItemGroup Condition="'$(_IlcStatepointFullLto)' == 'true'">
+      <NativeObjects Remove="@(LlvmObjects->'%(NativeObject)')" />
+      <LlvmObjects Remove="@(LlvmObjects)" />
+      <LlvmObjects Include="@(_FullLtoOutputs)">
+        <NativeObject>%(RelativeDir)%(Filename)$(NativeObjectExt)</NativeObject>
+      </LlvmObjects>
+      <NativeObjects Include="@(LlvmObjects->'%(NativeObject)')" />
+    </ItemGroup>
   </Target>
 
   <!-- Only the modules which are newer than their object are compiled: MSBuild reduces "LlvmObjects" to those. -->
@@ -757,7 +795,7 @@ The .NET Foundation licenses this file to you under the MIT license.
                           Condition="$([System.Text.RegularExpressions.Regex]::IsMatch('%(Filename)', '^$([System.Text.RegularExpressions.Regex]::Escape($(TargetName)))\.(data|debug)(\.[0-9]+)?$'))" />
       <_LlvmLtoObjects Include="@(LlvmObjects)" Exclude="@(_LlvmNativeObjects)" />
     </ItemGroup>
-    <CompileLlvmModules Condition="'$(LlvmRewriteStatepoints)' == 'true'" Modules="@(LlvmObjects)"
+    <CompileLlvmModules Condition="'$(LlvmRewriteStatepoints)' == 'true' and '$(_IlcStatepointFullLto)' != 'true'" Modules="@(LlvmObjects)"
         Compiler="$(_StatepointCompiler)" Arguments="--clang &quot;$(IlcLlvmClang)&quot; $(_PhysicalLocalsArg) $(_FrameSelection) $(_LeafAbiArg) $(_CompileLlvmArgs)" />
     <CompileLlvmModules Condition="'$(_IlcNativeLlvmLto)' != 'true' and '$(LlvmRewriteStatepoints)' != 'true'" Modules="@(LlvmObjects)" Compiler="$(IlcLlvmClang)" Arguments="$(_CompileLlvmArgs)" />
     <CompileLlvmModules Condition="'$(_IlcNativeLlvmLto)' == 'true'" Modules="@(_LlvmLtoObjects)" Compiler="$(IlcLlvmClang)" Arguments="$(_CompileLlvmArgs) $(_CompileLlvmLtoArgs)" />
@@ -781,7 +819,7 @@ The .NET Foundation licenses this file to you under the MIT license.
       <_VerifyMaps>--verify</_VerifyMaps>
       <_VerifyMaps Condition="'$(LlvmCompactGcInfo)' == 'true'">--verify-gc</_VerifyMaps>
     </PropertyGroup>
-    <WriteLinesToFile File="$(_MapFormat)" Lines="$(_VerifyMaps)" Overwrite="true" WriteOnlyWhenDifferent="true" />
+    <WriteLinesToFile File="$(_MapFormat)" Lines="$(_VerifyMaps) $(_IlcStatepointFullLto)" Overwrite="true" WriteOnlyWhenDifferent="true" />
     <WriteLinesToFile File="$(NativeIntermediateOutputPath)statepoints.list"
         Lines="@(LlvmObjects->'%(NativeObject)|%(Identity).sp')" Overwrite="true" WriteOnlyWhenDifferent="true" />
   </Target>

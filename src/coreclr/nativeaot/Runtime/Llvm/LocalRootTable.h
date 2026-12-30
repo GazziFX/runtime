@@ -87,6 +87,27 @@ namespace
                 RhFailFast();
         }
 
+#ifdef LLVM_REGISTER_ROOTS
+        uintptr_t DeferredToken(uintptr_t method) const
+        {
+            // The post-link verifier requires ordered entries in images
+            // with deferred tokens. Older tables may still be unordered.
+            auto* p = reinterpret_cast<const Entry*>(table.data);
+            size_t lo = 0, hi = table.size / sizeof(Entry);
+            while (lo < hi)
+            {
+                size_t mid = lo + (hi - lo) / 2;
+                if (p[mid].method < method)
+                    lo = mid + 1;
+                else
+                    hi = mid;
+            }
+            if (lo == table.size / sizeof(Entry) || p[lo].method != method || p[lo].count)
+                RhFailFast();
+            return p[lo].token;
+        }
+#endif
+
         const Entry* Find(uintptr_t value, bool byMethod) const
         {
             auto* p = reinterpret_cast<const Entry*>(table.data);

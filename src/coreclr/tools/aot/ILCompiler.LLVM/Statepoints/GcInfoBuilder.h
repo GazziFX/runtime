@@ -1,7 +1,9 @@
 // Licensed to the .NET Foundation under one or more agreements.
 // The .NET Foundation licenses this file to you under the MIT license.
 
+#define LLVM_GCINFO_WRITER
 #include "../../../../nativeaot/Runtime/Llvm/CompactGcInfo.h"
+#undef LLVM_GCINFO_WRITER
 
 // Keep the original .obj and its StackMaps as the independent oracle. Only
 // the linker's private copy uses .llvgc, one text-relative table per module.
@@ -12,6 +14,7 @@ struct GcInfoBuilder
         uint32_t method, frame, pc;
         std::vector<unsigned> slots;
     };
+    bool registers = false;
     std::vector<Site> records;
     std::vector<uint8_t> bytes;
 
@@ -45,7 +48,7 @@ struct GcInfoBuilder
                 blocks.push_back(i);
         }
         bytes.resize(LlvmGcInfo::Header + 8 * blocks.size());
-        put(0, LlvmGcInfo::Magic);
+        put(0, registers ? LlvmGcInfo::RegisterMagic : LlvmGcInfo::Magic);
         // Offset 8 receives the RVA of this object's .text at link time.
         put(12, static_cast<uint32_t>(textSize));
         put(16, static_cast<uint32_t>(blocks.size()));
@@ -68,7 +71,14 @@ struct GcInfoBuilder
                 var(static_cast<uint32_t>(s.slots.size() / 2));
                 for (size_t j = 0; j < s.slots.size(); j += 2)
                 {
-                    uint32_t base = s.slots[j] / 8, derived = s.slots[j+1] / 8;
+                    uint32_t base, derived;
+                    if (!registers)
+                    {
+                        base = s.slots[j] / 8;
+                        derived = s.slots[j+1] / 8;
+                    }
+                    else if (!LlvmGcInfo::Encode(s.slots[j], base) || !LlvmGcInfo::Encode(s.slots[j+1], derived))
+                        fail("invalid LGCR location");
                     var((base << 1) | (derived != base));
                     if (derived != base)
                         var(derived);

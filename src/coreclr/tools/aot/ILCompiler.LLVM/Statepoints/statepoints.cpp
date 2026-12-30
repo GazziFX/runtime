@@ -1,6 +1,7 @@
 // Licensed to the .NET Foundation under one or more agreements.
 // The .NET Foundation licenses this file to you under the MIT license.
 
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Bitcode/BitcodeReader.h"
 #include "llvm/Bitcode/BitcodeWriter.h"
@@ -149,7 +150,9 @@ static void prepareLeafAbi(Module& m, StringRef files, bool direct)
 }
 
 #include "DirectAbi.h"
+#include "RegisterRoots.h"
 #include "NativeFrames.h"
+#include "CompactDispatch.h"
 #include "DedupHomes.h"
 #include "BulkBarriers.h"
 
@@ -177,7 +180,7 @@ static void normalizeStaticStress(Function& f)
 }
 
 static void lowerNativeAbi(StringRef input, StringRef output, unsigned copies = 0, unsigned bulk = 0,
-                           bool transitive = false)
+                           bool transitive = false, bool compact = false)
 {
     LLVMContext ctx;
     auto buffer = check(errorOrToExpected(MemoryBuffer::getFile(input)));
@@ -190,7 +193,12 @@ static void lowerNativeAbi(StringRef input, StringRef output, unsigned copies = 
         if (copies) compactNativeCopies(*module, copies);
         if (bulk) BulkBarriers::run(*module, bulk);
     }
-    else nativeAbi(*module, transitive);
+    else
+    {
+        nativeAbi(*module, transitive);
+        // Keep large plain copies intact before O2 can split them into field accesses.
+        if (compact) compactNativeCopies(*module, 128);
+    }
     if (verifyModule(*module, &errs()))
         fail("invalid early native ABI");
     std::error_code ec;
@@ -199,11 +207,89 @@ static void lowerNativeAbi(StringRef input, StringRef output, unsigned copies = 
     WriteBitcodeToFile(*module, os);
 }
 
+// RS4GC can relocate a managed value and a freeze of the same value.
+// The x64 backend drops the freeze and emits only one physical pair.
+// Materialize the frozen value from the relocated base on the same path.
+static void foldFrozenRelocates(Module& m)
+{
+    unsigned folded = 0;
+    for (auto& f : m)
+    {
+        if (f.isDeclaration() || f.hasPersonalityFn()) continue;
+        for (auto& bb : f)
+        {
+            for (auto& i : make_early_inc_range(bb))
+            {
+                auto* r = dyn_cast<GCRelocateInst>(&i);
+                if (!r) continue;
+                auto* frozen = dyn_cast<FreezeInst>(r->getDerivedPtr());
+                if (!frozen || r->getBasePtr() != frozen->getOperand(0)) continue;
+                auto* site = dyn_cast<GCStatepointInst>(r->getArgOperand(0));
+                if (!site || site->getParent() != &bb) continue;
+                GCRelocateInst* base = nullptr;
+                for (auto* u : site->users())
+                    if (auto* other = dyn_cast<GCRelocateInst>(u))
+                        if (other->getParent() == &bb && other->getType() == r->getType() &&
+                            other->getBasePtr() == r->getBasePtr() && other->getDerivedPtr() == r->getBasePtr())
+                        {
+                            base = other;
+                            break;
+                        }
+                if (!base) continue;
+                if (r->comesBefore(base)) base->moveBefore(r->getIterator());
+                auto* value = new FreezeInst(base, "relocated.freeze", r->getIterator());
+                r->replaceAllUsesWith(value);
+                r->eraseFromParent();
+                ++folded;
+            }
+        }
+    }
+    if (folded) errs() << "frozen-relocates=" << folded << "\n";
+}
+
+// RS4GC includes managed call operands even when the caller never uses
+// the relocated value. The callee owns those arguments at its safepoints.
+// Preserve every statepoint and its operands. Only drop unused scalar
+// projections, never pinned transitions, EH, vector roots or derived pairs.
+static void trimDeadArguments(Module& m)
+{
+    unsigned count = 0;
+    for (auto& f : m)
+    {
+        if (f.isDeclaration() || !f.hasGC() || f.hasPersonalityFn() ||
+            !f.hasFnAttribute("dotnet.win64-v4") || f.hasFnAttribute("dotnet.reverse-entry"))
+            continue;
+        for (auto& i : make_early_inc_range(instructions(f)))
+        {
+            auto* r = dyn_cast<GCRelocateInst>(&i);
+            if (!r || !r->use_empty() || !r->getType()->isPointerTy() ||
+                r->getBasePtrIndex() != r->getDerivedPtrIndex())
+                continue;
+            auto* site = dyn_cast<GCStatepointInst>(r->getArgOperand(0));
+            if (!site || !isa<CallInst>(site) || site->getCallingConv() != CallingConv::Fast ||
+                !site->getActualCalledFunction() || RegisterRoots::transition(site->getActualCalledFunction()->getName()) ||
+                !llvm::is_contained(site->actual_args(), r->getDerivedPtr()))
+                continue;
+            bool shared = false;
+            for (auto* u : site->users())
+                if (auto* other = dyn_cast<GCRelocateInst>(u); other && other != r &&
+                    (other->getBasePtrIndex() == r->getDerivedPtrIndex() ||
+                     other->getDerivedPtrIndex() == r->getDerivedPtrIndex()))
+                    shared = true;
+            if (shared) continue;
+            r->eraseFromParent();
+            ++count;
+        }
+    }
+    errs() << "dead-argument-roots=" << count << "\n";
+}
+
 static void rewrite(StringRef input, StringRef output, StringRef manifest = {}, bool automatic = false,
                     StringRef leafModules = {}, bool direct = false, bool native = false, bool finalModule = false,
                     bool coldNull = false, unsigned shared = 0, bool joinHomes = false, bool dedup = false,
                     bool reuse = false, bool shortZero = false, StringRef leafList = {},
-                    bool entryToken = false, bool noGC = false)
+                    bool entryToken = false, bool noGC = false, bool compact = false, bool registers = false,
+                    bool deferTokens = false, bool trimArguments = false, bool compactDispatch = false)
 {
     LLVMContext ctx;
     auto buffer = check(errorOrToExpected(MemoryBuffer::getFile(input)));
@@ -225,6 +311,7 @@ static void rewrite(StringRef input, StringRef output, StringRef manifest = {}, 
                 !f.hasFnAttribute("dotnet.parent-context"))
                 fail("missing v4 lowering in " + f.getName());
     }
+    if (compactDispatch) CompactDispatch::run(m);
     if (native) restoreFrameBases(m);
     if (native)
         m.getOrInsertNamedMetadata("llvm.linker.options")->addOperand(
@@ -318,7 +405,7 @@ static void rewrite(StringRef input, StringRef output, StringRef manifest = {}, 
     {
         functions.clear();
         if (native)
-            coldInit = nativeFrames(m, locals, coldNull, joinHomes, shortZero, entryToken, noGC);
+            coldInit = nativeFrames(m, locals, coldNull, joinHomes, shortZero, entryToken, noGC, compact, registers, deferTokens);
         else
             lowerDirectAbi(m, locals);
     }
@@ -350,6 +437,14 @@ static void rewrite(StringRef input, StringRef output, StringRef manifest = {}, 
         errs() << "Rewriting statepoints\n";
     }
     passes.run(m, modules);
+    if (compact)
+    {
+        if (trimArguments) trimDeadArguments(m);
+        foldFrozenRelocates(m);
+        ModulePassManager verify;
+        verify.addPass(createModuleToFunctionPassAdaptor(SafepointIRVerifierPass()));
+        verify.run(m, modules);
+    }
     if (direct)
         trimAdapterRoots(m);
     if (tracePass) errs() << "Describing physical locals\n";
@@ -436,6 +531,24 @@ static void rewrite(StringRef input, StringRef output, StringRef manifest = {}, 
             if (!f.isDeclaration()) verifyNativeAddresses(f);
         if (!leafList.empty()) trimLeafFrames(m, leafList);
         emitNativeRootLayouts(m);
+        // Tune instruction selection and alignment only. Changing the earlier IR
+        // pipeline can move integer representations of managed addresses across GC.
+        if (compact)
+            for (auto& f : m)
+                if (!f.isDeclaration() && f.hasFnAttribute("dotnet.win64-v4") &&
+                    !f.hasFnAttribute(Attribute::OptimizeNone) && !f.hasFnAttribute(Attribute::Hot))
+                    f.addFnAttr(Attribute::OptimizeForSize);
+    }
+    if (registers)
+    {
+        if (deferTokens)
+            m.getOrInsertNamedMetadata("llvm.linker.options")->addOperand(
+                MDNode::get(ctx, {MDString::get(ctx, "/include:RhpLlvmDeferredTokensV1")}));
+        RegisterRoots::protectTransitions(m);
+        if (verifyModule(m, &errs())) fail("invalid Win64 register transition");
+        m.getOrInsertNamedMetadata("dotnet.register.roots")->addOperand(MDNode::get(ctx, {}));
+        m.getOrInsertNamedMetadata("llvm.linker.options")->addOperand(
+            MDNode::get(ctx, {MDString::get(ctx, "/include:RhpLlvmRegisterRootsV2")}));
     }
     errs() << input << " eligible=" << included << " sites=" << sites << " relocates=" << relocates;
     if (automatic)
@@ -491,7 +604,9 @@ static Sites readSites(StringRef bitcode, std::set<std::string>* shared = nullpt
     if (m->getNamedValue("RhpLlvmNativeFramesV4"))
         for (auto& f : *m)
             if (!f.isDeclaration()) verifyNativeAddresses(f);
-    return expectedSites(*m);
+    auto sites = expectedSites(*m);
+    sites.registers = m->getNamedMetadata("dotnet.register.roots") != nullptr;
+    return sites;
 }
 
 // A local COFF label is an ADDR32NB relocation to the section symbol
@@ -525,7 +640,7 @@ static void internNativeLayouts(StringRef object)
     for (size_t i = 4; i < index.size(); i += 8)
     {
         uint32_t pos = support::endian::read32le(index.data() + i);
-        auto words = layouts.u32(pos);
+        auto words = layouts.u32(pos) & 0x3fffffffu;
         if (pos != cursor || words > (1u << 21))
             fail("invalid native layout offset");
         size_t length = 16 + 4 * ((words + 15) / 16);
@@ -633,6 +748,16 @@ static void compile(int argc, char** argv)
     bool leaves = direct || (automatic && argc >= 9 && StringRef(argv[7]) == "--leaf-abi");
     bool physical = argc >= 8 && StringRef(argv[6]) == "--physical-locals";
     int firstFlag = leaves ? 9 : physical || native ? 8 : automatic ? 7 : 6;
+    bool compact = native && firstFlag < argc && StringRef(argv[firstFlag]) == "--compact-native-code";
+    if (compact) ++firstFlag;
+    bool registers = native && firstFlag < argc && StringRef(argv[firstFlag]) == "--register-roots";
+    if (registers) ++firstFlag;
+    bool deferTokens = compact && registers && firstFlag < argc && StringRef(argv[firstFlag]) == "--defer-frame-tokens";
+    if (deferTokens) ++firstFlag;
+    bool trimArguments = registers && compact && firstFlag < argc && StringRef(argv[firstFlag]) == "--trim-dead-gc-arguments";
+    if (trimArguments) ++firstFlag;
+    bool compactDispatch = trimArguments && firstFlag < argc && StringRef(argv[firstFlag]) == "--compact-dispatch";
+    if (compactDispatch) ++firstFlag;
     bool coldNull = finalModule && firstFlag < argc && StringRef(argv[firstFlag]) == "--cold-null-frames";
     if (coldNull) ++firstFlag;
     unsigned shared = 0;
@@ -686,20 +811,32 @@ static void compile(int argc, char** argv)
     // Always perform frame selection and PC assignment on the final modules.
     if (!finalModule)
     {
-        if (native) lowerNativeAbi(input, abi);
+        if (native) lowerNativeAbi(input, abi, 0, 0, false, compact);
         run(native ? StringRef(abi) : input, optimized, {"-emit-llvm"});
     }
     else
         for (int i = 8; i < argc; ++i)
             if (StringRef(argv[i]).starts_with("-flto") || StringRef(argv[i]) == "-emit-llvm")
                 fail("LTO must finish before statepoint lowering");
+    // Use the same guarded transforms for the integrated compiler and split
+    // post-LTO path. An explicit barrier threshold still takes precedence.
+    if (compact)
+    {
+        coldNull = true;
+        entryToken = true;
+        joinHomes = true;
+        if (!shared) shared = 1;
+    }
     rewrite(finalModule ? input : StringRef(optimized), rewritten,
             physical ? argv[7] : "", automatic, leaves ? argv[8] : "", direct, native, finalModule, coldNull, shared,
-            joinHomes, dedup, reuse, shortZero, leafList, entryToken, noGC);
+            joinHomes, dedup, reuse, shortZero, leafList, entryToken, noGC, compact, registers, deferTokens, trimArguments, compactDispatch);
     // Machine tail duplication can clone a shared resume/rethrow site
     // under the same ID. Preserve the one-to-one mapping verified below.
-    run(rewritten, object, {"-Xclang", "-disable-llvm-passes", "-mllvm", "-disable-early-taildup",
-                            "-mllvm", "-disable-tail-duplicate", "-mllvm", "-tail-dup-placement=false"});
+    SmallVector<StringRef, 12> flags{"-Xclang", "-disable-llvm-passes", "-mllvm", "-disable-early-taildup",
+                                    "-mllvm", "-disable-tail-duplicate", "-mllvm", "-tail-dup-placement=false"};
+    if (registers)
+        flags.append({"-mllvm", "-max-registers-for-gc-values=8", "-mllvm", "-fixup-allow-gcptr-in-csr"});
+    run(rewritten, object, flags);
     fixObject(object, rewritten);
     if (native)
         internNativeLayouts(object);

@@ -341,7 +341,10 @@ struct ExpectedSite
     bool entry, native, joined;
 };
 
-using Sites = std::map<uint64_t, ExpectedSite>;
+struct Sites : std::map<uint64_t, ExpectedSite>
+{
+    bool registers = false;
+};
 
 static Sites expectedSites(Module& m)
 {
@@ -460,6 +463,7 @@ struct Audit
 
     void verifyLocals(Image& pe)
     {
+        bool orderedTokens = false;
         if (pe.sections.count(".llvmdx") || pe.sections.count(".llvmlt"))
         {
             if (pe.sections.count(".llvmds"))
@@ -480,6 +484,20 @@ struct Audit
                 if ((pos & 3) || pos > cursor || (pos < cursor && !seen.count(pos)))
                     fail("invalid native layout pointer");
                 unsigned words = layouts.u32(pos), flags = layouts.u32(pos + 4);
+                if (words & 0x80000000u)
+                {
+                    words &= 0x7fffffffu;
+                    if (words & 0x40000000u)
+                    {
+                        words &= 0x3fffffffu;
+                        auto entry = physical.find(pe.coff->getImageBase() + method);
+                        if (words != 1 || flags != 4 || entry == physical.end() || entry->second)
+                            fail("invalid deferred native token");
+                        orderedTokens = true;
+                    }
+                    if (!words || (flags & ~12u))
+                        fail("invalid token-only native layout");
+                }
                 auto it = physical.find(pe.coff->getImageBase() + method);
                 if (bool(flags & 8) != (it != physical.end() && it->second))
                     fail("native layout and physical homes disagree");
@@ -567,6 +585,7 @@ struct Audit
         std::set<uint32_t> pointers;
         std::set<uint64_t> tokens;
         if (compact) pointers.insert(0);
+        uint64_t previousMethod = 0;
         for (size_t p = compact ? 8 : 0; p < table.data.size(); p += compact ? 12 : 32)
         {
             auto method = physical.find(compact ? base + table.u32(p) : table.u64(p));
@@ -576,6 +595,9 @@ struct Audit
                 token > UINT32_MAX || !tokens.insert(token).second || version > UINT32_MAX ||
                 pe.rva(static_cast<uint32_t>(version), 1).u8(0) != (compact ? 2 : 1))
                 fail("invalid physical frame descriptor");
+            if (orderedTokens && method->first <= previousMethod)
+                fail("deferred native tokens require ordered physical methods");
+            previousMethod = method->first;
             unsigned count = method->second;
             auto native = nativeTokens.find(method->first);
             if (native != nativeTokens.end() && native->second != base + token)
@@ -699,6 +721,7 @@ struct Audit
     void verify(StringRef object, Sites expected, Image* pe, bool pack = false)
     {
         GcInfoBuilder compact;
+        compact.registers = expected.registers;
         bool indexed = pe && pe->sections.count(".llvgc");
         Image obj(object, false);
         for (auto* t : {&allocators, &pinvoke, &polls, &stress, &frameStress, &framePoll, &frameNative})
@@ -883,7 +906,9 @@ struct Audit
                     clearDeopt.insert(section + next + 2*12 + 8);
                 }
                 exceptional += eh / 2;
-                unsigned homeStart = 0;
+                if (frameSize >= LlvmGcInfo::Register)
+                    fail("oversized LGCR frame in " + name);
+                unsigned homeStart = 0, pendingBase = 0;
                 for (unsigned k = 0; k < num; k++, next += 12)
                 {
                     if (k < 3)
@@ -915,19 +940,29 @@ struct Audit
                         fail("overlapping live and local slots in " + name);
                     if (direct)
                         indirect.insert(section + next);
-                    if (raw.u8(next) == 1)
-                        fail("register root requires a saved register context in " + name);
                     unsigned width = raw.u16(next+2);
-                    if (raw.u8(next) != (direct ? 2 : 3) || (width != 8 && width != 16) ||
+                    if (raw.u8(next) == 1)
+                    {
+                        if (!expected.registers)
+                            fail("register root requires a saved register context in " + name);
+                        unsigned reg = raw.u16(next+4);
+                        if (direct || k < 3 + eh + 2 * homes || width != 8 || offset ||
+                            !llvm::is_contained(LlvmGcInfo::Gpr, reg))
+                            fail("invalid LGCR register in " + name);
+                        offset = LlvmGcInfo::Register | reg;
+                    }
+                    else if (raw.u8(next) != (direct ? 2 : 3) || (width != 8 && width != 16) ||
                         (k < 3 + eh && width != 8) || raw.u16(next+4) != 7 ||
                         offset < 32 || (offset % 8) || offset + width > frameSize)
                         fail("invalid RSP root slot in " + name);
                     auto [it, inserted] = widths.emplace(static_cast<unsigned>(offset), width);
                     if (!inserted && it->second != width)
                         fail("inconsistent GC spill width in " + name);
-                    if (k % 2 == 0)
+                    if (k % 2)
+                        pendingBase = static_cast<unsigned>(offset);
+                    else
                     {
-                        unsigned base = k < 3 + 2 * homes ? static_cast<unsigned>(offset) : raw.u32(next - 12 + 8);
+                        unsigned base = pendingBase;
                         if (widths.at(base) != width || !slots.emplace(base, static_cast<unsigned>(offset)).second)
                             fail("invalid physical pair in " + name);
                         // Preserve the corresponding base of each derived lane.

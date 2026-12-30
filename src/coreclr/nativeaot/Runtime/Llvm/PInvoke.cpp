@@ -43,59 +43,22 @@ extern "C" void __cdecl RhpLlvmUnusedAsmHelper()
 extern "C" { uint8_t RhpLlvmNativeFramesV4 = 4; }
 #pragma detect_mismatch("NativeAotLeafABI", "v4")
 
-// EH and tracing only. No mutable head, frame link, or GC roots. The marker
-// lives next to the unwind token in this function's native alloca. A record
-// names its own address and the actual Win64 return slot of this activation.
-// Validate the token against the image before exposing it to managed EH.
-uintptr_t* LlvmFindNativeFrame(Thread* thread, uintptr_t* start, uintptr_t* method)
-{
-    void *low, *high;
-    thread->GetStackBounds(&low, &high);
-    auto* end = static_cast<uintptr_t*>(high);
-    if (uintptr_t(start) < uintptr_t(low) || start >= end || (uintptr_t(start) & 7))
-        return nullptr;
-    auto* runtime = GetRuntimeInstance();
-    if (!runtime)
-        return nullptr;
-    for (auto* p = start; end - p >= 4; ++p)
-    {
-        if (p[3] != uintptr_t(&RhpLlvmNativeFramesV4) || p[1] != uintptr_t(p) ||
-            (p[2] & 15) != 8 || p[2] < uintptr_t(p + 4) || p[2] >= uintptr_t(high) || !*p)
-            continue;
-        if (*p < AbsoluteFrameSizeLimit)
-        {
-            if (*p > size_t(p - start) + 1)
-                continue;
-            *method = 0;
-            return p;
-        }
-        for (auto* e = runtime->GetTypeManagerList().GetHead(); e; e = e->m_pNext)
-        {
-            UnwindSections sections;
-            sections.Init(e->m_pTypeManager);
-            size_t slots;
-            const uint8_t* map;
-            *method = 0;
-            if (ReadFrame(*p, sections.Available(*p), slots, map, *method) && slots <= size_t(p - start) + 1)
-                return p;
-        }
-    }
-    return nullptr;
-}
+// Only the active Win64 call chain can establish a frame's identity.
+uintptr_t* LlvmFindNativeFrame(Thread*, uintptr_t*, uintptr_t*);
 
 FCIMPL0(NOINLINE void*, RhpGetLastPreciseVirtualUnwindFrame)
 {
-    uintptr_t method;
     return LlvmFindNativeFrame(ThreadStore::RawGetCurrentThread(),
-        reinterpret_cast<uintptr_t*>(_AddressOfReturnAddress()) + 1, &method);
+        reinterpret_cast<uintptr_t*>(_AddressOfReturnAddress()) + 1, nullptr);
 }
 FCIMPLEND
 
-FCIMPL1(void*, RhpLlvmNextNativeFrame, uintptr_t* current)
+FCIMPL1(NOINLINE void*, RhpLlvmNextNativeFrame, uintptr_t* current)
 {
-    uintptr_t method;
+    if (!current)
+        return nullptr;
     return LlvmFindNativeFrame(ThreadStore::RawGetCurrentThread(),
-        reinterpret_cast<uintptr_t*>(current[2]) + 1, &method);
+        reinterpret_cast<uintptr_t*>(_AddressOfReturnAddress()) + 1, current);
 }
 FCIMPLEND
 

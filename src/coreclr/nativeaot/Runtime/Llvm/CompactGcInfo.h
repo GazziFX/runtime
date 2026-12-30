@@ -12,6 +12,38 @@
 namespace LlvmGcInfo
 {
     constexpr uint32_t Magic = 0x3143474c; // LGC1
+    constexpr uint32_t RegisterMagic = 0x5243474c; // LGCR
+    constexpr uint32_t Register = 0x80000000u;
+    constexpr uint32_t Gpr[] = {3,4,5,6,12,13,14,15};
+
+    inline bool Encode(uint32_t slot, uint32_t& word)
+    {
+        if (!(slot & Register))
+        {
+            if (slot < 32 || (slot & 7)) return false;
+            word = (slot >> 3) + 4;
+            return true;
+        }
+        for (unsigned i = 0; i < 8; ++i)
+            if (slot == (Register | Gpr[i]))
+            {
+                word = i;
+                return true;
+            }
+        return false;
+    }
+
+    inline bool Decode(uint32_t& word, uint32_t frame)
+    {
+        if (word < 8)
+            word = Register | Gpr[word];
+        else
+        {
+            if (frame >= Register || word - 4 >= frame / 8) return false;
+            word = (word - 4) * 8;
+        }
+        return true;
+    }
     constexpr unsigned Header = 24;
     constexpr unsigned MaxSites = 16;
 
@@ -47,9 +79,10 @@ namespace LlvmGcInfo
     {
         uint32_t method, frameSize, pairs;
         Stream slots;
+        bool registers = false;
 
         // A single word encodes base == derived. Low bit set introduces
-        // a second, independent RSP slot for a derived pointer.
+        // a second location. Either endpoint can name a nonvolatile GPR.
         bool Pair(uint32_t& base, uint32_t& derived)
         {
             uint32_t code;
@@ -59,11 +92,15 @@ namespace LlvmGcInfo
             derived = base;
             if ((code & 1) && (!slots.Read(derived) || derived == base))
                 return false;
-            if (base < 4 || derived < 4 || base >= frameSize / 8 || derived >= frameSize / 8)
-                return false;
-            base *= 8;
-            derived *= 8;
-            return true;
+            if (!registers)
+            {
+                if (base < 4 || derived < 4 || base >= frameSize / 8 || derived >= frameSize / 8)
+                    return false;
+                base *= 8;
+                derived *= 8;
+                return true;
+            }
+            return Decode(base, frameSize) && Decode(derived, frameSize);
         }
     };
 
@@ -74,7 +111,13 @@ namespace LlvmGcInfo
 
         bool Open(const uint8_t* src, size_t remaining)
         {
-            if (remaining < Header || U32(src) != Magic)
+            if (remaining < Header)
+                return false;
+#if defined(LLVM_REGISTER_ROOTS) || defined(LLVM_GCINFO_WRITER)
+            if (U32(src) != Magic && U32(src) != RegisterMagic)
+#else
+            if (U32(src) != Magic)
+#endif
                 return false;
             data = src;
             size = U32(src + 4);
@@ -115,9 +158,10 @@ namespace LlvmGcInfo
             Stream in{data + begin, data + end};
             uint32_t distance, words, count;
             if (!in.Read(distance) || !distance || distance > current ||
-                !in.Read(words) || words < 5 || !(words & 1) || words > UINT32_MAX / 8 ||
+                !in.Read(words) || words < 5 || !(words & 1) || words >= Register / 8 ||
                 !in.Read(count) || count == 0 || count > MaxSites)
                 return false;
+            out.registers = U32(data) == RegisterMagic;
             out.method = textRva + current - distance;
             out.frameSize = words * 8;
             for (uint32_t i = 0; i < count; ++i)

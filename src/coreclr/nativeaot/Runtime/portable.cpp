@@ -1,5 +1,11 @@
 // Licensed to the .NET Foundation under one or more agreements.
 // The .NET Foundation licenses this file to you under the MIT license.
+// Only these FCALL bodies run behind the Win64 register-save entries.
+#ifdef LLVM_REGISTER_ROOTS
+#define RhpGcPoll LgcrBody_RhpGcPoll
+#define RhpGcPollFrame LgcrBody_RhpGcPollFrame
+#endif
+
 #include "common.h"
 
 #include "CommonTypes.h"
@@ -21,6 +27,7 @@
 #include "regdisplay.h"
 #include "StackFrameIterator.h"
 #include "thread.h"
+#include "Llvm/RegisterRoots.h"
 #include "threadstore.h"
 #include "threadstore.inl"
 #include "thread.inl"
@@ -394,7 +401,7 @@ FCIMPL2(NOINLINE void, RhpGcPollFrame, uintptr_t* token, void* expected)
 {
     if (ThreadStore::IsTrapThreadsRequested())
     {
-        auto* slot = static_cast<uintptr_t*>(_AddressOfReturnAddress());
+        auto* slot = LLVM_ENTRY_RETURN_SLOT();
         auto* thread = ThreadStore::RawGetCurrentThread();
         thread->PublishLlvmStressAnchor(slot + 1, slot, LlvmGcAnchor::Poll,
                                        token && *token == uintptr_t(expected) ? token : nullptr);
@@ -426,9 +433,9 @@ FCIMPL0(void, RhpGcPoll)
 #ifdef LLVM_WIN64_GC_ANCHORS
         auto* thread = ThreadStore::RawGetCurrentThread();
 #ifdef LLVM_NATIVE_FRAMES
-        void* pShadowStack = reinterpret_cast<uintptr_t*>(_AddressOfReturnAddress()) + 1;
+        void* pShadowStack = LLVM_ENTRY_RETURN_SLOT() + 1;
 #endif
-        thread->PublishLlvmAnchor(pShadowStack, _AddressOfReturnAddress(), LlvmGcAnchor::Poll);
+        thread->PublishLlvmAnchor(pShadowStack, LLVM_ENTRY_RETURN_SLOT(), LlvmGcAnchor::Poll);
 #endif
         RhpGcPoll2((PInvokeTransitionFrame*)pShadowStack);
 #ifdef LLVM_WIN64_GC_ANCHORS

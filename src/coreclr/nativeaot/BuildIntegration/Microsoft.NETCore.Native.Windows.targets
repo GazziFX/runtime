@@ -66,8 +66,10 @@ The .NET Foundation licenses this file to you under the MIT license.
     <ItemGroup>
       <NativeLibrary Condition="'$(NativeLib)' != ''" Include="$(_IlcNativeRuntimeDir)dllmain$(ObjectSuffix)" />
       <NativeLibrary Include="$(_IlcNativeRuntimeDir)$(BootstrapperName)$(ObjectSuffix)" />
-      <NativeLibrary Include="$(_IlcNativeRuntimeDir)$(FullRuntimeName)$(LibrarySuffix)" />
-      <NativeLibrary Include="$(_IlcNativeRuntimeDir)$(EventPipeName)$(LibrarySuffix)" />
+      <NativeLibrary Condition="'$(_IlcStatepointFullLto)' != 'true'" Include="$(_IlcNativeRuntimeDir)$(FullRuntimeName)$(LibrarySuffix)" />
+      <NativeLibrary Condition="'$(_IlcStatepointFullLto)' == 'true'" Include="$(LlvmFullLtoToolPath)\Runtime.Llvm.NativeFrames.lib" />
+      <NativeLibrary Condition="'$(_IlcStatepointFullLto)' != 'true' or '$(EventPipeName)' != 'eventpipe-enabled.Llvm'" Include="$(_IlcNativeRuntimeDir)$(EventPipeName)$(LibrarySuffix)" />
+      <NativeLibrary Condition="'$(_IlcStatepointFullLto)' == 'true' and '$(EventPipeName)' == 'eventpipe-enabled.Llvm'" Include="$(LlvmFullLtoToolPath)\eventpipe-enabled.Llvm.NativeFrames.lib" />
       <NativeLibrary Condition="('$(_targetArchitecture)' == 'x64' or '$(_targetArchitecture)' == 'arm64') and '$(_IlcNativeLlvm)' != 'true'" Include="$(_IlcNativeRuntimeDir)$(VxSortSupportName)$(LibrarySuffix)" />
       <NativeLibrary Condition="'$(_IlcNativeLlvm)' == 'true' and '$(IlcLlvmExceptionHandlingModel)' == 'emulated'" Include="$(_IlcNativeRuntimeDir)EmulatedExceptionHandling$(LibrarySuffix)" />
       <!-- NAOT-LLVM: SEH uses a separate exception transport from the emulated model. -->

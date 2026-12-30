@@ -3,6 +3,12 @@
 
 #include <cstdio>
 
+// Only these FCALL bodies run behind the Win64 register-save entries.
+#ifdef LLVM_REGISTER_ROOTS
+#define RhpGcStressOnce LgcrBody_RhpGcStressOnce
+#define RhpGcStressFrame LgcrBody_RhpGcStressFrame
+#endif
+
 #include "common.h"
 #include "gcenv.h"
 #include "gcenv.ee.h"
@@ -10,6 +16,7 @@
 #include "gchandleutilities.h"
 
 #include "thread.h"
+#include "RegisterRoots.h"
 #include "threadstore.h"
 #include "threadstore.inl"
 #include "thread.inl"
@@ -135,7 +142,7 @@ FCIMPL2(void*, RhpGcStressOnce, void* obj, uint8_t* pFlag)
 FCIMPL2(void*, RhpGcStressOnce, void* obj, uint8_t* pFlag)
 {
     // A tail jump would remove the PE unwind entry used by the verifier.
-    void* volatile result = StressAt(obj, pFlag, _AddressOfReturnAddress(), nullptr);
+    void* volatile result = StressAt(obj, pFlag, LLVM_ENTRY_RETURN_SLOT(), nullptr);
     return result;
 }
 FCIMPLEND
@@ -144,7 +151,7 @@ FCIMPL4(void*, RhpGcStressFrame, void* obj, uint8_t* pFlag, uintptr_t* token, vo
 {
     // expected is a relocation emitted by the compiler, never a stack value.
     // A missing/uninitialized layout must take the original safe path.
-    void* volatile result = StressAt(obj, pFlag, _AddressOfReturnAddress(),
+    void* volatile result = StressAt(obj, pFlag, LLVM_ENTRY_RETURN_SLOT(),
                                      token && *token == uintptr_t(expected) ? token : nullptr);
     return result;
 }

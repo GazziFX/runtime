@@ -220,6 +220,70 @@ namespace
         bool frameStress = false;
         bool variableFrame = false;
         unsigned nativeSpills = 0;
+        unsigned regSeen = 0, regLive = 0, regMoved = 0, derivedMoves = 0;
+        // A stopped chain owns the actual restore locations in its younger
+        // physical frames. Never point into an unwinder's temporary copy.
+        PTR_OBJECTREF context[16]{};
+        uintptr_t restoresBegin = 0;
+        unsigned entryMoves = 0;
+        // entries.s guarantees that this range survives until the helper
+        // returns. P/Invoke and QCalls deliberately use the managed frame.
+        bool BeginRegisters(uintptr_t* ret, const LlvmGcAnchor* outer, uintptr_t& bp)
+        {
+            memset(context, 0, sizeof(context));
+            restoresBegin = uintptr_t(anchor);
+#ifndef LLVM_REGISTER_ROOTS
+            return true;
+#else
+            if (!outer || outer->kind == LlvmGcAnchor::Native || outer->qcall)
+                return true;
+            if ((outer->kind != LlvmGcAnchor::Poll && outer->kind != LlvmGcAnchor::Stress &&
+                 outer->kind != LlvmGcAnchor::Allocation) || ret + 1 != outer->top ||
+                !target->IsWithinStackBounds(ret - 9) || ret[-9] != uintptr_t(ret))
+                return false;
+            static constexpr unsigned win[] = {3, 5, 6, 7, 12, 13, 14, 15};
+            for (unsigned i = 0; i < 8; ++i)
+                context[win[i]] = reinterpret_cast<PTR_OBJECTREF>(ret - 1 - i);
+            restoresBegin = uintptr_t(ret - 8);
+            bp = ret[-2];
+            return true;
+#endif
+        }
+        static unsigned WinReg(unsigned dwarf)
+        {
+            return dwarf == 4 ? 6 : dwarf == 5 ? 7 : dwarf == 6 ? 5 : dwarf;
+        }
+        struct Saves
+        {
+            size_t offsets[16]{};
+            unsigned mask = 0;
+            bool Add(unsigned reg, size_t offset)
+            {
+#ifndef LLVM_REGISTER_ROOTS
+                return true;
+#else
+                if (reg > 15 || !(0xf0e8u & (1u << reg)) || (offset & 7) || (mask & (1u << reg)))
+                    return false;
+                offsets[reg] = offset;
+                mask |= 1u << reg;
+                return true;
+#endif
+            }
+        };
+        bool Advance(const Saves& saves, uintptr_t base, size_t bytes, uintptr_t high)
+        {
+            for (unsigned r = 0; r < 16; ++r)
+                if (saves.mask & (1u << r))
+                {
+                    // MSVC can save a CSR to the 32-byte caller home area.
+                    // Exclude the return word and all ordinary caller slots.
+                    const size_t offset = saves.offsets[r];
+                    if (offset == bytes || offset > bytes + 32 || high - base < offset + 8)
+                        return false;
+                    context[r] = reinterpret_cast<PTR_OBJECTREF>(base + saves.offsets[r]);
+                }
+            return true;
+        }
         struct RootLayout
         {
             uintptr_t method;
@@ -239,6 +303,8 @@ namespace
             const uint8_t* address;
             const uint8_t* kinds;
             bool packed;
+            bool tokenOnly = false;
+            bool deferred = false;
 
             char Kind(unsigned i) const
             {
@@ -305,9 +371,24 @@ namespace
                     if ((at & 3) || !data.Contains(at, 16))
                         return nullptr;
                     uint32_t words = data.Read<uint32_t>(at);
+                    uint32_t flags = data.Read<uint32_t>(at + 4);
+                    bool tokenOnly = false, deferred = false;
+#ifdef LLVM_REGISTER_ROOTS
+                    // Bit 31 is set only for fixed, non-reverse frames with
+                    // no extra spill area. Older runtimes reject the size.
+                    tokenOnly = (words & 0x80000000u) != 0;
+                    // Bit 30 indicates an immutable token in the ordered
+                    // physical locals table, validated during linking.
+                    deferred = (words & 0x40000000u) != 0;
+                    words &= 0x3fffffffu;
+                    if (deferred && (!tokenOnly || words != 1 || flags != RootLayout::Mapped))
+                        return nullptr;
+                    if (tokenOnly && (!words || (flags & ~uint32_t(RootLayout::Mapped | RootLayout::Homes))))
+                        return nullptr;
+#endif
                     if (words > (1u << 21) || !data.Contains(at + 16, 4 * ((words + 15) / 16)))
                         return nullptr;
-                    view = {start, words, data.Read<uint32_t>(at + 4), data.data + at + 8, data.data + at + 16, true};
+                    view = {start, words, flags, data.data + at + 8, data.data + at + 16, true, tokenOnly, deferred};
                     return &view;
                 }
                 auto* entries = reinterpret_cast<const Definition*>(defs.data);
@@ -333,7 +414,7 @@ namespace
 
             // Decode only the Win64 prologue operations emitted by clang.
             // Track saved RBP through intervening fixed activations.
-            bool Unwind(const uint8_t* x, size_t& size, size_t& saved, uintptr_t& start, unsigned depth = 0) const
+            bool Unwind(const uint8_t* x, size_t& size, size_t& saved, uintptr_t& start, Saves& saves, unsigned depth = 0) const
             {
                 unsigned n = x[2];
                 if ((x[0] & 7) != 1 || depth > 8 || (x[3] && (x[3] & 15) != 5) ||
@@ -347,6 +428,7 @@ namespace
                     unsigned op = (codes[j] >> 8) & 15, info = codes[j] >> 12;
                     if (op == 0)
                     {
+                        if (!saves.Add(info, size)) return false;
                         if (info == 5) saved = size;
                         size += 8;
                     }
@@ -363,7 +445,11 @@ namespace
                         if (wide) off += size_t(codes[++j]) << 16;
                         else off *= 8;
                         if (op == 1) size += off;
-                        if ((op == 4 || op == 5) && info == 5) saved = off;
+                        if (op == 4 || op == 5)
+                        {
+                            if (!saves.Add(info, off)) return false;
+                            if (info == 5) saved = off;
+                        }
                     }
                 }
                 if (x[0] & 32)
@@ -374,9 +460,13 @@ namespace
                     if (uintptr_t(chain) - base > imageSize - sizeof(*chain) || chain->UnwindData > imageSize - 4)
                         return false;
                     start = base + chain->BeginAddress;
-                    if (!Unwind(reinterpret_cast<const uint8_t*>(base + chain->UnwindData), parent, prev, start, depth + 1))
+                    Saves chained{};
+                    if (!Unwind(reinterpret_cast<const uint8_t*>(base + chain->UnwindData), parent, prev, start, chained, depth + 1))
                         return false;
                     if (saved == SIZE_MAX && prev != SIZE_MAX) saved = size + prev;
+                    for (unsigned reg = 0; reg < 16; ++reg)
+                        if ((chained.mask & (1u << reg)) && !saves.Add(reg, size + chained.offsets[reg]))
+                            return false;
                     size += parent;
                 }
                 return size >= 40 && (size & 15) == 8 && (saved == SIZE_MAX || saved <= size - 8);
@@ -405,6 +495,11 @@ namespace
         {
             auto* outer = suspended ? &target->GetLlvmAnchor() : nullptr;
             uintptr_t bp = 0;
+            if (!target->IsWithinStackBounds(ret) || !BeginRegisters(ret, outer, bp))
+            {
+                refusal = 14;
+                return false;
+            }
             while (target->IsWithinStackBounds(ret))
             {
                 uintptr_t pc = transitionPC ? transitionPC : *ret;
@@ -419,8 +514,9 @@ namespace
                     refusal = reason;
                     return false;
                 };
+                Saves saves{};
                 size_t fixed, saved;
-                if (!x || (sp & 15) || !index.Unwind(x, fixed, saved, function) || high - sp <= fixed)
+                if (!x || (sp & 15) || !index.Unwind(x, fixed, saved, function, saves) || high - sp <= fixed)
                     return miss(1);
                 if (!d)
                 {
@@ -429,6 +525,7 @@ namespace
                     if (!frameCount || function != uintptr_t(&RhpResolveInterfaceDispatch))
                         return miss(11);
                     if (saved != SIZE_MAX) bp = *reinterpret_cast<uintptr_t*>(sp + saved);
+                    if (!Advance(saves, sp, fixed, high)) return miss(13);
                     ret = reinterpret_cast<uintptr_t*>(sp + fixed);
                     continue;
                 }
@@ -456,14 +553,15 @@ namespace
                 if (l.words || extra)
                 {
                     if ((start & 7) || start < sp + 32 || start > end ||
-                        (size_t(l.words) + 3 + extra) * 8 > end - start)
+                        (size_t(l.words) + (l.tokenOnly ? 0 : 3) + extra) * 8 > end - start)
                         return miss(3);
                 }
                 if (l.words)
                 {
                     auto* mark = reinterpret_cast<uintptr_t*>(start) + l.words - 1;
-                    if (mark[1] != uintptr_t(mark) || mark[2] != end ||
-                        mark[3] != uintptr_t(&RhpLlvmNativeFramesV4) || (token && mark != token))
+                    if ((token && mark != token) ||
+                        (!l.tokenOnly && (mark[1] != uintptr_t(mark) || mark[2] != end ||
+                            mark[3] != uintptr_t(&RhpLlvmNativeFramesV4))))
                         return miss(4);
                 }
                 unsigned first = rootCount, localCount = 0;
@@ -540,10 +638,14 @@ namespace
                         return miss(10);
                     ++reentries;
                     ret = outer->slot;
+                    // A reverse P/Invoke crosses a separate native interval.
+                    // Start again from the older managed anchor.
+                    memset(context, 0, sizeof(context));
                     transitionPC = outer->pc;
                     bp = 0;
                     continue;
                 }
+                if (!Advance(saves, base, fixed, high)) return miss(13);
                 outer = nullptr;
                 if (saved != SIZE_MAX)
                     bp = *reinterpret_cast<uintptr_t*>(base + saved);
@@ -606,6 +708,9 @@ namespace
         {
             unsigned first = rootCount;
             uint32_t derived = 0;
+#ifdef LLVM_NATIVE_FRAMES
+            uint32_t pairBase = 0;
+#endif
             for (unsigned j = 0; j < site.count; ++j)
             {
                 uint32_t offset, width = 8;
@@ -621,16 +726,41 @@ namespace
                     size_t loc = site.locations + j * 12;
                     offset = tables.maps.Read<uint32_t>(loc + 8);
                     width = tables.maps.Read<uint16_t>(loc+2);
+#ifdef LLVM_REGISTER_ROOTS
+                    if (tables.maps.Read<uint8_t>(loc) == 1)
+                    {
+                        if (offset || width != 8) return false;
+                        offset = LlvmGcInfo::Register | tables.maps.Read<uint16_t>(loc + 4);
+                    }
+                    else
+#endif
                     if (tables.maps.Read<uint8_t>(loc) != 3 || (width != 8 && width != 16) ||
                         tables.maps.Read<uint16_t>(loc+4) != 7 || offset < 32 || (offset & 7) ||
                         offset > site.frameSize - width)
                         return false;
                 }
-                // LGC1 already expands an SLP pair into scalar slots.
+#ifdef LLVM_NATIVE_FRAMES
+                if (!(j & 1)) pairBase = offset;
+                PTR_OBJECTREF restore = nullptr;
+                if (offset & LlvmGcInfo::Register)
+                {
+                    unsigned dwarf = offset & ~LlvmGcInfo::Register;
+                    if (width != 8 || dwarf >= 16 || !(0xf078u & (1u << dwarf)))
+                        return false;
+                    restore = context[WinReg(dwarf)];
+                    if (!restore || uintptr_t(restore) >= uintptr_t(rsp) + 32 || uintptr_t(restore) < restoresBegin)
+                        return false;
+                }
+#endif
+                // LGCR already expands an SLP pair into scalar slots.
                 // Plain StackMaps still describe the entire vector.
                 for (uint32_t lane = 0; lane < width; lane += 8)
                 {
+#ifdef LLVM_NATIVE_FRAMES
+                    auto slot = restore ? restore : reinterpret_cast<PTR_OBJECTREF>(rsp + offset + lane);
+#else
                     auto slot = reinterpret_cast<PTR_OBJECTREF>(rsp + offset + lane);
+#endif
                     unsigned i = first;
                     while (i < rootCount && roots[i].slot != slot)
                         ++i;
@@ -639,6 +769,13 @@ namespace
                         if (!roots.Ensure(size_t(rootCount) + 1, rootCount))
                             return false;
                         roots[rootCount++] = {slot, false, false, false};
+#ifdef LLVM_NATIVE_FRAMES
+                        if (restore)
+                        {
+                            roots[rootCount - 1].kind = ((j & 1) && offset != pairBase) ? 'd' : 'r';
+                            ++regSeen;
+                        }
+#endif
                     }
                 }
             }
@@ -690,8 +827,17 @@ namespace
             thread->GetStackBounds(&low, &high);
 #ifdef LLVM_NATIVE_FRAMES
             NativeIndex index;
+#ifdef LLVM_REGISTER_ROOTS
+            if (index.defs.size)
+            {
+                if (!WalkNative(index, tables, ret, uintptr_t(high), transitionPC)) return false;
+                enableMoves = allow;
+                return true;
+            }
+#else
             if (allow && index.defs.size)
                 return WalkNative(index, tables, ret, uintptr_t(high), transitionPC);
+#endif
 #endif
             if (transitionPC)
             {
@@ -922,6 +1068,7 @@ namespace
                     auto& r = roots[j];
                     r.live = InHeap(r.slot);
                     if (!r.live) continue;
+                    if (r.kind == 'r' || r.kind == 'd') ++regLive;
                     if (r.kind == 'p')
                     {
                         fn(r.slot, sc, GC_CALL_INTERIOR | GC_CALL_PINNED);
@@ -929,6 +1076,8 @@ namespace
                         r.live = false;
                         continue;
                     }
+                    if (!enableMoves)
+                        EnumGcRefConservatively(r.slot, fn, sc);
                     ++physical;
                     ++localLive;
                 }
@@ -1189,6 +1338,12 @@ namespace
                     else if (*slot != before)
                     {
                         ++moved;
+#ifdef LLVM_NATIVE_FRAMES
+                        if (roots[i].kind == 'r' || roots[i].kind == 'd') ++regMoved;
+                        if (roots[i].kind == 'd') ++derivedMoves;
+                        if ((roots[i].kind == 'r' || roots[i].kind == 'd') &&
+                            uintptr_t(slot) < uintptr_t(anchor)) ++entryMoves;
+#endif
                         if (frames[f].independent)
                         {
                             ++frames[f].updated;
@@ -1255,6 +1410,7 @@ namespace
         unsigned typedPolls, typedStress, ownerSkipped, foreignSkipped;
         unsigned frameStress, nativeSpills, variableFrames;
         unsigned precise, typedSlots, explicitPins, reentries, untracked, refusedPC, refusal;
+        unsigned regSeen, regLive, regMoved, derivedMoves, foreignRegs, foreignRegMoves, pollRegMoves, nativeRegMoves, savedMoves, savedPoll, savedAlloc, savedStress;
     };
     static thread_local SuspensionStats t_stop;
 }
@@ -1371,6 +1527,21 @@ void LlvmFinishSuspended()
         stats.reentries += scan->reentries;
         stats.variableFrames += scan->variableFrame ? scan->promotions : 0;
         stats.nativeSpills += scan->nativeSpills;
+        stats.regSeen += scan->regSeen;
+        stats.regLive += scan->regLive;
+        stats.regMoved += scan->regMoved;
+        stats.derivedMoves += scan->derivedMoves;
+        stats.savedMoves += scan->entryMoves;
+        if (k == LlvmGcAnchor::Poll) stats.savedPoll += scan->entryMoves;
+        if (k == LlvmGcAnchor::Allocation) stats.savedAlloc += scan->entryMoves;
+        if (k == LlvmGcAnchor::Stress) stats.savedStress += scan->entryMoves;
+        if (thread != ThreadStore::GetSuspendingThread())
+        {
+            stats.foreignRegs += scan->regLive;
+            stats.foreignRegMoves += scan->regMoved;
+            if (k == LlvmGcAnchor::Poll) stats.pollRegMoves += scan->regMoved;
+            if (k == LlvmGcAnchor::Native) stats.nativeRegMoves += scan->regMoved;
+        }
         if (scan->transitionLayout.begin && k == LlvmGcAnchor::Poll)
             stats.typedPolls += scan->promotions;
         else if (scan->transitionLayout.begin && k == LlvmGcAnchor::Stress)
@@ -1410,7 +1581,7 @@ void LlvmReportSuspended()
             "alloc=%u allocReloc=%u allocRoots=%u allocMoved=%u stress=%u stressReloc=%u stressRoots=%u stressMoved=%u "
             "typedTransitions=%u transitionRoots=%u transitionCallers=%u transitionMoved=%u firstMiss=%u missKind=%u "
             "typedPolls=%u typedStress=%u ownerSkipped=%u foreignSkipped=%u frameStress=%u nativeSpills=%u variableFrames=%u "
-            "precise=%u typedSlots=%u explicitPins=%u reentries=%u untracked=%u refusedPC=%u refusal=%u\n",
+            "precise=%u typedSlots=%u explicitPins=%u reentries=%u untracked=%u refusedPC=%u refusal=%u regSeen=%u regLive=%u regMoved=%u foreignRegs=%u foreignRegMoves=%u pollRegMoves=%u nativeRegMoves=%u derivedRegMoves=%u savedMoves=%u savedPoll=%u savedAlloc=%u savedStress=%u\n",
             s.mode, s.owner, s.foreign, s.foreignMoved, s.skipped, s.fallback, s.mismatch, s.frames, s.pins,
             s.ownerRva, s.ownerWalk, s.ownerPinned, s.spillPins, s.qcall, s.ownerScans, s.ownerRoots, s.ownerMoved,
             s.scans[1], s.relocated[1], s.reported[1], s.moved[1],
@@ -1418,7 +1589,9 @@ void LlvmReportSuspended()
             s.scans[3], s.relocated[3], s.reported[3], s.moved[3], s.scans[4], s.relocated[4], s.reported[4], s.moved[4],
             s.typedTransitions, s.transitionRoots, s.transitionCallers, s.transitionMoved, s.firstMiss, s.missKind,
             s.typedPolls, s.typedStress, s.ownerSkipped, s.foreignSkipped, s.frameStress, s.nativeSpills, s.variableFrames,
-            s.precise, s.typedSlots, s.explicitPins, s.reentries, s.untracked, s.refusedPC, s.refusal);
+            s.precise, s.typedSlots, s.explicitPins, s.reentries, s.untracked, s.refusedPC, s.refusal,
+            s.regSeen, s.regLive, s.regMoved, s.foreignRegs, s.foreignRegMoves, s.pollRegMoves, s.nativeRegMoves, s.derivedMoves,
+            s.savedMoves, s.savedPoll, s.savedAlloc, s.savedStress);
 }
 
 #ifndef LLVM_NATIVE_FRAMES
@@ -1615,7 +1788,7 @@ NOINLINE void LlvmCollectWithMaps(Thread* thread, uintptr_t* ret, unsigned gener
                     "distinct=%u seen=%u fallback=%u missRva=%u registrations=%u registeredSlots=%u "
                     "localFrames=%u localLive=%u localReported=%u localMoved=%u homeMoved=%u localPins=%u cycles=%u anchorMiss=%u pinnedRva=%u sharedPins=%u"
 #ifdef LLVM_NATIVE_FRAMES
-                    " precise=%u typedSlots=%u explicitPins=%u reentries=%u refusal=%u"
+                    " precise=%u typedSlots=%u explicitPins=%u reentries=%u refusal=%u regSeen=%u regLive=%u regMoved=%u derivedRegMoves=%u"
 #endif
                     "\n",
             move ? 2 : 1, scan.frameCount, scan.paired, scan.physical, scan.shadow, scan.matched, scan.shadowOnly,
@@ -1623,7 +1796,7 @@ NOINLINE void LlvmCollectWithMaps(Thread* thread, uintptr_t* ret, unsigned gener
             scan.registrations, scan.registeredSlots, scan.localFrames, scan.localLive, scan.localReported,
             scan.localMoved, scan.homeMoved, scan.localPins, cycles, scan.anchorMiss, scan.firstPinned, scan.sharedPins
 #ifdef LLVM_NATIVE_FRAMES
-            , scan.precise, scan.typedSlots, scan.explicitPins, scan.reentries, scan.refusal
+            , scan.precise, scan.typedSlots, scan.explicitPins, scan.reentries, scan.refusal, scan.regSeen, scan.regLive, scan.regMoved, scan.derivedMoves
 #endif
             );
 }
