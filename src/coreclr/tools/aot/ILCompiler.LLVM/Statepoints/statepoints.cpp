@@ -341,6 +341,8 @@ static void rewrite(StringRef input, StringRef output, StringRef manifest = {}, 
     std::map<std::string, unsigned> skipped;
     unsigned included = 0;
     PhysicalLocals locals(manifest, automatic);
+    if (finalModule && registers)
+        errs() << "isolated-tls-byrefs=" << locals.isolateTlsByrefs(m) << "\n";
     if (native)
         for (auto& f : m)
             if (!f.isDeclaration())

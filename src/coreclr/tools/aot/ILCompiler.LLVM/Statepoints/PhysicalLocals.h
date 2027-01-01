@@ -1,6 +1,7 @@
 // Licensed to the .NET Foundation under one or more agreements.
 // The .NET Foundation licenses this file to you under the MIT license.
 
+#include "llvm/ADT/SetVector.h"
 #include "llvm/Transforms/Utils/ModuleUtils.h"
 
 // Opt-in for audited Win64 methods with one contiguous prefix of GC slots,
@@ -468,20 +469,80 @@ struct PhysicalLocals
     }
 
     // RS4GC cannot derive a heap base from addrspacecast. Keep the
-    // stack address opaque to that analysis, then restore the cast. This
+    // fixed address opaque to that analysis, then restore the cast. This
     // marker never reaches code generation.
     Function* marker = nullptr;
-    void protect(AddrSpaceCastInst* c)
+    Value* fixedByref(Instruction* before, Value* address)
     {
-        IRBuilder<> builder(c);
+        IRBuilder<> builder(before);
         if (!marker)
         {
             auto* type = FunctionType::get(builder.getPtrTy(1), {builder.getPtrTy()}, false);
-            marker = Function::Create(type, GlobalValue::ExternalLinkage, "dotnet.stack.byref", c->getModule());
+            marker = Function::Create(type, GlobalValue::ExternalLinkage, "dotnet.stack.byref", before->getModule());
             marker->addFnAttr("gc-leaf-function");
         }
-        c->replaceAllUsesWith(builder.CreateCall(marker, {c->getOperand(0)}));
+        return builder.CreateCall(marker, {address});
+    }
+
+    void protect(AddrSpaceCastInst* c)
+    {
+        c->replaceAllUsesWith(fixedByref(c, c->getOperand(0)));
         c->eraseFromParent();
+    }
+
+    // Full LTO can share the conversion of a TLS cell address across calls.
+    // The address is native and stable on this thread. The *contents* are a
+    // normal movable object, registered by GetInlinedThreadStaticBaseSlow.
+    // Materialize the byref only at each call so no AS1 alias is live across
+    // a safepoint. Leave every other integer conversion to shadowReason.
+    unsigned isolateTlsByrefs(Module& m)
+    {
+        auto* slow = m.getFunction("S_P_CoreLib_Internal_Runtime_ThreadStatics__GetInlinedThreadStaticBaseSlow");
+        auto* cell = m.getNamedGlobal("tls_InlinedThreadStatics");
+        if (!slow || !cell || !cell->isThreadLocal() || cell->getAddressSpace() != 0 ||
+            !cell->getValueType()->isPointerTy() || slow->isVarArg() || slow->arg_size() != 1 ||
+            !slow->hasFnAttribute("dotnet.win64-v4") || !slow->getAttributes().hasParamAttr(0, "dotnet.byref") ||
+            slow->getReturnType() != PointerType::get(m.getContext(), 1) ||
+            slow->getArg(0)->getType() != slow->getReturnType())
+            return 0;
+
+        SmallSetVector<IntToPtrInst*, 16> candidates;
+        for (auto* u : slow->users())
+        {
+            auto* call = dyn_cast<CallInst>(u);
+            if (!call || call->getCalledFunction() != slow || !call->getFunction()->hasGC() ||
+                call->getFunction()->getGC() != "coreclr" || !call->getFunction()->hasFnAttribute("dotnet.win64-v4"))
+                continue;
+            if (auto* cast = dyn_cast<IntToPtrInst>(call->getArgOperand(0)))
+                candidates.insert(cast);
+        }
+
+        unsigned count = 0;
+        for (auto* cast : candidates)
+        {
+            auto* bits = dyn_cast<PtrToIntInst>(cast->getOperand(0));
+            if (!bits || !bits->getType()->isIntegerTy(64) || !bits->hasOneUse())
+                continue;
+            auto* address = dyn_cast<IntrinsicInst>(bits->getOperand(0));
+            if (!address || address->getIntrinsicID() != Intrinsic::threadlocal_address ||
+                address->getArgOperand(0) != cell)
+                continue;
+            if (!llvm::all_of(cast->uses(), [&](Use& use) {
+                    auto* call = dyn_cast<CallInst>(use.getUser());
+                    return call && call->getCalledFunction() == slow && !call->hasOperandBundles() &&
+                        !call->isMustTailCall() && call->isArgOperand(&use) && call->getArgOperandNo(&use) == 0;
+                }))
+                continue;
+
+            for (auto& use : make_early_inc_range(cast->uses()))
+            {
+                use.set(fixedByref(llvm::cast<CallInst>(use.getUser()), address));
+                ++count;
+            }
+            cast->eraseFromParent();
+            bits->eraseFromParent();
+        }
+        return count;
     }
 
     // An inlined blocking collection may be inside a mixed legacy frame.
